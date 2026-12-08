@@ -1,0 +1,18 @@
+/vendor/
+/var/
+/.env.local
+/.env.*.local
+
+# Local credentials, editor state, and generated artifacts
+/.env.local.php
+/auth.json
+/.idea/
+/.vscode/
+.DS_Store
+*.pem
+*.key
+
+/node_modules/
+/public/ui/
+
+/target/

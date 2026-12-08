@@ -1,0 +1,32 @@
+services:
+  dashboard:
+    build: .
+    image: patchrocket-rust:local
+    command: ["serve", "--postgres", "/run/patchrocket/postgres-dsn", "127.0.0.1:${PATCHROCKET_PORT:-8080}"]
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - state:/app/var
+      - type: bind
+        source: ${PATCHROCKET_DSN_FILE:?Set PATCHROCKET_DSN_FILE to the PostgreSQL DSN file}
+        target: /run/patchrocket/postgres-dsn
+        read_only: true
+        bind:
+          create_host_path: false
+  worker:
+    stop_signal: SIGINT
+    network_mode: host
+    image: patchrocket-rust:local
+    command: ["worker", "--postgres", "/run/patchrocket/postgres-dsn", "--watch"]
+    restart: unless-stopped
+    volumes:
+      - state:/app/var
+      - type: bind
+        source: ${PATCHROCKET_DSN_FILE:?Set PATCHROCKET_DSN_FILE to the PostgreSQL DSN file}
+        target: /run/patchrocket/postgres-dsn
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  state:

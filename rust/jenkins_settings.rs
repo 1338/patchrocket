@@ -1,0 +1,114 @@
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    database::read::{Connection, Result},
+    release_poll::jenkins_server,
+    secrets,
+};
+
+#[derive(Deserialize)]
+pub(crate) struct Form {
+    pub(crate) _token: String,
+    endpoint: String,
+    #[serde(default)]
+    reference: String,
+    #[serde(default)]
+    action: String,
+}
+
+pub(crate) fn dashboard(db: &Connection<'_>) -> Result<Vec<Value>> {
+    let mut records = db.query(
+        "SELECT data FROM operator_settings WHERE id LIKE 'jenkins:%' ORDER BY id",
+        &[],
+        |row| {
+            let raw: String = row.get(0)?;
+            let data: Value = serde_json::from_str(&raw)?;
+            Ok(json!({"server":data["server"],"reference":data["reference"]}))
+        },
+    )?;
+    records.sort_by(|left, right| left["server"].as_str().cmp(&right["server"].as_str()));
+    Ok(records)
+}
+
+pub(crate) fn editor(data: &mut Value, server: Option<&str>) {
+    if let Some(server) = server.and_then(jenkins_server) {
+        let reference = data["jenkins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["server"] == server)
+            .map(|entry| entry["reference"].clone());
+        data["jenkins_editor"] = json!({"server":server,"reference":reference});
+    }
+}
+
+pub(crate) fn save(db: &rusqlite::Connection, form: &Form) -> Result<()> {
+    update_sqlite(
+        db,
+        form.endpoint.trim(),
+        form.reference.trim(),
+        form.action == "remove-jenkins",
+    )
+    .map(drop)
+}
+
+pub(crate) fn update_sqlite(
+    db: &rusqlite::Connection,
+    endpoint: &str,
+    reference: &str,
+    remove: bool,
+) -> Result<String> {
+    let (server, id, record) = settings(endpoint, reference, remove)?;
+    if let Some(record) = record {
+        db.execute(
+            "INSERT INTO operator_settings(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+            rusqlite::params![id, record],
+        )?;
+    } else {
+        db.execute(
+            "DELETE FROM operator_settings WHERE id=?1 OR (id LIKE 'jenkins:%' AND json_extract(data,'$.server')=?2)",
+            rusqlite::params![id, server],
+        )?;
+    }
+    Ok(server)
+}
+
+pub(crate) fn update_postgres(
+    tx: &mut postgres::Transaction<'_>,
+    endpoint: &str,
+    reference: &str,
+    remove: bool,
+) -> Result<String> {
+    let (server, id, record) = settings(endpoint, reference, remove)?;
+    if let Some(record) = record {
+        tx.execute(
+            "INSERT INTO operator_settings(id,data) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+            &[&id,&record],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM operator_settings WHERE id=$1 OR (id LIKE 'jenkins:%' AND data::jsonb->>'server'=$2)",
+            &[&id,&server],
+        )?;
+    }
+    Ok(server)
+}
+
+fn settings(
+    endpoint: &str,
+    reference: &str,
+    remove: bool,
+) -> Result<(String, String, Option<String>)> {
+    let server = jenkins_server(endpoint).ok_or("Enter a valid Jenkins base URL.")?;
+    if !remove && !secrets::valid_reference(reference) {
+        return Err("Enter a managed Jenkins credential reference.".into());
+    }
+    let id = format!(
+        "jenkins:{}",
+        &format!("{:x}", Sha256::digest(server.as_bytes()))[..56]
+    );
+    let record = (!remove).then(|| json!({"server":server,"reference":reference}).to_string());
+    Ok((server, id, record))
+}

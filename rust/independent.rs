@@ -33,14 +33,42 @@ pub enum Outcome {
     Failed,
 }
 
-pub fn verify(db: &mut Connection, id: &str, digest: &str) -> Result<Outcome, Error> {
-    verify_with(db, id, Some(digest), crate::preparation::verify_candidate)
+#[derive(Clone, Copy)]
+pub(crate) struct VerificationAudit<'a> {
+    pub actor: &'a str,
+    pub job: Option<i64>,
+}
+
+impl VerificationAudit<'_> {
+    pub(crate) fn annotate(self, mut proof: Value) -> Value {
+        proof["actor"] = json!(self.actor);
+        if let Some(job) = self.job {
+            proof["job"] = json!(job);
+        }
+        proof
+    }
+}
+
+pub(crate) fn verify(
+    db: &mut Connection,
+    id: &str,
+    digest: &str,
+    audit: VerificationAudit<'_>,
+) -> Result<Outcome, Error> {
+    verify_with(
+        db,
+        id,
+        Some(digest),
+        audit,
+        crate::preparation::verify_candidate,
+    )
 }
 
 fn verify_with(
     db: &mut Connection,
     id: &str,
     expected_digest: Option<&str>,
+    audit: VerificationAudit<'_>,
     run_candidate: impl FnOnce(&Connection, &str, &Value) -> Result<bool, Error>,
 ) -> Result<Outcome, Error> {
     let candidate = db
@@ -74,12 +102,12 @@ fn verify_with(
     }
     if strategy == "standalone-binary" && data["native_executable"] == true {
         return crate::executables::workflow::sqlite::verify_independent(
-            db, id, &asset, &raw, &data,
+            db, id, &asset, &raw, &data, audit,
         );
     }
     if strategy == "docker-base" && data["native_docker_base"] == true {
         return crate::docker_base::sqlite::verify_independent(
-            db, id, &asset, &finding, &raw, &data,
+            db, id, &asset, &finding, &raw, &data, audit,
         );
     }
     let iac = strategy == "iac-image" && data["native_iac_preparation"] == true;
@@ -90,10 +118,12 @@ fn verify_with(
     };
     let reconstruction = if iac {
         match &target {
-            Some(target) => match crate::iac_preparation::reconstruct_candidate(target, &data) {
-                Ok(()) => Outcome::StructuralPassed,
-                Err(note) => Outcome::Rejected(note),
-            },
+            Some(target) => {
+                match crate::iac_preparation::reconstruct_candidate(db, target, &data) {
+                    Ok(()) => Outcome::StructuralPassed,
+                    Err(note) => Outcome::Rejected(note),
+                }
+            }
             None => Outcome::Rejected(
                 "The Deployment trace changed. Refresh inventory and prepare again.",
             ),
@@ -154,7 +184,7 @@ fn verify_with(
             &tx,
             id,
             "independent",
-            iac_proof(&data, execution == Some(true)),
+            audit.annotate(iac_proof(&data, execution == Some(true))),
         )?;
     }
     let outcome = match execution {
@@ -175,7 +205,7 @@ fn verify_with(
                     &tx,
                     id,
                     "independent",
-                    json!({"passed":passed,"patch_sha256":data["patch_sha256"]}),
+                    audit.annotate(json!({"passed":passed,"patch_sha256":data["patch_sha256"]})),
                 )?;
             }
             if passed {
@@ -191,9 +221,150 @@ fn verify_with(
     Ok(outcome)
 }
 
+pub(crate) fn finish_without_proof(
+    db: &mut Connection,
+    job: &crate::queue::ClaimedJob,
+    audit: VerificationAudit<'_>,
+    reason: &str,
+) -> Result<&'static str, Error> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !job.fail(&tx, crate::worker::now(), reason)? {
+        return Ok("lease_lost");
+    }
+    if let Some(id) = job.payload["id"]
+        .as_str()
+        .filter(|id| crate::server::change_id(id))
+    {
+        let has_proof = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit WHERE change_id=?1 AND kind='independent'
+             AND json_extract(data, '$.job')=?2)",
+            params![id, job.id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_proof {
+            append_audit(
+                &tx,
+                id,
+                "independent_unavailable",
+                audit.annotate(json!({})),
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok("failed")
+}
+
 fn iac_proof(data: &Value, passed: bool) -> Value {
     json!({"passed":passed,"patch_sha256":data["patch_sha256"],"image_verification":data["image_verification"]})
 }
+
+pub(crate) fn audit_job_url(job: i64) -> String {
+    format!("/settings/audit?kind=independent_verification&target={job}")
+}
+
+pub(crate) fn enqueue_sqlite(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    digest: &str,
+    actor: &str,
+) -> Result<(), Error> {
+    let active: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rust_jobs WHERE kind='verify-dependency'
+         AND finished_at IS NULL AND json_extract(payload,'$.id')=?1
+         AND json_extract(payload,'$.patch_sha256')=?2)",
+        params![id, digest],
+        |row| row.get(0),
+    )?;
+    if !active {
+        let mut payload = json!({"id":id,"patch_sha256":digest,"actor":actor});
+        let transport = verification_placement(
+            &crate::database::read::Connection::Sqlite(tx),
+            id,
+            &mut payload,
+            false,
+        )?;
+        let job = crate::queue::enqueue(
+            tx,
+            &transport,
+            "verify-dependency",
+            &payload,
+            crate::worker::now(),
+        )?;
+        let audit = VerificationAudit {
+            actor,
+            job: Some(job),
+        };
+        append_audit(tx, id, "independent_queued", audit.annotate(json!({})))?;
+    }
+    Ok(())
+}
+
+fn placed_repository_asset(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+) -> Result<Option<String>, Error> {
+    db.one(
+        "SELECT asset_id FROM changes WHERE id=?1 AND (strategy IN ('composer','npm')
+          OR (strategy='docker-base' AND CAST(json_extract(data, '$.native_docker_base') AS TEXT) IN ('1','true'))
+          OR (strategy='standalone-binary' AND CAST(json_extract(data, '$.native_executable') AS TEXT) IN ('1','true')))",
+        &[&id],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn verification_placement(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+    payload: &mut Value,
+    lock: bool,
+) -> Result<String, Error> {
+    if let Some((repository, data)) = iac_placement_candidate(db, id)? {
+        return crate::iac_preparation::place_job(db, &repository, &data, payload, lock);
+    }
+    match placed_repository_asset(db, id)? {
+        Some(asset) => crate::asset_schedules::place_repository_job(db, &asset, payload, lock),
+        None => Ok("jobs".to_owned()),
+    }
+}
+
+pub(crate) fn verification_matches(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+    payload: &Value,
+    transport: &str,
+) -> Result<bool, Error> {
+    if let Some((repository, data)) = iac_placement_candidate(db, id)? {
+        return crate::iac_preparation::job_placement_matches(
+            db,
+            &repository,
+            &data,
+            payload,
+            transport,
+        );
+    }
+    match placed_repository_asset(db, id)? {
+        Some(asset) => {
+            crate::asset_schedules::repository_job_matches(db, &asset, payload, transport)
+        }
+        None => Ok(transport == "jobs"),
+    }
+}
+
+fn iac_placement_candidate(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+) -> Result<Option<(String, Value)>, Error> {
+    db.one(
+        "SELECT asset_id,data FROM changes WHERE id=?1 AND strategy='iac-image'
+            AND CAST(json_extract(data, '$.native_iac_preparation') AS TEXT) IN ('1','true')",
+        &[&id],
+        |row| {
+            let raw: String = row.get(1)?;
+            Ok((row.get(0)?, serde_json::from_str(&raw)?))
+        },
+    )
+}
+pub(crate) const WORKER_CHANGED: &str = "The repository inputs have no matching worker placement for this verification. Review repository Settings and queue a new check.";
 
 fn append_audit(db: &Connection, id: &str, kind: &str, audit: Value) -> Result<(), Error> {
     let mut random = [0; 6];
@@ -512,6 +683,11 @@ impl Git<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FIXTURE_AUDIT: VerificationAudit<'_> = VerificationAudit {
+        actor: "fixture-verifier",
+        job: Some(42),
+    };
     use crate::policy::{ApprovalPolicy, IndependentProof};
 
     fn fixture() -> (tempfile::TempDir, Value) {
@@ -559,6 +735,59 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_queued_candidate_records_the_job_without_approval_proof() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(crate::queue::SCHEMA).unwrap();
+        let change = "c".repeat(24);
+        let id = crate::queue::enqueue(
+            &db,
+            "jobs",
+            "verify-dependency",
+            &json!({"id":change,"patch_sha256":"stale","actor":"fixture-verifier"}),
+            crate::worker::now(),
+        )
+        .unwrap();
+        let job = crate::queue::claim(&mut db, "jobs", crate::worker::now(), 3600)
+            .unwrap()
+            .unwrap();
+        let audit = VerificationAudit {
+            actor: "fixture-verifier",
+            job: Some(id),
+        };
+        assert_eq!(
+            finish_without_proof(&mut db, &job, audit, "Candidate missing").unwrap(),
+            "failed"
+        );
+        assert_eq!(
+            finish_without_proof(&mut db, &job, audit, "Candidate missing").unwrap(),
+            "lease_lost"
+        );
+        let report = crate::operational_audit::report(
+            &crate::database::read::Connection::Sqlite(&db),
+            &[
+                ("kind".into(), "independent_verification".into()),
+                ("target".into(), id.to_string()),
+            ]
+            .into(),
+        )
+        .unwrap();
+        let events = report["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["outcome"], "No proof produced");
+        assert_eq!(events[0]["actor"], "fixture-verifier");
+        assert_eq!(events[0]["job"], id);
+        let proof_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM audit WHERE kind='independent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(proof_count, 0);
+    }
+
+    #[test]
     fn checks_exact_commit_patch_paths_and_lockfile_using_isolated_objects() {
         let (_scratch, mut data) = fixture();
         assert_eq!(inspect("npm", &data), Outcome::StructuralPassed);
@@ -591,7 +820,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            verify_with(&mut db, &id, None, |_, _, _| Err(
+            verify_with(&mut db, &id, None, FIXTURE_AUDIT, |_, _, _| Err(
                 "Worker profile unavailable".into()
             ))
             .unwrap(),
@@ -630,30 +859,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            verify_with(&mut db, &id, None, |_, strategy, candidate| {
-                assert_eq!(strategy, "npm");
-                assert_eq!(*candidate, data);
-                Ok(true)
-            })
+            verify_with(
+                &mut db,
+                &id,
+                None,
+                FIXTURE_AUDIT,
+                |_, strategy, candidate| {
+                    assert_eq!(strategy, "npm");
+                    assert_eq!(*candidate, data);
+                    Ok(true)
+                }
+            )
             .unwrap(),
             Outcome::Passed
         );
-        assert!(matches!(verify_with(&mut db,&id, None, |db,_,_| {
+        assert_eq!(
+            verify_with(&mut db, &id, None, FIXTURE_AUDIT, |_, _, _| Ok(false)).unwrap(),
+            Outcome::Failed
+        );
+        assert!(matches!(verify_with(&mut db,&id, None, FIXTURE_AUDIT, |db,_,_| {
             db.execute("UPDATE changes SET data = json_set(data, '$.patch_sha256', 'changed') WHERE id = ?1", [&id])?;
             Ok(false)
         }).unwrap(),Outcome::Rejected(_)));
         let mut statement = db
-            .prepare("SELECT data FROM audit WHERE change_id = ?1 AND kind = 'independent'")
+            .prepare(
+                "SELECT data FROM audit WHERE change_id = ?1 AND kind = 'independent' ORDER BY id",
+            )
             .unwrap();
         let proofs = statement
             .query_map([&id], |row| row.get::<_, String>(0))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        assert_eq!(proofs.len(), 1);
+        assert_eq!(proofs.len(), 2);
         assert_eq!(
             serde_json::from_str::<Value>(&proofs[0]).unwrap(),
-            json!({"passed":true,"patch_sha256":data["patch_sha256"]})
+            json!({"passed":true,"actor":"fixture-verifier","job":42,"patch_sha256":data["patch_sha256"]})
         );
+        let report = crate::operational_audit::report(
+            &crate::database::read::Connection::Sqlite(&db),
+            &[("kind".into(), "independent_verification".into())].into(),
+        )
+        .unwrap();
+        let outcomes: Vec<_> = report["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["outcome"].as_str().unwrap())
+            .collect();
+        assert_eq!(outcomes, ["Failed", "Passed"]);
     }
 }

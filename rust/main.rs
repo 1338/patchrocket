@@ -47,6 +47,13 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let command = args.next();
 
     match (command.as_deref(), args.next()) {
+        (Some("--version"), None) => {
+            writeln!(
+                io::stdout().lock(),
+                "PatchRocket {}",
+                env!("CARGO_PKG_VERSION")
+            )?;
+        }
         (
             Some(
                 command @ ("change" | "policy" | "release" | "scan-schedule" | "fleet"
@@ -87,6 +94,220 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                     &mut output,
                 )?,
             }
+        }
+        (Some("compare-image-render"), Some(before)) => {
+            let usage = "usage: patchrocket compare-image-render (BASELINE_YAML CANDIDATE_YAML | --kustomize REPOSITORY OVERLAY BASELINE_COMMIT CANDIDATE_COMMIT | --argo-kustomize DEPLOY_REPOSITORY APPLICATION_FILE BASELINE_COMMIT CANDIDATE_COMMIT SOURCE_REPOSITORY | --helm CHART_TGZ RELEASE NAMESPACE VALUES BASELINE_PIN CANDIDATE_PIN [--expect-chart-sha256 sha256:DIGEST]) [--expect-deployment-pin|--expect-deployment-tag NAMESPACE DEPLOYMENT CONTAINER BEFORE_IMAGE AFTER_IMAGE]";
+            let after = args.next().ok_or(usage)?;
+            let kustomize = if before == "--kustomize" {
+                Some((
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                ))
+            } else {
+                None
+            };
+            let argo = if before == "--argo-kustomize" {
+                Some((
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                ))
+            } else {
+                None
+            };
+            let helm = if before == "--helm" {
+                Some((
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                    args.next().ok_or(usage)?,
+                ))
+            } else {
+                None
+            };
+            let expectation: Vec<_> = args.by_ref().collect();
+            let (expected_chart, expectation) = match expectation.as_slice() {
+                [flag, digest, rest @ ..] if helm.is_some() && flag == "--expect-chart-sha256" => {
+                    (Some(digest.as_str()), rest)
+                }
+                rest => (None, rest),
+            };
+            let expected = match expectation {
+                [] => None,
+                [flag, namespace, deployment, container, before, after]
+                    if matches!(
+                        flag.as_str(),
+                        "--expect-deployment-pin" | "--expect-deployment-tag"
+                    ) =>
+                {
+                    Some((flag, namespace, deployment, container, before, after))
+                }
+                _ => return Err(usage.into()),
+            };
+            let report = if let Some((file, baseline, candidate, source)) = argo {
+                patchrocket::render_comparison::compare_application_commits(
+                    std::path::Path::new(&after),
+                    &file,
+                    &baseline,
+                    &candidate,
+                    std::path::Path::new(&source),
+                )?
+            } else if let Some((overlay, baseline, candidate)) = kustomize {
+                patchrocket::render_comparison::compare_commits(
+                    std::path::Path::new(&after),
+                    std::path::Path::new(&overlay),
+                    &baseline,
+                    &candidate,
+                )?
+            } else if let Some((release, namespace, values, baseline, candidate)) = helm {
+                patchrocket::render_comparison::compare_helm_values(
+                    std::path::Path::new(&after),
+                    &release,
+                    &namespace,
+                    std::path::Path::new(&values),
+                    std::path::Path::new(&baseline),
+                    std::path::Path::new(&candidate),
+                    expected_chart,
+                )?
+            } else {
+                patchrocket::render_comparison::compare_files(
+                    std::path::Path::new(&before),
+                    std::path::Path::new(&after),
+                )?
+            };
+            serde_json::to_writer_pretty(io::stdout().lock(), &report)?;
+            writeln!(io::stdout().lock())?;
+            if let Some((flag, namespace, deployment, container, before, after)) = expected {
+                if flag == "--expect-deployment-tag" {
+                    report
+                        .verify_deployment_tag(namespace, deployment, container, before, after)?;
+                } else {
+                    report
+                        .verify_deployment_pin(namespace, deployment, container, before, after)?;
+                }
+            }
+        }
+        (Some("prepare-argo-kustomize-pin"), Some(repository)) => {
+            use std::path::Path;
+            let fields: Vec<_> = args.collect();
+            let [
+                revision,
+                file,
+                source,
+                namespace,
+                deployment,
+                container,
+                before,
+                after,
+            ] = fields.as_slice()
+            else {
+                return Err("usage: patchrocket prepare-argo-kustomize-pin DEPLOY_REPOSITORY COMMIT APPLICATION_FILE SOURCE_REPOSITORY NAMESPACE DEPLOYMENT CONTAINER BEFORE_PIN AFTER_PIN".into());
+            };
+            let patch = patchrocket::render_comparison::prepare_application_pin(
+                &patchrocket::render_comparison::ArgoKustomizePin {
+                    deployment_repository: Path::new(&repository),
+                    application_file: file,
+                    deployment_revision: revision,
+                    source_repository: Path::new(source),
+                    namespace,
+                    deployment,
+                    container,
+                    before,
+                    after,
+                },
+            )?;
+            io::stdout().lock().write_all(patch.as_bytes())?;
+        }
+        (Some("prepare-argo-helm-pin"), Some(repository)) => {
+            let fields: Vec<_> = args.collect();
+            let (fields, advance_values) = match fields.as_slice() {
+                [fields @ .., flag] if flag == "--advance-values" => (fields, true),
+                fields => (fields, false),
+            };
+            let [
+                revision,
+                application,
+                chart,
+                values,
+                namespace,
+                deployment,
+                container,
+                before,
+                after,
+            ] = fields
+            else {
+                return Err("usage: patchrocket prepare-argo-helm-pin DEPLOY_REPOSITORY COMMIT APPLICATION_FILE CHART_REPOSITORY VALUES_REPOSITORY NAMESPACE DEPLOYMENT CONTAINER BEFORE_IMAGE AFTER_IMAGE [--advance-values]".into());
+            };
+            let patch = patchrocket::render_comparison::prepare_argo_helm_pin(
+                &patchrocket::render_comparison::ArgoHelmPin {
+                    deployment_repository: std::path::Path::new(&repository),
+                    deployment_revision: revision,
+                    application_file: application,
+                    chart_repository: std::path::Path::new(chart),
+                    values_repository: std::path::Path::new(values),
+                    namespace,
+                    deployment,
+                    container,
+                    before,
+                    after,
+                    advance_values,
+                },
+            )?;
+            io::stdout().lock().write_all(patch.as_bytes())?;
+        }
+        (Some("prepare-helm-pin"), Some(chart)) => {
+            use std::path::Path;
+
+            let committed = chart == "--committed-chart";
+            let chart = if committed {
+                args.next().ok_or("Supply the committed chart path.")?
+            } else {
+                chart
+            };
+            let fields: Vec<_> = args.collect();
+            let [
+                chart_sha256,
+                release,
+                namespace,
+                repository,
+                revision,
+                values_file,
+                pin_file,
+                value_path,
+                deployment,
+                container,
+                before,
+                after,
+            ] = fields.as_slice()
+            else {
+                return Err("usage: patchrocket prepare-helm-pin [--committed-chart] CHART_TGZ CHART_SHA256 RELEASE NAMESPACE REPOSITORY COMMIT VALUES_FILE PIN_FILE VALUE_PATH DEPLOYMENT CONTAINER BEFORE_PIN AFTER_PIN".into());
+            };
+            use patchrocket::render_comparison::HelmChart;
+            let patch = patchrocket::render_comparison::prepare_helm_pin(
+                &patchrocket::render_comparison::HelmPin {
+                    chart: if committed {
+                        HelmChart::Committed(&chart)
+                    } else {
+                        HelmChart::Local(Path::new(&chart))
+                    },
+                    chart_sha256,
+                    release,
+                    namespace,
+                    repository: Path::new(repository),
+                    revision,
+                    values_file,
+                    pin_file,
+                    value_path,
+                    deployment,
+                    container,
+                    before,
+                    after,
+                },
+            )?;
+            io::stdout().lock().write_all(patch.as_bytes())?;
         }
         (Some("demo"), Some(action)) => {
             let change = args.next();
@@ -140,6 +361,21 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 .build()?
                 .block_on(server::serve(address, public, database))?;
         }
+        (Some("bootstrap"), Some(option)) if option == "--if-needed" => {
+            let address: std::net::SocketAddr =
+                args.next().as_deref().unwrap_or("127.0.0.1:8080").parse()?;
+            if args.next().is_some() || !address.ip().is_loopback() || address.port() == 0 {
+                return Err("usage: patchrocket bootstrap --if-needed [LOOPBACK_ADDRESS]".into());
+            }
+            let mut connection = database::initialize(std::path::Path::new("var/patchrocket.db"))?;
+            initialize_local_secret()?;
+            if let Some(code) = auth::issue_initial_bootstrap(&mut connection)? {
+                writeln!(
+                    io::stdout().lock(),
+                    "Setup URL: http://{address}/setup\nOne-time administrator setup code: {code}"
+                )?;
+            }
+        }
         (Some("bootstrap"), Some(option)) if option == "--postgres" => {
             let dsn_file = args
                 .next()
@@ -187,9 +423,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("var/patchrocket.db"));
             let mut connection = database::initialize(&database)?;
-            if database == std::path::Path::new("var/patchrocket.db") {
-                initialize_local_secret()?;
-            }
+            initialize_local_secret()?;
             writeln!(
                 io::stdout().lock(),
                 "{}",
@@ -235,11 +469,28 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 Arc,
                 atomic::{AtomicBool, Ordering},
             };
-            let watch = match (args.next().as_deref(), args.next()) {
-                (Some("--watch"), None) => true,
-                (None, None) => false,
-                _ => return Err("usage: patchrocket worker [DATABASE_PATH] [--watch]".into()),
+            const USAGE: &str =
+                "usage: patchrocket worker [DATABASE_PATH] [--watch] [--identity-file PATH]";
+            let (database, first_option) = match database {
+                Some(option) if option.starts_with("--") => (None, Some(option)),
+                database => (database, None),
             };
+            let mut options = first_option.into_iter().chain(args);
+            let mut watch = false;
+            let mut identity_file = None;
+            while let Some(option) = options.next() {
+                match option.as_str() {
+                    "--watch" if !watch => watch = true,
+                    "--identity-file" if identity_file.is_none() => {
+                        let path = options
+                            .next()
+                            .filter(|path| !path.is_empty() && !path.starts_with("--"))
+                            .ok_or(USAGE)?;
+                        identity_file = Some(PathBuf::from(path));
+                    }
+                    _ => return Err(USAGE.into()),
+                }
+            }
             let database = database
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("var/patchrocket.db"));
@@ -248,9 +499,15 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_signal = Arc::clone(&stop);
                 ctrlc::set_handler(move || stop_signal.store(true, Ordering::Relaxed))?;
-                worker::run_forever(&mut connection, &stop)?;
+                worker::run_forever_with_identity(
+                    &mut connection,
+                    &stop,
+                    identity_file.as_deref(),
+                )?;
             } else {
-                serde_json::to_writer(io::stdout().lock(), &worker::run_once(&mut connection)?)?;
+                let result =
+                    worker::run_once_with_identity(&mut connection, identity_file.as_deref())?;
+                serde_json::to_writer(io::stdout().lock(), &result)?;
                 writeln!(io::stdout().lock())?;
             }
         }
@@ -427,7 +684,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         }
         _ => {
             return Err(
-                "usage: patchrocket serve | bootstrap | migrate | worker | mcp | import-postgres | stage-deployment | observe-deployment | rollout | rollback | run-rollouts | poll-releases | verify-iac | observe-kubernetes | change | policy | release | scan-schedule | fleet | inventory | demo | codex-smoke"
+                "usage: patchrocket --version | serve | bootstrap | migrate | worker | mcp | import-postgres | stage-deployment | observe-deployment | rollout | rollback | run-rollouts | poll-releases | verify-iac | observe-kubernetes | compare-image-render | prepare-argo-kustomize-pin | prepare-argo-helm-pin | prepare-helm-pin | change | policy | release | scan-schedule | fleet | inventory | demo | codex-smoke"
                     .into(),
             );
         }

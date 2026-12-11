@@ -11,6 +11,7 @@ export const gettingStartedDiscoverySection = 'getting-started-discovery';
 export const gettingStartedChoicePrefix = 'getting-started-connect-';
 export const workerInstallationChecks = {
     jobs: 'getting-started-inventory-worker',
+    'release-checks': 'getting-started-inventory-worker',
     kubernetes_checks: 'getting-started-checks-worker',
 };
 const settingsCatalogOriginKey = 'patchrocket.settings.catalog-origin';
@@ -89,7 +90,7 @@ export function isInventoryJobPath(path, id) {
 
 export function inventoryJobUrl(id, queuePath = '/app/queue') {
     const url = new URL(queuePath, location.origin);
-    for (const parameter of ['inventory_page', ...inventoryJobFilters]) url.searchParams.delete(parameter);
+    for (const parameter of ['inventory_page', 'inventory_scan_job', 'inventory_cloud_job', ...inventoryJobFilters]) url.searchParams.delete(parameter);
     url.searchParams.set('inventory_connection', id);
     url.hash = inventoryJobsSection + '/' + id;
     return url.pathname + url.search + url.hash;
@@ -100,7 +101,9 @@ export function failedScanAssetsUrl(connectionId) {
 }
 
 export function connectionEditUrl({ kind, id }) {
+    if (kind === 'cloud') return editUrl('/settings/delivery-discovery', 'edit', id, '#cloud-discovery-editor');
     if (kind === 'cluster') return editUrl('/app/clusters', 'edit', id);
     if (kind === 'repository') return editUrl('/app/repositories', 'edit', id);
+    if (kind === 'vm') return editUrl('/settings/linux-hosts', 'edit', id, '#linux-host-editor');
     return editUrl('/settings/connections', 'edit', id, '#connection-' + kind);
 }

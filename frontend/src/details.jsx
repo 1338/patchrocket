@@ -1,3 +1,4 @@
+import { MaintenanceWindow, WindowRange } from './maintenance-window.jsx';
 import { VmPackageUpdates } from './vm-packages.jsx';
 import { assetScanStates, assetScheduleStates, remediationStatus, remediationStrategy, Severity, Status } from './evidence-labels.jsx';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
@@ -8,6 +9,7 @@ import { followsLink, SectionAnchor, SectionNavigation } from './section-navigat
 import { ConnectionEditorError, useFormErrorFocus } from './form-errors.jsx';
 import { DataTable as Table, findingColumns, FindingRow, InventoryTime, Pager } from './inventory.jsx';
 import { CopyLink } from './copy-link.jsx';
+import { JenkinsJobCredentialFields, UtcTime } from './settings.jsx';
 
 const dashboardReturnPathLimit = 4096;
 const remediationAttemptPath = /^\/remediations\/[a-f0-9]{24}$/;
@@ -90,23 +92,61 @@ function BuildSources({ sources }) {
     </Panel>;
 }
 
+function argoValuesPermalink(repository, revision, path) {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision)) return null;
+    const remote = /^https?:\/\/(github\.com|gitlab\.com|bitbucket\.org)\/(.+)$/.exec(repository);
+    if (!remote) return null;
+    const [, host, project] = remote;
+    const segments = project.replace(/\.git$/, '').split('/');
+    const safeSegment = segment => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(segment);
+    if (segments.length < 2 || (host !== 'gitlab.com' && segments.length !== 2)
+        || !segments.every(safeSegment) || !path.split('/').every(safeSegment)) return null;
+    const fileRoute = { 'github.com': 'blob', 'gitlab.com': '-/blob', 'bitbucket.org': 'src' }[host];
+    return 'https://' + host + '/' + segments.join('/') + '/' + fileRoute + '/' + revision + '/' + path;
+}
+
 function ArgoSources({ sources }) {
     if (!sources.length) return null;
-    return <Table columns={['Repository', 'Revision', 'Chart and values']}>
+    const valuesSource = file => {
+        const match = /^\$([^/]+)\/(.+)$/.exec(file);
+        if (!match) return null;
+        const owners = sources.filter(source => source.ref === match[1]);
+        if (owners.length !== 1) return { label: 'Values source could not be resolved' };
+        const [owner] = owners;
+        const path = match[2];
+        const revision = owner.synced_revision || owner.revision;
+        return {
+            label: [owner.repository, revision, path].filter(Boolean).join(' · '),
+            url: argoValuesPermalink(owner.repository, revision, path),
+        };
+    };
+    return <Table columns={['Repository', 'Revision', 'Source configuration']}>
         {sources.map((source, index) => <tr key={index}>
             <td class="anywhere">{source.repository}{source.ref && <small>Values alias ${source.ref}</small>}</td>
             <td class="anywhere">{source.revision || 'Default'}{source.synced_revision && <small>Synced {source.synced_revision}</small>}</td>
             <td class="anywhere">{source.chart || source.path}
                 {source.release && <small>Release {source.release}</small>}
-                {source.image_tag && <small>Declared image tag {source.image_tag}</small>}
-                {source.values_files.map(file => <small key={file}>{file}</small>)}
+                {source.image_tag && <small>{{
+                    parameter: 'Application Helm parameter image.tag',
+                    values_object: 'Application Helm inline value image.tag',
+                }[source.image_tag_origin] || 'Declared image tag'} {source.image_tag}</small>}
+                {source.kustomize_images?.map((image, index) => <small key={index}>
+                    Application Kustomize image override <span class="mono">{image}</span>
+                </small>)}
+                {source.values_files.map(file => {
+                    const owner = valuesSource(file);
+                    return <small key={file}>{file}{owner && <><br/>{owner.url
+                        ? <a href={owner.url} rel="noreferrer">{owner.label}</a>
+                        : owner.label}</>}</small>;
+                })}
             </td>
         </tr>)}
     </Table>;
 }
 
-function ArgoApplication({ argo }) {
+function ArgoApplication({ argo, assetId }) {
     const observation = argo.observation;
+    const operation = observation?.sync_operation;
     return <div id="gitops" role="region" aria-label="GitOps" tabIndex={-1}>
         {argo.declarations.map((definition, index) => <Panel key={definition.url ?? index} title="GitOps declaration"
             actions={<Link href={definition.url}>Infrastructure repository</Link>}>
@@ -115,12 +155,20 @@ function ArgoApplication({ argo }) {
             </p>
             <ArgoSources sources={definition.sources}/>
         </Panel>)}
-        {observation && <Panel title="Argo CD observation">
+        {observation && <Panel title="Argo CD observation" actions={<Link href={
+            '/settings/audit?' + new URLSearchParams({ kind: 'argo_sync_observed', target: assetId })
+        }>View sync audit</Link>}>
             <p class="empty">{argo.context} / {argo.namespace} · {date(observation.observed_at)}<br/>
                 Sync {observation.sync || 'Unknown'} · Health {observation.health || 'Unknown'}
                 {observation.destination && <> · Destination {observation.destination}</>}
             </p>
             <ArgoSources sources={observation.sources}/>
+            {operation && <p class="empty">
+                Latest sync operation · {operation.phase}
+                {' · '}{operation.actor || (operation.automated ? 'Automated' : 'Initiator unavailable')}
+                {operation.finished_at && <> · Finished {date(operation.finished_at)}</>}
+                {operation.revisions.map(revision => <small class="mono anywhere" key={revision}>{revision}</small>)}
+            </p>}
         </Panel>}
     </div>;
 }
@@ -131,6 +179,7 @@ const relationLabels = {
     BUILT_FROM: ['Built from', 'Build output'],
     BUILD_SOURCE: ['Build source', 'Build target'],
     DEPLOYED_FROM: ['Deployed from', 'Deployment target'],
+    PROVISIONED_FROM: ['Provisioned from', 'Provisioned host'],
     MANAGED_BY: ['Managed by', 'Manages'],
     ASSOCIATED_SOURCE: ['Associated source', 'Source for'],
 };
@@ -158,7 +207,7 @@ function relatedAssetHref(target, edge) {
     source.hash = relationAnchor + edge;
     // Preserve this page when the previous return path would exceed the dashboard's URL limit.
     if (source.pathname.length + source.search.length + source.hash.length > dashboardReturnPathLimit) source.searchParams.delete('from');
-    return withReturnPath(target + '#asset-title', source.pathname + source.search + source.hash);
+    return withReturnPath(target.includes('#') ? target : target + '#asset-title', source.pathname + source.search + source.hash);
 }
 
 function RelatedAssets({ links, linkRepository, onSectionChange }) {
@@ -216,10 +265,15 @@ function RelatedAssets({ links, linkRepository, onSectionChange }) {
                 {pageCount > 1 ? `Showing ${offset + 1}–${offset + visible.length} of ${matches.length} relationships.`
                     : `Showing ${matches.length} of ${links.length} relationships.`}
             </p>}
-            {visible.map(link => <a key={link.edge} id={relationAnchor + link.edge} class="asset-row" href={relatedAssetHref(link.url, link.edge)}>
-                <span class="anywhere"><strong>{link.name}</strong><small>{link.type} · {link.discovery} · {date(link.observed_at)}</small></span>
+            {visible.map(link => <div key={link.edge}><a id={relationAnchor + link.edge} class="asset-row" href={relatedAssetHref(link.url, link.edge)}>
+                <span class="anywhere"><strong>{link.name}</strong><small>{link.type} · {link.discovery} · {date(link.observed_at)}</small>
+                    {link.provisioning_file && <small>{link.provisioning_file}</small>}
+                    {link.provisioning_revision && <small>Revision when linked <code>{link.provisioning_revision}</code></small>}
+                    {link.provisioning_file_issue && <small>{link.provisioning_file_issue}</small>}</span>
                 <span class="relation">{link.relation}</span>
-            </a>)}
+            </a>{link.repair_url && <div class="settings-content">
+                <a href={link.repair_url}>Review provisioning file</a>
+            </div>}</div>)}
         </div>
         <EvidencePages label="Related asset pages" page={page} total={pageCount} move={moveToPage}/>
     </Panel>;
@@ -236,27 +290,357 @@ function EvidencePages({ label, page, total, move }) {
     </nav>;
 }
 
-function Infrastructure({ report }) {
+function readInfrastructureView() {
+    const params = new URLSearchParams(location.search);
+    const page = Number(params.get('infra_page'));
+    return { path: params.get('infra_path') ?? '', exact: params.get('infra_exact') === '1',
+        overlay: params.get('infra_overlay') ?? '',
+        overlayScope: params.has('infra_overlay') && params.get('infra_scope') === '1',
+        page: Number.isSafeInteger(page) && page > 0 ? page : 1 };
+}
+
+const infrastructureOverrides = 'infrastructure-overrides';
+
+const planActions = new Map([
+    ['no-op', 'No change'], ['create', 'Create'], ['read', 'Read'], ['update', 'Update'],
+    ['delete', 'Delete'], ['forget', 'Remove from state'], ['delete,create', 'Replace (delete first)'],
+    ['create,delete', 'Replace (create first)'],
+]);
+
+function terraformPlanRows(changes, addressFor) {
+    return changes.flatMap((entry, index) => {
+        const address = addressFor(entry);
+        const actions = entry?.change?.actions;
+        if (typeof address !== 'string' || !address || !Array.isArray(actions) || !actions.length) {
+            throw new Error('Invalid plan entry');
+        }
+        const action = planActions.get(actions.join(',')) ?? 'Unsupported action';
+        const moved = typeof entry.previous_address === 'string' && entry.previous_address !== address;
+        const importing = entry.change.importing != null;
+        if (action === 'No change' && !moved && !importing) return [];
+        return [{ index, address, action: action === 'No change' && importing ? 'Import' : action === 'No change' ? 'Move' : action,
+            previous: moved ? entry.previous_address : null, importing: importing && action !== 'No change',
+            deposed: typeof entry.deposed === 'string' }];
+    });
+}
+
+function TerraformPlanReview({ declarations, sourceFileHref, reviewToken, assetId, revision }) {
+    const [review, setReview] = useState(null);
+    const attempt = useRef(0);
+    async function readPlan(event) {
+        const file = event.currentTarget.files[0];
+        const request = ++attempt.current;
+        setReview(null);
+        if (!file) return;
+        if (file.size > 20 * 1024 * 1024) {
+            setReview({ error: 'Choose a plan JSON file up to 20 MiB.' });
+            return;
+        }
+        try {
+            const bytes = await file.arrayBuffer();
+            const plan = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+            if (typeof plan?.format_version !== 'string' || !/^1\.\d+$/.test(plan.format_version)
+                || !plan.configuration || !['resource_changes', 'resource_drift'].every(
+                    key => plan[key] == null || Array.isArray(plan[key]))
+                || (plan.output_changes != null && (typeof plan.output_changes !== 'object' || Array.isArray(plan.output_changes)))) {
+                throw new Error('Invalid plan');
+            }
+            const resources = terraformPlanRows(plan.resource_changes ?? [], entry => entry?.address);
+            const drift = terraformPlanRows(plan.resource_drift ?? [], entry => entry?.address);
+            const outputs = terraformPlanRows(Object.entries(plan.output_changes ?? {}).map(([address, change]) => ({ address, change })),
+                entry => entry.address);
+            const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+            const digest = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
+            if (request === attempt.current) {
+                setReview({ resources, drift, outputs, digest, errored: plan.errored === true,
+                    incomplete: plan.complete === false || (Array.isArray(plan.deferred_changes) && plan.deferred_changes.length > 0),
+                    nonApplyable: plan.applyable === false });
+            }
+        } catch {
+            if (request === attempt.current) setReview({ error: 'Choose a Terraform or OpenTofu plan exported with show -json.' });
+        }
+    }
+
+    return <details>
+        <summary>Review Terraform or OpenTofu plan</summary>
+        <div class="settings-content">
+            <label>Plan JSON file<input type="file" accept=".json,application/json" onChange={readPlan}/></label>
+            <p class="form-hint">Open the JSON from <code>terraform show -json</code> or <code>tofu show -json</code>. The file stays in this tab. Use your pipeline’s evidence to confirm the repository and Git revision.</p>
+            {review?.error && <p class="notice warning" role="alert">{review.error}</p>}
+            {review?.digest && <>
+                <p class="anywhere" role="status">Plan JSON SHA-256 <code>{review.digest}</code></p>
+                {review.errored && <p class="notice warning">Planning failed. The listed changes may be partial.</p>}
+                {review.incomplete && <p class="notice warning">The plan is incomplete or contains deferred changes.</p>}
+                {review.nonApplyable && <p class="form-hint">The plan reports that it cannot be applied.</p>}
+                <TerraformPlanChanges key={review.digest + '-resources'} title="Planned resource changes" rows={review.resources}
+                    declarations={declarations} sourceFileHref={sourceFileHref}/>
+                <TerraformPlanChanges key={review.digest + '-drift'} title="Observed resource drift" rows={review.drift}
+                    declarations={declarations} sourceFileHref={sourceFileHref}/>
+                <TerraformPlanChanges key={review.digest + '-outputs'} title="Planned output changes" rows={review.outputs}/>
+                {reviewToken && <form key={review.digest} class="settings-form" aria-label="Record infrastructure plan review"
+                    method="post" action={'/assets/' + assetId + '/plan-review'} target="_blank" rel="noopener">
+                    <input type="hidden" name="_token" value={reviewToken}/>
+                    <input type="hidden" name="digest" value={review.digest}/>
+                    <input type="hidden" name="revision" value={revision}/>
+                    <label class="anywhere"><input type="checkbox" name="confirmed" value="yes" required/>
+                        I verified that this plan was generated for this repository at commit <code>{revision}</code>.
+                    </label>
+                    <div class="actions"><button class="button secondary">Record plan review (new tab)</button></div>
+                    {!review.errored && !review.incomplete && !review.nonApplyable && <TerraformApplyAuthorization/>}
+                </form>}
+            </>}
+            {reviewToken && <div class="actions">
+                <a href={'/settings/audit?kind=infrastructure_plan_review&target=' + encodeURIComponent(assetId)}>View recorded plan reviews</a>
+                <a href={'/settings/audit?kind=infrastructure_plan_authorization&target=' + encodeURIComponent(assetId)}>View apply authorizations</a>
+                <a href={'/settings/audit?kind=infrastructure_plan_apply&target=' + encodeURIComponent(assetId)}>View reported applies</a>
+                <a href={'/settings/audit?kind=infrastructure_plan_apply_started&target=' + encodeURIComponent(assetId)}>View apply starts</a>
+            </div>}
+        </div>
+    </details>;
+}
+
+function TerraformApplyAuthorization() {
+    const [binaryDigest, setBinaryDigest] = useState('');
+    const [target, setTarget] = useState('');
+    const [error, setError] = useState('');
+    const attempt = useRef(0);
+    async function readBinary(event) {
+        const file = event.currentTarget.files[0];
+        const request = ++attempt.current;
+        setBinaryDigest('');
+        setError('');
+        if (!file) return;
+        if (!file.size || file.size > 20 * 1024 * 1024) {
+            setError('Choose a non-empty saved plan of at most 20 MiB.');
+            return;
+        }
+        try {
+            const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+            if (request === attempt.current) {
+                setBinaryDigest(Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join(''));
+            }
+        } catch {
+            if (request === attempt.current) setError('Could not read the saved plan file.');
+        }
+    }
+    return <details>
+        <summary>Authorize apply for a pipeline target</summary>
+        <p>Choose the saved plan used to generate this JSON. Enter the target identifier your pipeline passes to PatchRocket.</p>
+        <label>Saved plan file<input type="file" onChange={readBinary}/></label>
+        <label>Pipeline target<input name="target" maxLength={128} value={target}
+            onInput={event => setTarget(event.currentTarget.value)}/></label>
+        {error && <p class="notice warning" role="alert">{error}</p>}
+        <input type="hidden" name="binary_digest" value={binaryDigest}/>
+        {binaryDigest && <p class="anywhere">Saved plan SHA-256 <code>{binaryDigest}</code></p>}
+        <button class="button" name="authorize" value="yes" disabled={!binaryDigest || !/^[a-zA-Z0-9._:/-]+$/.test(target)}>
+            Authorize this plan (new tab)
+        </button>
+    </details>;
+}
+
+function matchingTerraformFile(address, declarations) {
+    const rootResource = /^([\p{L}\p{N}_-]+)\.([\p{L}\p{N}_-]+)(?:\[(?:[0-9]+|"(?:[^"\\]|\\.)*")\])?$/u.exec(address);
+    if (!rootResource) return null;
+    const [, type, name] = rootResource;
+    const matches = declarations.filter(entry => entry.kind === 'Terraform ' + type && entry.name === name);
+    return matches.length === 1 ? matches[0].path : null;
+}
+
+function TerraformPlanChanges({ title, rows, declarations = [], sourceFileHref }) {
+    const [page, setPage] = useState(1);
+    const perPage = 20;
+    return <section aria-label={title}>
+        <h3>{title} ({rows.length})</h3>
+        {rows.length > 0 && <Table columns={['Address', 'Action']}>
+            {rows.slice((page - 1) * perPage, page * perPage).map(row => {
+                const file = sourceFileHref ? matchingTerraformFile(row.address, declarations) : null;
+                return <tr key={row.index}>
+                    <td class="anywhere"><code>{row.address}</code>
+                        {row.previous && <small>Moved from <code>{row.previous}</code></small>}
+                        {row.deposed && <small>Deposed instance</small>}
+                        {file && <small><a href={sourceFileHref(file)} target="_blank" rel="noopener noreferrer">
+                            Matching scanned declaration in {file} (new tab)
+                        </a></small>}
+                    </td>
+                    <td>{row.action}{row.importing && <small>Includes import</small>}</td>
+                </tr>;
+            })}
+        </Table>}
+        <EvidencePages label={title + ' pages'} page={page} total={Math.ceil(rows.length / perPage)} move={setPage}/>
+    </section>;
+}
+
+function Infrastructure({ report, onSectionChange, reviewToken, assetId, links, linkProvisioningHost }) {
+    const [view, setView] = useAssetEvidenceView(readInfrastructureView);
+    const results = useRef(null);
+    const declarations = report?.resources ?? [];
+    const linkedHosts = view.exact && view.path ? links.filter(link =>
+        link.kind === 'PROVISIONED_FROM' && !link.outgoing && link.asset_kind === 'linux'
+        && link.provisioning_file === view.path && !link.provisioning_file_issue) : [];
+    const images = report?.kustomize_images ?? [];
+    const visibleImages = view.overlay ? images.filter(image => image.path === view.overlay) : images;
+    const overlayDeclarations = view.overlay
+        ? declarations.filter(entry => entry.kustomize_overlays?.includes(view.overlay))
+        : [];
+    const scope = view.overlayScope ? overlayDeclarations : declarations;
+    const matches = scope.filter(entry => view.exact ? entry.path === view.path : entry.path.startsWith(view.path));
+    const perPage = 20;
+    const pageCount = Math.max(1, Math.ceil(matches.length / perPage));
+    const page = Math.min(view.page, pageCount);
+    const visible = matches.slice((page - 1) * perPage, page * perPage);
+    function applicationSources(entry) {
+        if (entry.kind !== 'Application') return [];
+        const definitions = (report.applications ?? []).filter(app =>
+            app.file === entry.path && app.name === entry.name && app.namespace === entry.namespace);
+        return definitions.length === 1 ? definitions[0].sources : [];
+    }
+    function updateView(path, page = 1, exact = false) {
+        const url = new URL(location.href);
+        url.hash = 'infrastructure-declarations';
+        for (const [key, value] of Object.entries({ infra_path: path, infra_page: page > 1 ? page : '', infra_exact: exact ? '1' : '' })) {
+            if (value) url.searchParams.set(key, value);
+            else url.searchParams.delete(key);
+        }
+        history.replaceState(history.state, '', url);
+        setView({ ...view, path, page, exact });
+        onSectionChange();
+    }
+    function overlayHref(path) {
+        const url = new URL(location.href);
+        if (path) url.searchParams.set('infra_overlay', path);
+        else url.searchParams.delete('infra_overlay');
+        url.searchParams.delete('infra_scope');
+        url.searchParams.delete('infra_page');
+        url.hash = infrastructureOverrides;
+        return url.pathname + url.search + url.hash;
+    }
+    function overlayScopeHref(enabled) {
+        const url = new URL(location.href);
+        for (const key of ['infra_path', 'infra_exact', 'infra_page', 'infra_scope']) url.searchParams.delete(key);
+        if (enabled) url.searchParams.set('infra_scope', '1');
+        url.hash = 'infrastructure-declarations';
+        return url.pathname + url.search + url.hash;
+    }
+
+    function linkHostHref() {
+        const url = new URL(linkProvisioningHost, location.origin);
+        url.searchParams.set('provisioning_file', view.path);
+        url.searchParams.set('provisioning_revision', report.revision);
+        return url.pathname + url.search + url.hash;
+    }
+
+    function sourceFileHref(path) {
+        const url = new URL(location.href);
+        for (const key of ['infra_overlay', 'infra_scope', 'infra_page']) url.searchParams.delete(key);
+        url.searchParams.set('infra_path', path);
+        url.searchParams.set('infra_exact', '1');
+        url.hash = 'infrastructure-declarations';
+        return url.pathname + url.search + url.hash;
+    }
+
     return <>
         <Panel id="infrastructure-declarations" title="Infrastructure declarations" aria-label="Infrastructure declarations" tabIndex={-1}>
             {report ? <>
                 <p class="empty">{report.resources.length} declarations · {report.external.length} external references
                     {!!report.skipped && <> · {report.skipped} templates or documents skipped</>}
                 </p>
-                <Table columns={['Declaration', 'Namespace', 'Source file', 'Inventory match']}>
-                    {report.resources.map((entry, index) => <tr key={index}>
-                        <td>{entry.kind} · {entry.name}</td>
-                        <td>{entry.namespace || 'Unspecified'}{entry.namespace_from && <> ({entry.namespace_from})</>}</td>
-                        <td class="anywhere">{entry.path}</td>
-                        <td>{entry.observed_url ? <a href={entry.observed_url}>Observed workload</a> : 'Declared only'}</td>
-                    </tr>)}
-                </Table>
-                {!!report.terraform.length && <details><summary>Terraform configuration files</summary>
-                    <ul>{report.terraform.map(file => <li key={file}>{file}</li>)}</ul>
+                {report.revision && <p class="empty anywhere">Scanned revision <code>{report.revision}</code></p>}
+                {report.skipped_files?.length > 0 && <details>
+                    <summary>Review skipped files</summary>
+                    <Table columns={['Source file', 'Reason']}>
+                        {report.skipped_files.map(file => <tr key={file.path}>
+                            <td class="anywhere">{file.path}</td><td>{file.reason}</td>
+                        </tr>)}
+                    </Table>
                 </details>}
+                {(declarations.length > 0 || view.path) && <div role="search" aria-label="Filter infrastructure declarations" class="settings-content actions">
+                    <label class="filter-field">{view.exact ? 'Source file' : 'Source path prefix'}<input type="search" maxLength={512} value={view.path}
+                        onInput={event => updateView(event.currentTarget.value)}/></label>
+                    {view.path && <button class="button secondary" onClick={() => updateView('')}>Clear source path</button>}
+                    {view.overlayScope && <a href={overlayScopeHref(false)}>Clear overlay scope</a>}
+                </div>}
+                <div ref={results} tabIndex={-1} aria-label="Declaration results">
+                    {view.overlayScope && <p class="form-hint">Scan scope for <code>{view.overlay}</code></p>}
+                    {visible.length > 0 && <Table columns={['Declaration', 'Namespace', 'Source file',
+                        ...(view.overlayScope ? ['Declared images'] : []), 'Inventory match']}>
+                        {visible.map((entry, index) => {
+                            const sources = applicationSources(entry);
+                            return <tr key={index}>
+                                <td>{entry.kind} · {entry.name}{entry.module_source && <small class="anywhere">{entry.module_source}</small>}
+                                    {entry.module_directory && declarations.some(resource => resource.path.startsWith(entry.module_directory + '/')) && <small>
+                                        <button class="button secondary" onClick={() => {
+                                            updateView(entry.module_directory + '/');
+                                            results.current?.focus();
+                                        }}>View declarations for {entry.name}</button>
+                                    </small>}</td>
+                                <td>{entry.namespace || 'Unspecified'}{entry.namespace_from && <> ({entry.namespace_from})</>}</td>
+                                <td class="anywhere">{entry.path}{entry.kustomize_overlays?.length > 0 && <>
+                                    <small>Kustomize transforms</small>
+                                    {entry.kustomize_overlays.map(path =>
+                                        <small key={path}><a href={overlayHref(path)}>{path}</a></small>)}
+                                </>}{sources.length > 0 && <details>
+                                    <summary>Argo CD sources for {entry.name}</summary>
+                                    <ArgoSources sources={sources}/>
+                                </details>}</td>
+                                {view.overlayScope && <td class="anywhere">{entry.declared_images?.length
+                                    ? entry.declared_images.map((container, index) => <small key={index}>
+                                        {container.init ? 'Init · ' : ''}{container.name} · <code>{container.image}</code>
+                                    </small>)
+                                    : 'No declared images recorded'}</td>}
+                                <td>{entry.observed_url ? <a href={entry.observed_url}>Observed workload</a> : 'Declared only'}</td>
+                            </tr>;
+                        })}
+                    </Table>}
+                    {view.path && visible.length === 0 && <p class="empty" role="status">No declarations match this source path.</p>}
+                    {view.overlayScope && !view.path && visible.length === 0 &&
+                        <p class="empty" role="status">No declarations were linked to this overlay by the scan.</p>}
+                </div>
+                {linkProvisioningHost && view.exact && report.revision && report.terraform?.includes(view.path) &&
+                    <div class="settings-content actions">
+                        <a href={linkHostHref()}>Link a Linux host to this source file</a>
+                        <a href={'/settings/audit?' + new URLSearchParams({
+                            kind: 'repository_links', target: assetId, provisioning_file: view.path,
+                        })}>View provisioning file audit</a>
+                    </div>}
+                {linkedHosts.length > 0 && <section class="settings-content" aria-labelledby="infrastructure-linked-hosts">
+                    <h3 id="infrastructure-linked-hosts">Linux hosts linked to this source file</h3>
+                    <ul>{linkedHosts.map(host => <li key={host.edge}>
+                        <a href={withReturnPath(host.url, location.pathname + location.search + '#infrastructure-declarations')}>{host.name}</a>
+                        {host.provisioning_revision && <small class="anywhere"> · Linked at <code>{host.provisioning_revision}</code></small>}
+                    </li>)}</ul>
+                </section>}
+                <EvidencePages label="Declaration pages" page={page} total={pageCount} move={next => {
+                    updateView(view.path, next, view.exact);
+                    results.current?.focus();
+                }}/>
+                {(images.length > 0 || view.overlay) && <details id={infrastructureOverrides} open={Boolean(view.overlay)} tabIndex={-1}>
+                    <summary>Kustomize image declarations</summary>
+                    {view.overlay && <div class="settings-content actions">
+                        <code class="anywhere">{view.overlay}</code>
+                        <a href={overlayHref('')}>View all image declarations</a>
+                        {overlayDeclarations.length > 0 && !view.overlayScope &&
+                            <a href={overlayScopeHref(true)}>
+                                View {overlayDeclarations.length} {overlayDeclarations.length === 1 ? 'declaration' : 'declarations'} in overlay scope
+                            </a>}
+                    </div>}
+                    {visibleImages.length > 0 ? <Table columns={['Source file', 'Match image', 'Replacement name', 'Tag', 'Digest']}>
+                        {visibleImages.map((image, index) => <tr key={index}>
+                            <td class="anywhere">{image.path}</td>
+                            <td class="anywhere">{image.name}</td>
+                            <td class="anywhere">{image.new_name || 'Same name'}</td>
+                            <td class="anywhere">{image.tag || '—'}</td>
+                            <td class="mono anywhere">{image.digest || '—'}</td>
+                        </tr>)}
+                    </Table> : <p class="empty">This file has no scanned Kustomize image declarations.</p>}
+                </details>}
+                {!!report.terraform.length && <details><summary>Terraform configuration files</summary>
+                    <ul>{report.terraform.map(file => <li key={file}><a class="anywhere" href={sourceFileHref(file)}>{file}</a></li>)}</ul>
+                </details>}
+                {!!report.terraform.length && <TerraformPlanReview declarations={declarations} sourceFileHref={sourceFileHref}
+                    reviewToken={reviewToken} assetId={assetId} revision={report.revision}/>}
             </> : <p class="empty">Scan this repository to see its infrastructure declarations.</p>}
         </Panel>
-        {!!report?.external.length && <Panel title="External references">
+        {!!report?.external.length && <Panel title="External references" aria-label="External references">
             <p class="empty">These endpoints, sources, and stores are referenced by the repository. Register any in-scope external infrastructure as its own connection.</p>
             <Table columns={['Reference type', 'Target', 'Source file']}>
                 {report.external.map((entry, index) => <tr key={index}>
@@ -408,6 +792,44 @@ function AssetScanSchedule({ schedule, manage, queue, reviewFailure }) {
     </Panel>;
 }
 
+function InfrastructureRuns({ runs, repository }) {
+    return <Panel id="infrastructure-apply-runs" title="Recent infrastructure applies" tabIndex={-1}
+        aria-label="Recent infrastructure applies" actions={<>
+            <a href={'/settings/audit?' + new URLSearchParams({ kind: 'infrastructure_plan_apply', target: repository })}>
+                View all apply reports
+            </a>
+            <a href={'/settings/audit?' + new URLSearchParams({ kind: 'infrastructure_docker_observation', target: repository })}>
+                View Docker runtime checks
+            </a>
+        </>}>
+        <Table columns={['Pipeline run', 'Result', 'Audit evidence']}>
+            {runs.map(run => <tr key={run.id}>
+                <th scope="row" class="anywhere">{run.run}
+                    {run.target && <small>{run.target}</small>}
+                    {run.revision && <small>Commit <code title={run.revision}>{run.revision.slice(0, 12)}</code></small>}
+                    {run.engine && <small>{run.engine === 'tofu' ? 'OpenTofu' : run.engine === 'terraform' ? 'Terraform' : run.engine}</small>}
+                </th>
+                <td>{run.outcome === 'succeeded' ? 'Apply reported successful'
+                    : run.outcome === 'failed' ? 'Apply reported failed' : 'Awaiting apply report'}
+                    {run.outcome === 'failed' && run.engine_failure && <small>{run.engine_failure}</small>}
+                    {run.reported_at != null && <small>Reported {date(run.reported_at * 1000)}</small>}
+                    {run.started_at != null && <small>Started {date(run.started_at * 1000)}</small>}
+                </td>
+                <td>
+                    {run.start_url && <small><a href={run.start_url}>View apply start</a></small>}
+                    {run.report_url && <small><a href={run.report_url}>View apply report</a></small>}
+                    {run.rollback_url && <small><a href={run.rollback_url}>View original apply</a></small>}
+                    {run.observation_url && <small><a href={run.observation_url}>
+                        View Docker verification history
+                    </a></small>}
+                    {run.observations > 0 && <small>{run.observations} {run.observations === 1 ? 'resource' : 'resources'} verified on latest check</small>}
+                    {run.unverified_resources > 0 && <small>{run.unverified_resources} {run.unverified_resources === 1 ? 'resource' : 'resources'} unconfirmed on latest check</small>}
+                </td>
+            </tr>)}
+        </Table>
+    </Panel>;
+}
+
 const assetSections = {
     'scan-failure': 'Scan failure',
     [assetScanScheduleSection]: 'Recurring scan',
@@ -418,6 +840,7 @@ const assetSections = {
     gitops: 'GitOps',
     'related-assets': 'Related assets',
     'infrastructure-declarations': 'Infrastructure',
+    'infrastructure-apply-runs': 'Infrastructure applies',
     'asset-vulnerabilities': 'Vulnerabilities',
     components: 'Components',
 };
@@ -443,6 +866,7 @@ function AssetScanCoverage({ asset, coverage, scan, schedule, scheduleUrl }) {
 function assetSectionForAnchor(id) {
     if (id.startsWith(relationAnchor)) return 'related-assets';
     if (id.startsWith('asset-finding-')) return 'asset-vulnerabilities';
+    if (id === infrastructureOverrides) return 'infrastructure-declarations';
     return id;
 }
 
@@ -471,6 +895,7 @@ export function AssetDetail({ data, csrf, notices }) {
         gitops: data.argo && (data.argo.declarations.length > 0 || data.argo.observation),
         'related-assets': true,
         'infrastructure-declarations': Boolean(data.infrastructure),
+        'infrastructure-apply-runs': data.infrastructure_runs?.length > 0,
         'asset-vulnerabilities': true,
         components: components.length > 0,
     };
@@ -495,30 +920,37 @@ export function AssetDetail({ data, csrf, notices }) {
     const binary = asset.kind === 'binary';
     const labels = {
         reference: 'Image reference', digest: binary ? 'Installed SHA-256' : 'Image digest', image: 'Observed image',
+        declared_image: 'Declared image',
         revision: binary ? 'Installed source commit' : 'Scanned commit', role: 'Repository role',
         infra_context: 'Matching Kubernetes context', hostname: 'Reported hostname', tools: 'Detected infrastructure tools',
-        ssh_alias: 'SSH alias', os: 'Operating system', kernel: 'Kernel', manager: 'Package manager',
+        ssh_alias: 'SSH alias', ssh_port: 'SSH port', os: 'Operating system', kernel: 'Kernel', manager: 'Package manager',
         controller: 'Controller', platform: 'Platform', discovery_source: 'Discovery source', collected_at: 'Collected at',
-        subdirectory: 'Repository scope', discovery_state: 'Discovery state', scope: 'Discovery scope', phase: 'Pod phase',
+        subdirectory: 'Repository scope', branch: 'Git branch', discovery_state: 'Discovery state', scope: 'Discovery scope', phase: 'Pod phase',
         health: 'Container health',
+        docker_context: 'Docker context', docker_daemon_id: 'Docker daemon ID',
     };
     return <>
         <a class="back" href={urls.back}>← {urls.back_label}</a>
         <header class="page-head">
             <div><h1 id="asset-title" tabIndex={-1} class="anywhere">{title}</h1>
                 <p>{capitalize(asset.kind)} · observed {date(asset.observed_at)}</p></div>
-            {(urls.sbom || urls.scan_schedule || urls.scan_now || urls.approval_policy || urls.manage) && <div class="actions">
+            {(asset.kind === 'repository' || urls.sbom || urls.scan_schedule || urls.scan_now || urls.scan_history || urls.approval_policy || urls.manage) && <div class="actions">
                 {urls.scan_now && <form method="post" action={urls.scan_now}>
                     <input type="hidden" name="_token" value={csrf['asset-scan']}/>
                     <button class="button secondary">Scan now</button>
                 </form>}
                 {urls.sbom && <a class="button secondary" href={urls.sbom}>Download SBOM</a>}
                 {urls.scan_schedule && <a class="button secondary" href={urls.scan_schedule}>Scan schedule</a>}
+                {urls.scan_history && !urls.scan_audit && <a class="button secondary" href={urls.scan_history}>Scan audit history</a>}
                 {urls.approval_policy && <a class="button secondary" href={urls.approval_policy}>Approval policy</a>}
+                {asset.kind === 'repository' && <a class="button secondary"
+                    href={filteredListUrl('/remediations', { repository: asset.id }, '#remediation-results')}>Repository remediations</a>}
                 {urls.manage && <a class="button secondary" href={urls.manage}>Manage executable</a>}
             </div>}
         </header>
-        {data.scan_request && <p class="notice" role="status">{data.scan_request}</p>}
+        {data.scan_request && <p class="notice" role="status">{data.scan_request}
+            {urls.scan_audit && <> <a href={urls.scan_audit}>View scan audit history</a></>}
+        </p>}
         <SectionNavigation label="Asset sections" sections={assetSections} available={sections}
             current={assetSectionForAnchor(anchor.hash.slice(1))} focusAnchor={focusAssetAnchor}/>
         {(sections['scan-failure'] || (noticeSection !== '#package-updates' && notices?.length > 0)) && <section id="scan-failure" tabIndex={-1} aria-label="Scan evidence">
@@ -526,12 +958,19 @@ export function AssetDetail({ data, csrf, notices }) {
             <ScanFailure scan={scan}>
                 {scan?.schedule_state === 'running' && <p>The recurring scan is running.</p>}
                 {scan?.schedule_state === 'due' && <p>The recurring scan is due.</p>}
-                {(urls.scanner_settings || urls.scan_retry) && <div class="actions">
+                {(urls.scanner_settings || urls.scan_workers || urls.scan_retry || csrf['host-scan']) && <div class="actions">
+                    {urls.scan_workers && <a href={urls.scan_workers}>Inspect inventory worker tools</a>}
                     {urls.scanner_settings && <a href={urls.scanner_settings}>Review scanner settings</a>}
                     {urls.scan_retry && <form method="post" action={urls.scan_retry}>
                         <input name="_token" type="hidden" value={csrf['scan-retry']}/>
                         <input name="id" type="hidden" value={asset.id}/>
                         <button class="button secondary">Retry scan</button>
+                    </form>}
+                    {csrf['host-scan'] && <form method="post" action="/settings/linux-hosts">
+                        <input name="_token" type="hidden" value={csrf['host-scan']}/>
+                        <input name="id" type="hidden" value={data.linux_scan_connection}/>
+                        <input name="return_asset" type="hidden" value={asset.id}/>
+                        <button class="button secondary" name="action" value="scan">Retry package scan</button>
                     </form>}
                 </div>}
             </ScanFailure>
@@ -541,7 +980,10 @@ export function AssetDetail({ data, csrf, notices }) {
         <Panel id="asset-details" title="Asset details" aria-label="Asset details" tabIndex={-1}><dl class="facts">
             {binary && <Fact label="Installed path" class="anywhere">{facts.path}</Fact>}
             {Object.entries(labels).map(([field, label]) => facts[field] != null &&
-                <Fact key={field} label={label} class="anywhere">{String(facts[field])}</Fact>)}
+                <Fact key={field} label={label} class="anywhere">
+                    {String(facts[field])}
+                    {field === 'docker_daemon_id' && urls.docker_scan_audit && <> · <a href={urls.docker_scan_audit}>Audit scans for this daemon</a></>}
+                </Fact>)}
             {scan?.scan_state === 'unscanned' && <Fact label="Scan status">No scan recorded</Fact>}
             {scan?.scan_source && <Fact label="Scan source">{scan.scan_source}</Fact>}
             {scan?.scanned_at && scan.scan_state !== 'failed' && <Fact label="Last successful scan">
@@ -558,16 +1000,22 @@ export function AssetDetail({ data, csrf, notices }) {
             notices={noticeSection === '#package-updates' ? notices : null}/>}
         <BuildSources sources={data.build_sources}/>
         <DeliverySources sources={data.delivery_sources}/>
-        {sections.gitops && <ArgoApplication argo={data.argo}/>}
+        {sections.gitops && <ArgoApplication argo={data.argo} assetId={asset.id}/>}
         <RelatedAssets links={data.links} linkRepository={urls.link_repository} onSectionChange={selectSection}/>
-        {data.infrastructure && <Infrastructure report={data.infra_report}/>}
+        {data.infrastructure && <Infrastructure report={data.infra_report} onSectionChange={selectSection} links={data.links}
+            linkProvisioningHost={urls.link_provisioning_host}
+            reviewToken={csrf['infrastructure-plan-review']} assetId={asset.id}/>}
+        {sections['infrastructure-apply-runs'] && <InfrastructureRuns runs={data.infrastructure_runs} repository={asset.id}/>}
         <Panel id="asset-vulnerabilities" title={data.finding_count || coverage.recorded ? 'Vulnerabilities · ' + data.finding_count : 'Vulnerabilities'}
             aria-label="Asset vulnerabilities" tabIndex={-1}
-            actions={(data.finding_count > 0 || urls.scan_history) && <div class="actions">
+            actions={(data.finding_count > 0 || urls.scan_history || urls.image_scan_audit) && <div class="actions">
                 {data.finding_count > 0 && <>
                     <a href={urls.findings}>All findings</a><a href={urls.advisories}>Group by advisory</a>
                 </>}
                 {urls.scan_history && <a href={urls.scan_history}>Scan history</a>}
+                {urls.image_scan_audit && <a href={urls.image_scan_audit + '&' + new URLSearchParams({
+                    asset_return: location.pathname + location.search + '#asset-vulnerabilities',
+                })}>View scan audit for this image</a>}
             </div>}>
             <AssetScanCoverage asset={asset} coverage={coverage} scan={scan} schedule={data.scan_schedule} scheduleUrl={urls.first_scan_schedule}/>
             {data.findings.length < data.finding_count && <p class="empty">
@@ -630,18 +1078,29 @@ function PrepareImage({ preparation, token }) {
     const [mode, setMode] = useState('static');
     const overlay = preparation.native_docker_base ? mode === 'nginx-overlay' : preparation.overlay;
     const iac = preparation.strategy === 'iac-image';
+    const argoHelm = Boolean(source.argo_helm_pin);
     const values = preparation.draft?.values ?? {};
     const title = iac ? 'Prepare an infrastructure image update' : 'Prepare a Docker base patch';
     if (preparation.recorded_replacements) return <Panel id="prepare-patch" title={title} aria-label={title} tabIndex={-1}>
         <div class="settings-content">
             <p>Update <code>{source.namespace}/{source.deployment}/{source.container}</code> in <code>{source.file}</code>.
-                The worker verifies the selected digest for the traced platform before the patch enters approval.</p>
+                {source.kustomize_image && <> The worker renders the baseline and candidate to check the scope of the override.</>}
+                {source.helm_pin && <> The worker renders the committed chart and values before and after the edit to check this exact workload change.</>}
+                {source.argo_kustomize_pin && <> The worker renders the Application override against its pinned source commit and checks this exact workload change.</>}
+                {' '}{argoHelm
+                    ? 'The worker verifies the replacement tag’s image digest and source revision for the traced platform before the patch enters approval.'
+                    : 'The worker verifies the selected digest for the traced platform before the patch enters approval.'}</p>
+            {source.argo_kustomize_pin && source.current && !source.current.includes('@') &&
+                <p class="anywhere">Replace commit tag <code>{source.current}</code> with a verified digest.</p>}
             <PreparationForm class="settings-form" preparation={preparation} token={token} buttonLabel="Queue patch">
-                <label>Replacement image with digest
+                <label>{argoHelm ? 'Replacement image with commit tag' : 'Replacement image with digest'}
                     <input name="fixed" required maxLength={512} defaultValue={values.fixed}
-                        placeholder="registry/image@sha256:…" list="recorded-upstream-digests"/>
+                        placeholder={argoHelm ? 'registry.example/team/app:COMMIT' : 'registry/image@sha256:…'}
+                        list={argoHelm ? undefined : 'recorded-upstream-digests'}
+                        aria-describedby={argoHelm ? 'argo-helm-replacement-hint' : undefined}/>
                 </label>
-                {preparation.recorded_replacements.length > 0 && <datalist id="recorded-upstream-digests">
+                {argoHelm && <small id="argo-helm-replacement-hint">Use the same image repository and the full Git commit SHA as the tag.</small>}
+                {!argoHelm && preparation.recorded_replacements.length > 0 && <datalist id="recorded-upstream-digests">
                     {preparation.recorded_replacements.map(image => <option key={image} value={image}/>)}
                 </datalist>}
             </PreparationForm>
@@ -850,7 +1309,7 @@ function focusFindingAnchor(hash, attempt, keepFocusInsideTarget = false) {
     target.scrollIntoView({ block: target === section ? 'start' : 'center', inline: 'nearest' });
 }
 
-export function FindingDetail({ data, csrf }) {
+export function FindingDetail({ data, csrf, canManageSettings }) {
     const { finding, review, preparation, scan, urls, title } = data;
     const { details } = finding;
     const backToPlan = urls.back_label === 'Remediation plan';
@@ -939,17 +1398,79 @@ export function FindingDetail({ data, csrf }) {
             <ul class="anywhere">
                 {data.source_findings.map(source => <li key={source.url}><a class="primary-link" id={source.anchor}
                     href={source.url}>View matching source finding in {source.name}</a></li>)}
-                {data.repositories.map(link => <li key={link.url + link.kind}>Associated source repository{' '}
-                    <Link class="primary-link" id={link.anchor} href={link.url}>{link.name}</Link></li>)}
+                {data.repositories.map(link => <li key={link.anchor}>
+                    {({ BUILT_FROM: 'Build repository', BUILD_SOURCE: 'Build repository',
+                        DEPLOYED_FROM: 'Deployment repository', PROVISIONED_FROM: 'Provisioning repository' })[link.kind] ?? 'Associated source repository'}{' '}
+                    <Link class="primary-link" id={link.anchor} href={link.url}>{link.name}</Link>
+                    {link.kind === 'PROVISIONED_FROM' && link.discovery && <small> · {link.discovery}</small>}
+                    {link.provisioning_file && <small> · <code>{link.provisioning_file}</code></small>}
+                    {link.provisioning_revision && <small> · Revision when linked <code>{link.provisioning_revision}</code></small>}
+                    {link.provisioning_file_issue && <small> · {link.provisioning_file_issue}</small>}
+                    {link.workload && <> for {link.workload}{link.workload_scope && <> ({link.workload_scope})</>}</>}
+                </li>)}
             </ul>
         </Panel>}
         {imagePreparation ? <PrepareImage preparation={preparation} token={csrf.prepare}/>
             : preparation?.error && <Panel id="prepare-patch" title="Patch preparation" aria-label="Patch preparation" tabIndex={-1}>
-                <p class="notice">{!data.build_sources.length && data.delivery_sources?.some(source => source.charts.length)
+                <p class="notice">{!preparation.conflicts?.length && !preparation.transformed?.length
+                    && !preparation.unavailable_argo?.length
+                    && !preparation.mapped_argo_helm?.length
+                    && !data.build_sources.length && data.delivery_sources?.some(source => source.charts.length)
                     ? 'The linked Helm chart supplies this image. Automatic Helm chart remediation is unavailable.'
                     : preparation.error}</p>
+                {preparation.mapped_argo_helm?.length > 0 && <>
+                    <ul aria-label="Mapped Argo Helm targets">
+                        {preparation.mapped_argo_helm.map((target, index) => <li class="anywhere" key={index}>
+                            <DeploymentTargetEvidence target={target}/>
+                        </li>)}
+                    </ul>
+                    {canManageSettings && <a href="/settings/connections">Review Argo Helm repository mappings</a>}
+                </>}
+                {preparation.unavailable_argo?.length > 0 && <>
+                    <ul aria-label="Unavailable Argo Kustomize mappings">
+                        {preparation.unavailable_argo.map((target, index) => <li class="anywhere" key={index}>
+                            <DeploymentTargetEvidence target={target}/>
+                        </li>)}
+                    </ul>
+                    {canManageSettings && <a href="/settings/connections">Review repository connections</a>}
+                </>}
+                {preparation.transformed?.length > 0 && <ul aria-label="Matching Kustomize deployments">
+                    {preparation.transformed.map((target, index) => <li class="anywhere" key={index}>
+                        <DeploymentTargetEvidence target={target}/>
+                        {target.overlays.map(path => <small key={path}>
+                            {target.url ? <Link href={filteredListUrl(target.url, {
+                                infra_path: target.file, infra_exact: '1', infra_overlay: path,
+                            }, '#' + infrastructureOverrides)}><code>{path}</code></Link> : <code>{path}</code>}
+                        </small>)}
+                    </li>)}
+                </ul>}
+                {preparation.conflicts?.length > 0 && <>
+                    <p>{preparation.transformed?.length ? 'Other matching targets' : 'Conflicting targets include'}</p>
+                    <ul>{preparation.conflicts.map((target, index) => <li class="anywhere" key={index}>
+                        <DeploymentTargetEvidence target={target}/>
+                        {canManageSettings && target.link_asset && target.link_repository && <> · <a href={filteredListUrl(
+                            '/settings/connections', { link_asset: target.link_asset, link_repository: target.link_repository,
+                                relationship: 'deployment', return_finding: finding.id }, '#repository-links'
+                        )}>Review mapping for {target.repository}</a></>}
+                    </li>)}</ul>
+                </>}
             </Panel>}
         <RemediationHistory {...historyView} base={urls.history}/>
+    </>;
+}
+
+function DeploymentTargetEvidence({ target }) {
+    return <>
+        {target.url ? <Link class="primary-link" href={filteredListUrl(target.url,
+            { infra_path: target.declaration ?? target.file, infra_exact: '1' }, '#infrastructure-declarations')}>{target.repository}</Link>
+            : target.repository}
+        {' · '}<code>{target.file}</code>{' · '}
+        {target.context}/{target.namespace}/{target.deployment}/{target.container}
+        {target.revision && <small>
+            {target.directory ? <>Directory <code>{target.directory}</code></> : 'Repository root'}
+            {target.branch && <> · Branch <code>{target.branch}</code></>}
+            {' · Commit '}<code title={target.revision}>{target.revision.slice(0, 12)}</code>
+        </small>}
     </>;
 }
 
@@ -958,28 +1479,63 @@ function RemediationAnchor(props) {
 }
 
 function RolloutConnectionEvidence({ evidence, returnPath, unavailable = false }) {
-    const { connection, connection_name: name, connection_settings_url: settingsUrl } = evidence;
+    const { connection, connection_name: name, connection_settings_url: settingsUrl,
+        context, namespace, deployment, container, actor } = evidence;
     const label = name || (connection && 'connection ID ' + connection);
-    return label && <p class="anywhere">
-        <span>{unavailable ? 'Attempted with' : 'Checked with'} <strong title={connection}>{label}</strong></span>
-        {settingsUrl && returnPath && <> <a href={withReturnPath(settingsUrl, returnPath)}
-            aria-label={'Open connection settings for ' + label}>Open connection settings</a></>}
-    </p>;
-}
-
-function RolloutObservation({ observation, includeLog, returnPath }) {
-    const { ready, expected, issues, log } = observation;
     return <>
-        <RolloutConnectionEvidence evidence={observation} returnPath={returnPath}/>
-        {ready != null && expected != null
-            ? <p>{ready} of {expected} requested replicas ready at the verified digest.</p>
-            : includeLog && log && <p class="anywhere">{log}</p>}
-        {issues?.length > 0 && <ul>{issues.map(issue => <li key={issue}>{issue}</li>)}</ul>}
+        {actor && <p class="anywhere">Requested by {actor}</p>}
+        {label && <p class="anywhere">
+            <span>{unavailable ? 'Attempted with' : 'Checked with'} <strong title={connection}>{label}</strong></span>
+            {settingsUrl && returnPath && <> <a href={withReturnPath(settingsUrl, returnPath)}
+                aria-label={'Open connection settings for ' + label}>Open connection settings</a></>}
+        </p>}
+        {context && namespace && deployment && <p class="anywhere">
+            {unavailable ? 'Intended deployment' : 'Checked deployment'} <code>{deployment}</code> in namespace <code>{namespace}</code> on context <code>{context}</code>
+            {container && <>, container <code>{container}</code></>}.
+        </p>}
     </>;
 }
 
-function VerifyRollout({ changeId, rollout, action, token, tokenRefreshUrl, namespace, notices, returnPath }) {
-    const { image, observation, unavailable, verified, connection, clusters = [], settings_url } = rollout;
+function RolloutObservation({ observation, includeLog, returnPath }) {
+    const { ready, expected, unexpected, issues, log, image, declared_image, deployment_uid,
+        generation, resource_version, ready_pod_uids = [], deployment_audit_url, pod_audit_urls, argo_chart } = observation;
+    return <>
+        <RolloutConnectionEvidence evidence={observation} returnPath={returnPath}/>
+        {ready != null && expected != null
+            ? <p>{ready} of {expected} requested replicas ready at the expected digest.</p>
+            : includeLog && log && <p class="anywhere">{log}</p>}
+        {unexpected > 0 && <p>Other active pods that did not satisfy the check: {unexpected}.</p>}
+        {issues?.length > 0 && <ul>{issues.map(issue => <li key={issue}>{issue}</li>)}</ul>}
+        {(image || declared_image || deployment_uid || generation != null || resource_version || ready_pod_uids.length > 0) && <details>
+            <summary>Observed Deployment snapshot</summary>
+            <dl class="facts">
+                {image && <Fact label="Expected image at this check" class="mono anywhere">{image}</Fact>}
+                {declared_image && <Fact label="Image in Deployment template" class="mono anywhere">{declared_image}</Fact>}
+                {deployment_uid && <Fact label="Deployment UID" class="mono anywhere">
+                    {deployment_audit_url
+                        ? <a href={deployment_audit_url} aria-label={'Audit checks for Deployment UID ' + deployment_uid}>{deployment_uid}</a>
+                        : deployment_uid}
+                </Fact>}
+                {generation != null && <Fact label="Deployment generation">{generation}</Fact>}
+                {resource_version && <Fact label="Resource version">{resource_version}</Fact>}
+                {argo_chart?.chart_revision && <Fact label="Reconciled chart commit" class="mono anywhere">{argo_chart.chart_revision}</Fact>}
+                {argo_chart?.application_uid && <Fact label="Argo CD Application UID" class="mono anywhere">{argo_chart.application_uid}</Fact>}
+                {ready_pod_uids.length > 0 && <Fact label="Ready Pod UIDs">
+                    <ul>{ready_pod_uids.map(uid => <li key={uid}><code class="anywhere">
+                        {pod_audit_urls?.[uid]
+                            ? <a href={pod_audit_urls[uid]} aria-label={'Audit checks for ready Pod UID ' + uid}>{uid}</a>
+                            : uid}
+                    </code></li>)}</ul>
+                </Fact>}
+            </dl>
+        </details>}
+    </>;
+}
+
+function VerifyRollout({ changeId, rollout, action, token, tokenRefreshUrl, namespace, notices, returnPath, refreshProgress, targetAuthorization }) {
+    const { image, observation, unavailable, verified, connection, clusters = [],
+        settings_url, audit_url, image_audit_url, target } = rollout;
+    const approvedTarget = [target?.context, target?.namespace, target?.deployment, target?.container];
     const [selection, setSelection] = useState(() => {
         const requested = new URLSearchParams(location.search).get('rollout_connection');
         if (rollout.clusters && requested && !clusters.some(cluster => cluster.id === requested)) {
@@ -1008,19 +1564,40 @@ function VerifyRollout({ changeId, rollout, action, token, tokenRefreshUrl, name
         editConnection = withReturnPath(settings.pathname + settings.search, runtimeReturn);
     }
 
-    return <Panel id="runtime-verification" title="Runtime verification" aria-label="Runtime verification" tabIndex={-1}>
+    return <Panel id="runtime-verification" title="Runtime verification" aria-label="Runtime verification" tabIndex={-1}
+        actions={audit_url && <a href={audit_url}>View rollout audit</a>}>
         {(notices?.length > 0 || pending || problem) && <div class="settings-content">
             {!problem && !pending && notices}
             {pending && <p role="status">{pending}</p>}
             {problem && <p id={errorId} class="notice" ref={alert} tabIndex={-1} role="alert"><ConnectionEditorError error={problem}/></p>}
         </div>}
-        {image && <dl class="facts"><Fact label="Expected running image" class="mono anywhere">{image}</Fact></dl>}
+        {rollout.worker_check && <div class="settings-content">
+            <p role="status">Worker check {rollout.worker_check.status}{rollout.worker_check.failure ? ' · ' + rollout.worker_check.failure : '.'}</p>
+            <div class="actions">
+                {rollout.worker_check.worker_pool && <span>
+                    <a href={'/settings/worker-pools#worker-pool-' + encodeURIComponent(rollout.worker_check.worker_pool)}>
+                        {rollout.worker_check.worker_pool_name || 'Inspect verification pool'}
+                    </a>
+                    {rollout.worker_check.status === 'queued' && rollout.worker_check.worker_pool_online === false && ' · No eligible worker online'}
+                </span>}
+                {rollout.worker_check.worker && <a href={'/app/queue?worker_installation=' + encodeURIComponent(rollout.worker_check.worker) + '#workers'}>Inspect assigned worker</a>}
+                {['queued', 'running'].includes(rollout.worker_check.status) && <button class="button secondary" onClick={refreshProgress}>Refresh worker check</button>}
+            </div>
+        </div>}
+        {(image || approvedTarget.every(Boolean)) && <dl class="facts">
+            {approvedTarget.every(Boolean) && <Fact label="Approved Kubernetes target" class="mono anywhere">{approvedTarget.join('/')}</Fact>}
+            {image && <Fact label="Expected running image">
+                <span class="mono anywhere">{image}</span>
+                {image_audit_url && <> · <a href={image_audit_url}>View checks for this image</a></>}
+            </Fact>}
+        </dl>}
         {unavailable && <div class="settings-content">
-            <p class="notice" role="alert"><strong>Rollout check unavailable.</strong> {unavailable.note}</p>
+            <p class="notice" role="alert"><strong>{unavailable.held ? 'Rollout check held.' : 'Rollout check unavailable.'}</strong> {unavailable.note}</p>
             <RolloutConnectionEvidence evidence={unavailable} returnPath={runtimeReturn} unavailable/>
             <div class="actions">
                 <small><time dateTime={unavailable.created_at}>{date(unavailable.created_at, { seconds: true })}</time></small>
                 <RemediationAnchor href={unavailable.url}>View check failure</RemediationAnchor>
+                {unavailable.audit_url && <a href={unavailable.audit_url}>View failed check in audit</a>}
             </div>
         </div>}
         {observation && <div class="settings-content">
@@ -1029,6 +1606,7 @@ function VerifyRollout({ changeId, rollout, action, token, tokenRefreshUrl, name
                 <strong>{observation.passed ? 'Verified digest observed' : 'Rollout not yet verified'}</strong>
                 <small><time dateTime={observation.created_at}>{date(observation.created_at, { seconds: true })}</time></small>
                 <RemediationAnchor href={observation.url}>View rollout evidence</RemediationAnchor>
+                {observation.audit_url && <a href={observation.audit_url}>View observation in audit</a>}
             </div>
             <RolloutObservation observation={observation} returnPath={runtimeReturn} includeLog/>
         </div>}
@@ -1036,7 +1614,12 @@ function VerifyRollout({ changeId, rollout, action, token, tokenRefreshUrl, name
             <p role="status">The selected Kubernetes connection is no longer available for this rollout.</p>
         </div>}
         {action ? <Form class="settings-content settings-form" action={action} token={token}
-            onSubmit={event => submit(event, 'Checking the running digest…')}>
+            onSubmit={event => submit(event, 'Checking the running digest…', {
+                query: () => [['rollout_connection', selected]],
+                onError: error => {
+                    if (error.status === 422) refreshProgress();
+                },
+            })}>
             <Select label="Kubernetes connection" name="connection" options={clusters}
                 value={selected} onChange={event => setSelection({ id: event.currentTarget.value, unavailable: false })} disabled={Boolean(pending)}
                 placeholder={clusters.length > 1 || !selected ? 'Choose a Kubernetes connection' : undefined} required/>
@@ -1048,9 +1631,70 @@ function VerifyRollout({ changeId, rollout, action, token, tokenRefreshUrl, name
             Rollout verification requires a {rollout.native_connections ? 'saved Kubernetes' : 'managed Kubernetes'} connection for <code>{namespace}</code>.
             {settings_url && <> <a href={settings_url}>Manage Kubernetes connections</a></>}
         </p>}
-        {!image && !verified && <p class="empty">This change needs a verified upstream image digest before the rollout can be checked.</p>}
+        {rollout.clusters && !image && !verified && <p class="empty">This change needs a verified upstream image digest before the rollout can be checked.</p>}
         {verified && !observation && <p class="empty">The running digest was verified.</p>}
+        {targetAuthorization}
     </Panel>;
+}
+
+function StagedKubernetesTarget({ changeId, action, token, review }) {
+    const request = useRemediationAction(action, 'runtime-verification', { errorId: 'staged-kubernetes-target-error' });
+    const verification = useRemediationAction(action, 'runtime-verification', { errorId: 'staged-kubernetes-verification-error' });
+    const { selected, connections, images, revision, docker_schedule_pending, docker_schedule_url } = review;
+    const [connectionId, setConnectionId] = useState(selected.connection ?? '');
+    const connection = connections.find(item => item.id === connectionId);
+    return <><Form class="settings-content settings-form" action={action} token={token}
+        onSubmit={event => request.submit(event, body => body.get('operation') === 'revoke'
+            ? 'Revoking Kubernetes target authorization…' : 'Recording Kubernetes target authorization…')}>
+        <fieldset class="settings-form" disabled={Boolean(request.pending || verification.pending)}>
+            <legend>Authorize Kubernetes target</legend>
+            <p>Review the staged image and deployment scope before running Kubernetes rollout verification.</p>
+            {docker_schedule_pending && <p class="notice warning">
+                {docker_schedule_url ? <>Cancel the pending Docker rollout before authorizing a Kubernetes target.{' '}
+                    <a href={docker_schedule_url}>Open Docker rollout schedule</a></>
+                    : 'Ask an administrator to cancel the pending Docker rollout before authorizing a Kubernetes target.'}
+            </p>}
+            <input type="hidden" name="revision" value={revision}/>
+            <input type="hidden" name="connection_revision" value={connection?.revision ?? ''}/>
+            <label>Kubernetes connection
+                <select name="connection" value={connectionId} required onChange={event => setConnectionId(event.currentTarget.value)}>
+                    <option value="">Choose a saved connection</option>
+                    {connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}
+                </select>
+            </label>
+            {connection && <small>Kubeconfig context <code>{connection.context}</code></small>}
+            <label>Namespace<input name="namespace" maxLength={63} defaultValue={selected.namespace ?? ''} required/></label>
+            <label>Deployment<input name="deployment" maxLength={253} defaultValue={selected.deployment ?? ''} required/></label>
+            <label>Container<input name="container" maxLength={63} defaultValue={selected.container ?? ''} required/></label>
+            <label>Staged image
+                <select name="image" defaultValue={selected.image ?? (images.length === 1 ? images[0] : '')} required>
+                    <option value="">Choose a verified image reference</option>
+                    {images.map(image => <option key={image}>{image}</option>)}
+                </select>
+            </label>
+            <button class="button secondary" disabled={!connections.length || docker_schedule_pending}>Authorize Kubernetes target</button>
+            {selected.connection && <button class="button secondary" name="operation" value="revoke" formNoValidate>Revoke Kubernetes authorization</button>}
+        </fieldset>
+        {request.pending && <p role="status">{request.pending}</p>}
+        {request.problem && <p id={request.errorId} role="alert" ref={request.alert} tabIndex={-1}><ConnectionEditorError error={request.problem}/></p>}
+    </Form>
+    {selected.connection && <Form class="settings-content settings-form" action={action} token={token}
+        onSubmit={event => verification.submit(event, 'Checking the running digest…')}>
+        <input type="hidden" name="operation" value="verify"/>
+        <input type="hidden" name="revision" value={revision}/>
+        <input type="hidden" name="connection_revision" value={connections.find(item => item.id === selected.connection)?.revision ?? ''}/>
+        {Object.entries(selected).map(([name, value]) => <input key={name} type="hidden" name={name} value={value}/>)}
+        <p>Verify after your reconciler syncs the reviewed digest and the previous replicas finish terminating.</p>
+        <div class="actions">
+            <button class="button secondary" disabled={Boolean(request.pending || verification.pending)}>Verify rollout</button>
+        </div>
+        {verification.pending && <p role="status">{verification.pending}</p>}
+        {verification.problem && <p id={verification.errorId} role="alert" ref={verification.alert} tabIndex={-1}><ConnectionEditorError error={verification.problem}/></p>}
+        <details>
+            <summary>Verify from CI</summary>
+            <p class="anywhere"><code>patchrocket release observe-kubernetes {changeId} --connection {selected.connection} --namespace {selected.namespace} --deployment {selected.deployment} --container {selected.container} --image {selected.image}</code></p>
+        </details>
+    </Form>}</>;
 }
 
 function pullRequestRepositoryPath({ provider, repository }) {
@@ -1077,11 +1721,15 @@ const pullRequestOperations = {
     publish: 'Publishing pull request…',
     merge: 'Requesting merge…',
     check_merge: 'Checking merge status…',
+    resume_confirmation: 'Resuming confirmation checks…',
+    stop_confirmation: 'Stopping confirmation checks…',
+    queue_merge: 'Scheduling merge…',
+    cancel_merge: 'Cancelling scheduled merge…',
 };
 
-function VerifiedPullRequest({ changeId, publication, action, token, tokenRefreshUrl, notices }) {
+function VerifiedPullRequest({ changeId, publication, action, token, tokenRefreshUrl, notices, findingUrl, refreshProgress }) {
     const { url, publish_repositories = [], merge_repositories = [], merge_target, awaiting_approval, settings_url,
-        merge_evidence, runtime_verified, runtime_url } = publication;
+        merge_evidence, verified_publication, publication_base_changed, runtime_verified, runtime_url, scheduled_merge, worker_publication, worker_merge_check } = publication;
     const query = new URLSearchParams(location.search);
     const [publishConnection, setPublishConnection, publishUnavailable] = usePullRequestRepository(publish_repositories, query.get('publish_connection'));
     const [mergeConnection, setMergeConnection, mergeUnavailable] = usePullRequestRepository(merge_repositories, query.get('merge_connection'));
@@ -1091,6 +1739,10 @@ function VerifiedPullRequest({ changeId, publication, action, token, tokenRefres
         tokenRefreshUrl,
         unconfirmedMessage: 'PatchRocket did not confirm the request. Refresh to check the recorded result before retrying.',
     });
+    const mergeScheduled = ['queued', 'running', 'confirming'].includes(scheduled_merge?.status);
+    const publishingOnWorker = ['queued', 'running'].includes(worker_publication?.status);
+    const checkingOnWorker = ['queued', 'running'].includes(worker_merge_check?.status);
+    const selectedMergeRepository = merge_repositories.find(repository => repository.id === mergeConnection);
     const selectedRepository = publish_repositories.find(repository => repository.id === publishConnection);
     const fixedBase = selectedRepository?.fixed_base;
     const missingMergeRepository = url && merge_target && merge_repositories.length === 0 && !merge_evidence?.confirmed
@@ -1122,9 +1774,6 @@ function VerifiedPullRequest({ changeId, publication, action, token, tokenRefres
     }
 
     function submitPullRequest(event) {
-        if (event.submitter?.value === 'reprepare') {
-            return submit(event, 'Queuing patch preparation…', { section: 'execution-timeline', path: remediationAttemptPath });
-        }
         submit(event, body => {
             const operation = body.get('operation');
             return Object.hasOwn(pullRequestOperations, operation) ? pullRequestOperations[operation] : null;
@@ -1132,21 +1781,68 @@ function VerifiedPullRequest({ changeId, publication, action, token, tokenRefres
     }
 
     return <Panel id="pull-request" title="Verified pull request" aria-label="Verified pull request" tabIndex={-1}
-        actions={url && <a href={url} rel="noreferrer">Open pull request</a>}>
+        actions={<>
+            {url && <a href={url} rel="noreferrer">Open pull request</a>}
+            {settings_url && <a href={'/settings/audit?' + new URLSearchParams({
+                kind: 'source_publication', target: changeId,
+            })}>View publication audit</a>}
+        </>}>
         {(notices?.length > 0 || pending || problem) && <div class="settings-content">
             {!pending && !problem && notices}
             {pending && <p role="status">{pending}</p>}
             {problem && <p id={errorId} class="notice" ref={alert} tabIndex={-1} role="alert"><ConnectionEditorError error={problem}/></p>}
         </div>}
+        {worker_publication && <div class="settings-content">
+            <p role="status">Publication {worker_publication.status}{worker_publication.failure ? ' · ' + worker_publication.failure : '.'}</p>
+            <div class="actions">
+                {worker_publication.worker && <a href={'/app/queue?worker_installation=' + encodeURIComponent(worker_publication.worker) + '#workers'}>Inspect publishing worker</a>}
+                {publishingOnWorker && <button class="button secondary" onClick={refreshProgress}>Refresh publication status</button>}
+            </div>
+        </div>}
+        {verified_publication && <dl class="settings-content">
+            <Fact label="Verified base commit">
+                {verified_publication.base_branch} · {settings_url
+                    ? <a href={'/settings/audit?' + new URLSearchParams({
+                        kind: 'source_publication', target: verified_publication.base_revision,
+                    })} aria-label={'View publication audit for base commit ' + verified_publication.base_revision}>
+                        <code class="anywhere">{verified_publication.base_revision}</code>
+                    </a>
+                    : <code class="anywhere">{verified_publication.base_revision}</code>}
+            </Fact>
+            <Fact label="Published head commit">{settings_url
+                ? <a href={'/settings/audit?' + new URLSearchParams({ kind: 'source_publication', target: verified_publication.head })}
+                    aria-label={'View publication audit for head commit ' + verified_publication.head}>
+                    <code class="anywhere">{verified_publication.head}</code>
+                </a>
+                : <code class="anywhere">{verified_publication.head}</code>}
+            </Fact>
+        </dl>}
+        {worker_merge_check && <div class="settings-content">
+            <p role="status">Merge status check {worker_merge_check.status}{worker_merge_check.failure ? ' · ' + worker_merge_check.failure : '.'}</p>
+            <div class="actions">
+                {worker_merge_check.worker && <a href={'/app/queue?worker_installation=' + encodeURIComponent(worker_merge_check.worker) + '#workers'}>Inspect merge-status worker</a>}
+                {checkingOnWorker && <button class="button secondary" onClick={refreshProgress}>Refresh merge check</button>}
+            </div>
+        </div>}
         {merge_evidence && <div class="settings-content">
             <div class="actions">
-                <strong>{merge_evidence.confirmed ? 'Merge confirmed' : 'Merge awaiting provider confirmation'}</strong>
+                <strong>{merge_evidence.confirmed ? 'Merge confirmed'
+                    : merge_evidence.merge_request_sent === false ? 'Provider reports a pending merge'
+                        : 'Merge awaiting provider confirmation'}</strong>
                 <small><time dateTime={merge_evidence.created_at}>{date(merge_evidence.created_at, { seconds: true })}</time></small>
                 <RemediationAnchor href={merge_evidence.url}>View merge evidence</RemediationAnchor>
             </div>
             {merge_evidence.confirmed && <div class="actions">
-                {merge_evidence.commit && <code class="mono anywhere">{merge_evidence.commit}</code>}
+                {merge_evidence.commit && (settings_url
+                    ? <a href={'/settings/audit?' + new URLSearchParams({ kind: 'source_publication', target: merge_evidence.commit })}
+                        aria-label={'View publication audit for merge commit ' + merge_evidence.commit}>
+                        <code class="mono anywhere">{merge_evidence.commit}</code>
+                    </a>
+                    : <code class="mono anywhere">{merge_evidence.commit}</code>)}
                 <span>{runtime_verified ? 'Runtime verified' : 'Awaiting runtime verification'}</span>
+                {settings_url && merge_evidence.commit && <a href={'/settings/audit?' + new URLSearchParams({
+                    kind: 'argo_sync_observed', target: merge_evidence.commit,
+                })}>Find Argo CD syncs for this commit</a>}
                 {runtime_url && <RemediationAnchor href={runtime_url}>
                     {runtime_url === '#release-tracking' ? 'Open release tracking' : 'Open runtime verification'}
                 </RemediationAnchor>}
@@ -1154,6 +1850,10 @@ function VerifiedPullRequest({ changeId, publication, action, token, tokenRefres
         </div>}
         {settings_url && publishUnavailable && <p class="settings-content" role="status">The selected publishing repository is no longer available.</p>}
         {publish_repositories.length > 0 ? <Form class="settings-content settings-form" action={action} token={token} onSubmit={submitPullRequest}>
+            {publication.publish_evidence && <dl class="facts">
+                <Fact label="Patch source commit" class="mono anywhere">{publication.publish_evidence.source_revision}</Fact>
+                <Fact label="Patch SHA-256" class="mono anywhere">{publication.publish_evidence.patch_sha256}</Fact>
+            </dl>}
             <label>Publish repository<select name="connection" required value={publishConnection} disabled={Boolean(pending)}
                 onChange={event => setPublishConnection(event.currentTarget.value)}>
                 <option value="">Choose a repository</option>
@@ -1166,8 +1866,7 @@ function VerifiedPullRequest({ changeId, publication, action, token, tokenRefres
                 {fixedBase != null && <small id="traced-publication-branch">Branch traced from the verified change.</small>}
             </div>
             <div class="actions">
-                <button class="button secondary" name="operation" value="publish" disabled={Boolean(pending) || !publishConnection}>Publish verified PR</button>
-                {selectedRepository?.reprepare && (fixedBase ?? base) === publication.base && <button class="button secondary" name="operation" value="reprepare" disabled={Boolean(pending)}>Prepare patch on current base</button>}
+                <button class="button secondary" name="operation" value="publish" disabled={Boolean(pending) || publishingOnWorker || !publishConnection}>Publish verified PR</button>
                 {settings_url && publishConnection && !pending && <a href={repositorySettings(publishConnection)}>Edit publishing connection</a>}
             </div>
         </Form>
@@ -1180,20 +1879,58 @@ function VerifiedPullRequest({ changeId, publication, action, token, tokenRefres
             </p>}
         {settings_url && mergeUnavailable && !awaiting_approval && !merge_evidence?.confirmed &&
             <p class="settings-content" role="status">The selected merge repository is no longer available.</p>}
+        {scheduled_merge && <div class="settings-content">
+            {scheduled_merge.status === 'confirming' && <p role="status">Awaiting provider confirmation</p>}
+            {mergeScheduled && scheduled_merge.status !== 'confirming' && <p role="status">
+                {scheduled_merge.immediate
+                    ? scheduled_merge.status === 'running' ? 'Merge running on assigned worker' : 'Merge queued on assigned worker'
+                    : <>{scheduled_merge.status === 'running' ? 'Scheduled merge running' : 'Merge queued for'}
+                        {' '}<WindowRange window={scheduled_merge.window}/></>}
+            </p>}
+            {scheduled_merge.base && <p>{scheduled_merge.immediate ? 'Merge base branch' : 'Scheduled base branch'} <code class="anywhere">{scheduled_merge.base}</code></p>}
+            <a href={'/app/queue?merge_id=' + encodeURIComponent(changeId) + '#scheduled-merges/' + changeId}>{scheduled_merge.immediate ? 'View merge in Queue' : 'View scheduled merge in Queue'}</a>
+            {scheduled_merge.confirmation?.attempts > 0 && <p>Confirmation checks {scheduled_merge.confirmation.attempts}</p>}
+            {scheduled_merge.confirmation?.next_at != null && <p>Next check <UtcTime value={scheduled_merge.confirmation.next_at}/></p>}
+            {scheduled_merge.confirmation?.last_result && <p>{scheduled_merge.confirmation.last_result}</p>}
+            {scheduled_merge?.note && <p>{scheduled_merge.note}</p>}
+            {scheduled_merge.status === 'confirming' && action &&
+                <Form action={action} token={token} onSubmit={submitPullRequest}>
+                    <button class="button secondary" name="operation" value="stop_confirmation"
+                        disabled={Boolean(pending)}>Stop automatic confirmation</button>
+                </Form>}
+            {scheduled_merge.status === 'queued' && <Form action={action} token={token} onSubmit={submitPullRequest}>
+                <button class="button secondary" name="operation" value="cancel_merge" disabled={Boolean(pending)}>{scheduled_merge.immediate ? 'Cancel queued merge' : 'Cancel scheduled merge'}</button>
+            </Form>}
+        </div>}
         {merge_repositories.length > 0 ? <Form class="settings-content settings-form" action={action} token={token} onSubmit={submitPullRequest}>
             <Select label="Merge repository" name="connection" options={merge_repositories.map(repository => ({
                 id: repository.id, name: pullRequestRepositoryName(repository),
             }))} value={mergeConnection} onChange={event => setMergeConnection(event.currentTarget.value)}
                 placeholder={merge_repositories.length > 1 || !mergeConnection ? 'Choose a connection for the recorded repository' : undefined} required disabled={Boolean(pending)}/>
+            {selectedMergeRepository?.maintenance_windows?.map((schedule, index) =>
+                <MaintenanceWindow key={schedule.schedule?.id ?? index} schedule={schedule}/>)}
+            {selectedMergeRepository?.maintenance_windows?.length > 0 && (
+                selectedMergeRepository.next_merge_window
+                    ? <p>{selectedMergeRepository.merge_window_open ? 'Current common merge window' : 'Next common merge window'}
+                        {' '}<WindowRange window={selectedMergeRepository.next_merge_window}/></p>
+                    : <p class="notice warning">The configured schedules have no remaining common window.</p>
+            )}
             <div class="actions">
-                <button class="button" name="operation" value="merge" disabled={Boolean(pending) || !mergeConnection}>Merge verified PR</button>
-                <button class="button secondary" name="operation" value="check_merge" disabled={Boolean(pending) || !mergeConnection}>Check merge status</button>
+                {!mergeScheduled && !merge_evidence?.confirmed && <button class="button" name="operation" value="merge" disabled={Boolean(pending) || !mergeConnection}>Merge verified PR</button>}
+                {!mergeScheduled && !merge_evidence?.confirmed && selectedMergeRepository?.next_merge_window && !selectedMergeRepository.merge_window_open &&
+                    <button class="button secondary" name="operation" value="queue_merge" disabled={Boolean(pending)}>Queue merge for next window</button>}
+                <button class="button secondary" name="operation" value="check_merge" disabled={Boolean(pending) || checkingOnWorker || !mergeConnection}>Check merge status</button>
+                {scheduled_merge?.can_resume_confirmation && !merge_evidence?.confirmed &&
+                    <button class="button secondary" name="operation" value="resume_confirmation"
+                        disabled={Boolean(pending) || !mergeConnection}>Resume automatic confirmation</button>}
                 {settings_url && mergeConnection && !pending && <a href={repositorySettings(mergeConnection)}>Edit merge connection</a>}
             </div>
         </Form> : url && settings_url && !merge_evidence?.confirmed && <p class="empty">
             {awaiting_approval ? 'Approve the verified patch to enable merging.'
                 : missingMergeRepository ? <>Connect <span class="mono anywhere">{missingMergeRepository}</span> with a managed Git credential to check merge status or merge this pull request.
                     {' '}{!pending && <a href={repositorySettings(null, missingMergeRepository)}>Manage repository connections</a>}</>
+                    : publication_base_changed ? <>The recorded pull request was published against an earlier base. Review it and prepare a new remediation against the current base.
+                    {' '}{findingUrl && <a href={findingUrl}>Open finding to prepare a new patch</a>}</>
                     : 'Publish this verified patch through PatchRocket before merging.'}
         </p>}
     </Panel>;
@@ -1250,9 +1987,19 @@ const releaseChecks = [
     ['Kubernetes rollout', 'Argo CD and Kubernetes'],
 ];
 
+function ArgoSourceRevisions({ sources }) {
+    if (!sources?.length) return null;
+    return <ul class="release-check-issues" aria-label="Argo CD source revisions">
+        {sources.map(({ position, reference, revision }) => <li class="anywhere" key={position}>
+            Source {position}{reference && <> · <code>{reference}</code></>} · <code>{revision}</code>
+        </li>)}
+    </ul>;
+}
+
 function ReleaseCheckEvidence({ check }) {
     return <>
         {check.detail && <div class="anywhere"><Link href={check.url} rel="noreferrer">{check.detail}</Link></div>}
+        <ArgoSourceRevisions sources={check.argo_source_revisions}/>
         {check.issues?.length > 0 && <ul class="release-check-issues">
             {check.issues.map(issue => <li key={issue}>{issue}</li>)}
         </ul>}
@@ -1309,7 +2056,7 @@ function ReleaseConnectionField({ name, options, value, unavailable, ...attribut
     </div>;
 }
 
-function ReleaseTracking({ changeId, release, action, token, tokenRefreshUrl, back, notices, refreshProgress, refreshPending, refreshError }) {
+function ReleaseTracking({ changeId, release, action, token, vaultDestinations, credentialCsrf, tokenRefreshUrl, back, notices, refreshProgress, refreshPending, refreshError }) {
     const { tracking, jenkins, registry, delivery, repositories = [], clusters = [] } = release;
     const paused = tracking && !tracking.next_at && !['verified', 'closed'].includes(tracking.status);
     const [settingsOpen, setSettingsOpen] = useState(() => !tracking || notices?.error.length > 0);
@@ -1474,6 +2221,7 @@ function ReleaseTracking({ changeId, release, action, token, tokenRefreshUrl, ba
         {tracking && <>
             <div class="settings-content">
                 <p aria-live="polite"><strong>{tracking.status === 'blocked' && tracking.stage ? `Blocked at ${tracking.stage}` : capitalize(tracking.status)}</strong> · {tracking.note}</p>
+                {tracking.poll_hold && <p class="notice warning" role="status">Latest release check held. {tracking.poll_hold}</p>}
                 {jenkins?.source === 'saved_server' && <p class="anywhere">Jenkins uses the credential for <strong>{jenkins.server}</strong>.{' '}
                     <ReleaseSettingsLink href={jenkins.settings_url} {...settingsLink}>Edit matching Jenkins server</ReleaseSettingsLink></p>}
                 {jenkins?.source === 'server_required' && <p>No saved Jenkins credential matches this job.{' '}
@@ -1496,6 +2244,8 @@ function ReleaseTracking({ changeId, release, action, token, tokenRefreshUrl, ba
                 {tracking.checking ? <p role="status">Release check in progress.</p>
                     : tracking.next_at ? <p>{tracking.due ? 'Due on the next poll.' : <>Next check due <time dateTime={tracking.next_at}>{date(tracking.next_at, { seconds: true })}</time></>}</p>
                     : paused && <p>Polling paused.</p>}
+                {tracking.request_audit_url && <p><a href={tracking.request_audit_url}>Audit for latest requested check</a></p>}
+                {tracking.verification_audit_url && <p><a href={tracking.verification_audit_url}>Audit for verified release</a></p>}
                 {action && (release.url || tracking.next_at) && <div class="actions"><Form action={action} token={token} onSubmit={changePolling}>
                     {release.url && <button class="button secondary" name="operation" value="check"
                         disabled={tracking.checking || saving} aria-disabled={Boolean(pollingBusy)}>
@@ -1539,8 +2289,8 @@ function ReleaseTracking({ changeId, release, action, token, tokenRefreshUrl, ba
                 </div>}
                 <fieldset key={formRevision} class="settings-form release-tracking-fields" disabled={saving}>
                     <Field label="Bitbucket credential reference" name="bitbucket_credential" value={settings.bitbucket_credential} placeholder="manager:secret" required/>
-                    <Field label="Jenkins job URL" name="jenkins_job" type="url" value={settings.jenkins_job ?? ''} placeholder="https://jenkins.example/job/module/" required/>
-                    <Field label="Jenkins credential override" name="jenkins_credential" value={settings.jenkins_credential} placeholder="Uses the saved Jenkins server by default"/>
+                    <JenkinsJobCredentialFields settings={settings} data={{ vault_destinations: vaultDestinations }} csrf={credentialCsrf}
+                        label="Jenkins credential override" placeholder="Uses the saved Jenkins server by default"/>
                     <Field label="Registry pull credential override" name="registry_credential" value={settings.registry_credential} placeholder="Uses the saved registry credential by default"/>
                     <ReleaseConnectionField label="Infrastructure repository" name="infra_connection" options={repositories}
                         value={infrastructure} placeholder="Choose a source connection" unavailable={repositoryUnavailable} onChange={selectTrackingConnection}/>
@@ -1574,12 +2324,22 @@ function timelineEventTitle({ kind, details }, binary) {
         case 'transition': return remediationStatus(transitionStatus(details.to, binary)) || 'Status change';
         case 'check': return details.label || 'Verification check';
         case 'rollout_check': return details.label || 'Rollout check';
+        case 'rollout_schedule': return ({
+            scheduled: 'Docker rollout scheduled', canceled: 'Docker rollout canceled', retry: 'Docker rollout retry pending',
+            failed: 'Docker rollout schedule failed', deployed: 'Scheduled Docker rollout deployed',
+        })[details.status] || 'Docker rollout schedule updated';
         case 'independent': return 'Independent verification';
         case 'rollout_unavailable': return 'Rollout check unavailable';
+        case 'rollout_scope_rejected': return 'Rollout check held';
+        case 'staged_kubernetes_target_authorized': return 'Kubernetes target authorization';
+        case 'staged_kubernetes_target_revoked': return 'Kubernetes target authorization revoked';
         case 'binary_installation_unavailable': return 'Installation check unavailable';
         case 'export': return 'Verified pull request';
         case 'merge': return 'Pull request merge';
+        case 'remediation_assignment': return 'Remediation assignment';
         case 'release_tracking': return 'Release tracking';
+        case 'release_polling_requested': return details.action === 'pause' ? 'Release polling paused' : 'Release check requested';
+        case 'release_polling_settings_saved': return 'Release polling settings saved';
         case 'proposal': return details.provider === 'replay' ? 'Recorded fixture proposal' : 'AI compatibility proposal';
         default: return capitalize(kind.replaceAll('_', ' '));
     }
@@ -1589,13 +2349,55 @@ function EventDetail({ event, title, binary, openOutput, onOutputChange, returnP
     const details = event.details;
     switch (event.kind) {
         case 'transition':
-            return <div><Status status={transitionStatus(details.to, binary)}/><p>{details.note}</p></div>;
+            return <div><Status status={transitionStatus(details.to, binary)}/><p>{details.note}</p>
+                {Object.hasOwn(details, 'actor') && <p class="anywhere">
+                    {details.to === 'approved' ? 'Approved by ' : 'Rollback by '}{details.actor ?? 'unknown actor'}
+                </p>}
+                {details.policy && <p>
+                    {details.policy.revision ? 'Policy revision ' + details.policy.revision : 'Repository policy'}
+                    {' · Independent verification '}{details.policy.independent ? 'required' : 'optional'}
+                    {details.policy.audit_url && <> · <a href={details.policy.audit_url}>View applied policy revision</a></>}
+                </p>}
+            </div>;
+        case 'remediation_assignment':
+            return <div><strong>{details.owner ? 'Assigned to ' + details.owner : 'Unassigned'}</strong>
+                {details.previous_owner && <p>Previous owner {details.previous_owner}</p>}
+                {details.actor && <p>Changed by {details.actor}</p>}
+            </div>;
         case 'check':
         case 'rollout_check':
             return <div><strong>{title}</strong> <Status status={details.passed ? 'passed' : 'failed'}/>
                 {!!details.round && <small>Compatibility round {details.round}</small>}
                 {event.kind === 'rollout_check' && <RolloutObservation observation={details} returnPath={returnPath}/>}
-                {details.log != null && <details open={openOutput}>
+                {event.kind === 'check' && details.actor && <p>
+                    {details.label === 'Docker authorization check' ? 'Requested by ' : 'Recorded by '}{details.actor}
+                </p>}
+                {details.container_id && <p class="mono anywhere">Container {details.container_id}</p>}
+                {details.docker_daemon_id && <p class="mono anywhere">Docker daemon {details.docker_daemon_id}</p>}
+                {details.observed_image && <p class="mono anywhere">Image {details.observed_image}</p>}
+                {details.health && <p>Health {details.health}</p>}
+                {details.argo_render && <dl class="facts" aria-label={details.argo_render.chart_revision ? 'Argo Helm render evidence' : 'Argo Kustomize render evidence'}>
+                    {Object.entries({
+                        application_file: 'Application file',
+                        deployment_revision: 'Deployment repository commit',
+                        source_repository: 'Source repository',
+                        source_revision: 'Source commit',
+                        source_overlay: 'Overlay',
+                        chart_repository: 'Chart repository',
+                        chart_target_revision_before: 'Chart branch before update',
+                        chart_revision: 'Chart commit',
+                        chart_path: 'Chart path',
+                        values_repository: 'Values repository',
+                        values_revision: 'Baseline values commit',
+                        candidate_values_revision: 'Candidate values commit',
+                        baseline_image: 'Baseline declaration',
+                        observed_image: 'Observed baseline image',
+                        replacement_image: details.argo_render.chart_revision ? 'Proposed image tag' : 'Proposed digest',
+                    }).map(([field, label]) => details.argo_render[field] && <Fact key={field}
+                        label={label} class="mono anywhere">{details.argo_render[field]}</Fact>)}
+                </dl>}
+                {details.render_audit_url && <a href={details.render_audit_url}>Audit renders for this source commit</a>}
+                {details.log != null && !details.argo_render && <details open={openOutput}>
                     <summary onClick={event => {
                         event.preventDefault();
                         onOutputChange(!openOutput);
@@ -1605,9 +2407,23 @@ function EventDetail({ event, title, binary, openOutput, onOutputChange, returnP
             </div>;
         case 'independent':
             return <div><strong>{title}</strong> <Status status={details.passed ? 'passed' : 'failed'}/></div>;
+        case 'rollout_schedule':
+            return <div><strong>{title}</strong>
+                {details.actor && <p class="anywhere">Recorded by {details.actor}</p>}
+                {details.earliest && <p>Earliest dispatch <time dateTime={details.earliest}>{details.earliest}</time></p>}
+                {details.note && <p class="anywhere">{details.note}</p>}
+            </div>;
         case 'rollout_unavailable':
+        case 'rollout_scope_rejected':
             return <div><strong>{title}</strong><p>{details.note}</p>
                 <RolloutConnectionEvidence evidence={details} returnPath={returnPath} unavailable/>
+            </div>;
+        case 'staged_kubernetes_target_authorized':
+        case 'staged_kubernetes_target_revoked':
+            return <div><strong>{title}</strong>
+                {details.actor && <p>{event.kind === 'staged_kubernetes_target_revoked' ? 'Revoked by ' : 'Authorized by '}{details.actor}</p>}
+                {details.image && <p class="mono anywhere">{details.image}</p>}
+                {details.context && <p class="mono anywhere">{[details.context, details.namespace, details.deployment, details.container].join('/')}</p>}
             </div>;
         case 'binary_installation_unavailable':
         case 'merge':
@@ -1617,7 +2433,29 @@ function EventDetail({ event, title, binary, openOutput, onOutputChange, returnP
                 {details.url && <p><a class="anywhere" href={details.url} rel="noreferrer">{details.url}</a></p>}
             </div>;
         case 'release_tracking':
-            return <div><strong>{title}</strong>{details.status && <small> {capitalize(details.status)}</small>}<p>{details.note}</p></div>;
+            return <div><strong>{title}</strong>{details.status && <small> {capitalize(details.status)}</small>}<p>{details.note}</p>
+                {details.build_revision && <p class="anywhere">Build{details.build_number != null && ' #' + details.build_number} · <code>{details.build_revision}</code></p>}
+                {details.image && <p class="anywhere">Verified image <code>{details.image}</code></p>}
+                <RolloutConnectionEvidence evidence={details} returnPath={returnPath}/>
+                {details.application && details.application_namespace && <p class="anywhere">Argo CD Application <code>{details.application_namespace}/{details.application}</code></p>}
+                <ArgoSourceRevisions sources={details.argo_source_revisions}/>
+                {details.deployment_uid && <p class="anywhere">Deployment UID <code>{details.deployment_uid}</code>
+                    {details.generation != null && <> · Generation {details.generation}</>}</p>}
+                {details.infrastructure_revision && <p class="anywhere">
+                    Infrastructure pin {details.infrastructure_manifest && <><code>{details.infrastructure_manifest}</code> at </>}
+                    <code>{details.infrastructure_revision}</code>
+                    {details.infrastructure_sync_audit_url && <> · <a href={details.infrastructure_sync_audit_url}>Find Argo CD syncs for this pin</a></>}
+                </p>}
+                {details.ready != null && details.expected != null && <p>{details.ready} of {details.expected} replicas ready.</p>}
+            </div>;
+        case 'release_polling_requested':
+            return <div><strong>{title}</strong>{details.actor && <small> · {details.actor}</small>}
+                {details.canceled_jobs?.length > 0 && <p>Canceled before worker claim: {details.canceled_jobs.join(', ')}.</p>}
+                {details.request_audit_url && <p><a href={details.request_audit_url}>View request and result</a></p>}</div>;
+        case 'release_polling_settings_saved':
+            return <div><strong>{title}</strong>{details.actor && <small> · {details.actor}</small>}
+                <p>{details.scheduled ? 'Scheduled polling enabled' : 'Polling paused'}</p>
+                {details.canceled_jobs?.length > 0 && <p>Canceled before worker claim: {details.canceled_jobs.join(', ')}.</p>}</div>;
         case 'proposal':
             return <div><strong>{title}</strong>
                 <p>{details.provider}{details.model && <> · {details.model}</>} · round {details.round}</p>
@@ -1629,7 +2467,7 @@ function EventDetail({ event, title, binary, openOutput, onOutputChange, returnP
 }
 
 function isFailureEvent(event) {
-    if (['rollout_unavailable', 'binary_installation_unavailable'].includes(event.kind)) return true;
+    if (['rollout_unavailable', 'rollout_scope_rejected', 'binary_installation_unavailable'].includes(event.kind)) return true;
     if (event.kind === 'release_tracking') return event.details.status === 'blocked';
     return event.kind === 'transition'
         ? event.details.to === 'failed'
@@ -1642,10 +2480,11 @@ function eventSearchTerms(query) {
 
 function matchExecutionEvent(event, terms, binary) {
     if (terms.length === 0) return { matches: true, openOutput: false };
-    const { log, passed, ...details } = event.details;
+    const { log, passed, argo_render, render_audit_url: _renderAuditUrl, ...details } = event.details;
     delete details.connection_settings_url;
     const result = typeof passed === 'boolean' ? (passed ? 'passed' : 'failed') : '';
-    const summary = [timelineEventTitle(event, binary), event.kind.replaceAll('_', ' '), result, ...Object.values(details).flat()]
+    const summary = [timelineEventTitle(event, binary), event.kind.replaceAll('_', ' '), result,
+        ...Object.values(details).flat(), ...Object.values(argo_render ?? {})]
         .join(' ').toLowerCase();
     const remaining = terms.filter(term => !summary.includes(term));
     if (remaining.length === 0) return { matches: true, openOutput: false };
@@ -1699,10 +2538,17 @@ function isRemediationSnapshot(snapshot) {
 }
 
 function isRemediationActive(snapshot) {
-    return snapshot?.data.progress.active === true;
+    return snapshot?.data.progress.active === true || snapshot?.data.change.status === 'awaiting_approval';
+}
+
+function remediationRefreshDelay(snapshot) {
+    const due = snapshot?.data.progress.next_due_at;
+    if (Number.isFinite(due)) return Math.min(30000, Math.max(5000, due * 1000 - Date.now()));
+    return snapshot?.data.progress.active === true ? 5000 : 15000;
 }
 
 const remediationSections = {
+    'attempt-summary': 'Attempt summary',
     approval: 'Approval',
     'remediation-plan': 'Remediation plan',
     'candidate-patch': 'Candidate patch',
@@ -1929,8 +2775,11 @@ function RemediationPlan({ strategy, plan, evidence, actions }) {
 
 function RemediationApproval({ changeId, binary, approval, actions, csrf, urls, hasEvents, notices, refreshPending, refreshManually }) {
     const verification = approval?.verification;
+    const policyVersion = approval?.policy_version;
+    const [reviewedPolicy, setReviewedPolicy] = useState(policyVersion);
+    const reviewPolicy = Boolean(actions.approve && policyVersion && policyVersion !== reviewedPolicy);
     const approving = Boolean(actions.approve);
-    const action = actions.approve ?? actions.independent_verification;
+    const action = reviewPolicy ? null : actions.approve ?? actions.independent_verification;
     const token = approving ? csrf.approve : csrf.independent_verification;
     const purpose = approving ? 'approve' : 'independent-verification';
     const destination = approving ? (binary ? 'binary-installation' : 'execution-timeline') : 'approval';
@@ -1951,12 +2800,17 @@ function RemediationApproval({ changeId, binary, approval, actions, csrf, urls, 
             {pending && <p role="status">{pending}</p>}
             {problem && <p id={errorId} class="notice" role="alert" ref={alert} tabIndex={-1}><ConnectionEditorError error={problem}/></p>}
             {approval?.requires_administrator && <p>Approval requires an administrator.</p>}
-            {approval?.hold && <p>{approval.hold}
-                {approval.policy_url && <> <a href={approval.policy_url}>View repository policy</a></>}
+            {approval?.policy && <p>
+                {approval.policy.revision ? 'Current policy revision ' + approval.policy.revision : 'Current repository policy'}
+                {' · Independent verification '}{approval.policy.independent ? 'required' : 'optional'}
+                {approval.policy_url && <> · <a href={approval.policy_url}>View repository policy</a></>}
             </p>}
+            {approval?.hold && <p>{approval.hold}</p>}
+            {reviewPolicy && <p class="notice warning" role="status">The repository policy changed. Review the current policy before approving.</p>}
             {verification && <p role="status">
                 {independentVerificationStatus[verification.state]}
                 {verification.note && <> {verification.note}</>}
+                {verification.audit_url && <> <a href={verification.audit_url}>View verification audit history</a></>}
             </p>}
             <div class="actions">
                 {['queued', 'running'].includes(verification?.state) &&
@@ -1964,8 +2818,12 @@ function RemediationApproval({ changeId, binary, approval, actions, csrf, urls, 
                         onClick={refreshManually}>Refresh verification status</button>}
                 {urls.patch && <RemediationAnchor class="button secondary" href="#candidate-patch">Review candidate patch</RemediationAnchor>}
                 {hasEvents && <a class="button secondary" href={urls.refresh + '#execution-timeline'}>Review execution timeline</a>}
+                {reviewPolicy && <button class="button secondary" type="button" onClick={() => setReviewedPolicy(policyVersion)}>
+                    Acknowledge updated policy
+                </button>}
                 {action && <Form action={action} token={token}
                     onSubmit={event => submit(event, approving ? 'Submitting approval…' : 'Queuing independent verification…')}>
+                    {approving && approval?.policy_version && <input type="hidden" name="reviewed_policy" value={approval.policy_version}/>}
                     <button class="button" aria-disabled={Boolean(pending)}>{buttonLabel}</button>
                 </Form>}
             </div>
@@ -2018,11 +2876,17 @@ function VerifyExecutableInstallation({ changeId, action, token, tokenRefreshUrl
     </Panel>;
 }
 
-function DockerDeployment({ deployment, token, image, rollback, status }) {
+function DockerDeployment({ deployment, token, cancelToken, image, rollback, status, events, refreshPending, refreshManually }) {
     const { submit, pending, problem, alert, errorId } = useRemediationAction(deployment?.action, 'docker-deployment');
+    const cancel = useRemediationAction(deployment?.cancel_action, 'docker-deployment', { errorId: 'docker-cancel-error' });
+    const placement = deployment?.placement;
+    const queued = placement?.status?.pending;
+    const selectedHost = placement?.status?.connection ?? placement?.default_target ?? '';
     const stage = deployment?.operation === 'stage';
     const restoring = deployment?.operation === 'rollback';
     const restored = status === 'rolled_back';
+    const recovery = status === 'rolling_back' && events.findLast(event =>
+        event.kind === 'check' && event.details.label === 'Restore previous Docker state');
     const label = restoring ? (status === 'rolling_back' ? 'Resume rollback' : 'Roll back deployment')
         : stage ? 'Stage rebuilt image' : 'Verify running container';
     const progress = restoring ? 'Restoring the previous container…'
@@ -2034,28 +2898,140 @@ function DockerDeployment({ deployment, token, image, rollback, status }) {
             <Fact label="Docker service">{rollback.service}</Fact>
             <Fact label={restored ? 'Verified rollback image' : 'Previous image digest'} class="mono anywhere">{rollback.image}</Fact>
         </dl>}
+        {recovery && <p class="notice">
+            {recovery.details.passed
+                ? 'The last swap recovery restored the serving container after the rollback target lost health.'
+                : 'The last swap recovery could not confirm restoration. Inspect both containers before resuming.'}
+            {' '}<RemediationAnchor href={'#execution-event-' + recovery.id}>View recovery evidence</RemediationAnchor>
+        </p>}
         {deployment && <Form class="settings-content settings-form" action={deployment.action} token={token}
             onSubmit={event => submit(event, progress)}>
+            {placement?.targets.length > 0 && <label>Docker host
+                <select key={selectedHost} name="docker_connection" required={placement.require_target}
+                    disabled={Boolean(pending || queued)}>
+                    <option value="" selected={!selectedHost}>{placement.require_target ? 'Choose a saved Docker host' : 'Dashboard Docker context'}</option>
+                    {placement.targets.map(target => <option key={target.id} value={target.id} selected={selectedHost === target.id}>
+                        {target.name} · {target.context}
+                    </option>)}
+                </select>
+            </label>}
+            {queued && <p role="status">Waiting for the Docker worker to {restoring ? 'roll back' : stage ? 'stage' : 'verify'} <code>{placement.status.reference ?? placement.status.container}</code>.{' '}
+                {placement.status.worker_update_needed && <>Update {placement.status.worker ? 'the assigned worker' : 'a PatchRocket worker'} to process this request.{' '}</>}
+                {placement.status.worker && <a href={'/app/queue?worker_installation='
+                    + encodeURIComponent(placement.status.worker) + '#workers'}>Inspect assigned worker</a>}
+            </p>}
+            {placement?.status?.error && !problem && !pending && (placement.status.canceled
+                ? <p class="notice" role="status">{placement.status.error}
+                    {deployment.cancellation_audit && <> <a href={deployment.cancellation_audit}>View cancellation in Audit</a></>}
+                </p>
+                : <p class="notice warning" role="alert">{placement.status.error}</p>)}
             {!restoring && <Field label={stage ? 'Local Docker image reference' : 'Docker container name or ID'}
-                name="resource" maxLength={255} required disabled={Boolean(pending)}/>}
+                name="resource" maxLength={255} required disabled={Boolean(pending || queued)}/>}
             {pending && <p role="status">{pending}</p>}
             {problem && <p id={errorId} class="notice" ref={alert} tabIndex={-1} role="alert"><ConnectionEditorError error={problem}/></p>}
-            <div class="actions"><button class="button" disabled={Boolean(pending)}>{label}</button></div>
+            <div class="actions">
+                <button class="button" disabled={Boolean(pending || queued)}>{label}</button>
+                {queued && <button type="button" class="button secondary" aria-disabled={refreshPending}
+                    onClick={refreshManually}>Refresh Docker status</button>}
+            </div>
+        </Form>}
+        {deployment?.cancel_action && queued && <Form class="settings-content actions"
+            action={deployment.cancel_action} token={cancelToken}
+            onSubmit={event => cancel.submit(event, 'Canceling queued Docker request…')}>
+            <input type="hidden" name="resource" value={placement.status.job}/>
+            <button type="submit" class="button secondary" disabled={Boolean(cancel.pending)}>Cancel queued request</button>
+            {cancel.pending && <p role="status">{cancel.pending}</p>}
+            {cancel.problem && <p id={cancel.errorId} class="notice" ref={cancel.alert} tabIndex={-1} role="alert">
+                <ConnectionEditorError error={cancel.problem}/>
+            </p>}
         </Form>}
     </Panel>;
 }
 
-export function RemediationDetail({ data: initialData, csrf: initialCsrf, notices }) {
+function AttemptSummary({ change, events, sections, actions, approval, dockerDeployment, nextAttempt, failureUrl, reviewFailures, owner, token }) {
+    const assignment = useRemediationAction(actions.assignment, 'attempt-summary');
+    const approvalEvent = events.findLast(event => event.kind === 'transition' && event.details.to === 'approved');
+    const deliveryEvent = events.findLast(event => event.kind === 'merge' ||
+        (event.kind === 'transition' && event.details.to === 'monitoring'));
+    const deliveryLabel = deliveryEvent?.kind === 'merge'
+        ? (deliveryEvent.details.confirmed ? 'Pull request merge confirmed' : 'Review pull request merge')
+        : 'Runtime monitoring started';
+    const latestEvidence = events.findLast(event => !['transition', 'remediation_assignment'].includes(event.kind));
+    let next;
+    if (nextAttempt) {
+        next = <a href={nextAttempt}>Continue with the retry attempt</a>;
+    } else if (actions.retry_preparation) {
+        next = <RemediationAnchor href="#execution-timeline">Review and retry preparation</RemediationAnchor>;
+    } else if (change.status === 'failed' && events.some(isFailureEvent)) {
+        next = <a href={failureUrl.href} onClick={reviewFailures}>Review failed checks</a>;
+    } else if (sections.approval && change.status === 'awaiting_approval') {
+        next = <RemediationAnchor href="#approval">{approval?.hold ? 'Review approval hold' : 'Review approval requirements'}</RemediationAnchor>;
+    } else if (actions.verify_iac) {
+        next = <RemediationAnchor href="#runtime-verification">Check the running Kubernetes image</RemediationAnchor>;
+    } else if (dockerDeployment) {
+        const label = { stage: 'Stage the rebuilt image', observe: 'Check the running Docker container', rollback: change.status === 'rolling_back' ? 'Resume Docker rollback' : 'Review rollback' };
+        next = <RemediationAnchor href="#docker-deployment">{label[dockerDeployment.operation] ?? 'Review Docker deployment'}</RemediationAnchor>;
+    } else if (actions.binary_verify) {
+        next = <RemediationAnchor href="#binary-installation">Verify the installed executable</RemediationAnchor>;
+    } else if (actions.pull_request) {
+        next = <RemediationAnchor href="#pull-request">Review pull request delivery</RemediationAnchor>;
+    }
+
+    const runtime = events.findLast(event =>
+        ['rollout_check', 'rollout_unavailable', 'rollout_scope_rejected', 'binary_installation_unavailable'].includes(event.kind) ||
+        (event.kind === 'check' && ['Running Docker image', 'Rollback Docker image', 'Docker target health',
+            'Installed executable SHA-256'].includes(event.details.label)));
+    const runtimePassed = runtime?.details.passed;
+    return <Panel id="attempt-summary" title="Attempt summary" aria-label="Attempt summary" tabIndex={-1}>
+        <dl class="facts">
+            <Fact label="Owner">{owner ?? 'Unassigned'}</Fact>
+            {next && <Fact label="Next action">{next}</Fact>}
+            {approvalEvent && <Fact label="Approval">
+                <RemediationAnchor href={'#execution-event-' + approvalEvent.id}>Recorded approval</RemediationAnchor>
+                {Object.hasOwn(approvalEvent.details, 'actor') && <> by {approvalEvent.details.actor ?? 'unknown actor'}</>}
+            </Fact>}
+            {deliveryEvent && <Fact label="Delivery">
+                <RemediationAnchor href={'#execution-event-' + deliveryEvent.id}>
+                    {deliveryLabel}
+                </RemediationAnchor>
+            </Fact>}
+            {runtime && <Fact label="Runtime verification">
+                <RemediationAnchor href={'#execution-event-' + runtime.id}>{runtimePassed === true ? 'Passing observation'
+                    : runtimePassed === false ? 'Failing observation'
+                        : runtime.kind === 'rollout_scope_rejected' ? 'Check held' : 'Check unavailable'}</RemediationAnchor>
+            </Fact>}
+            {latestEvidence && <Fact label="Latest evidence">
+                <RemediationAnchor href={'#execution-event-' + latestEvidence.id}>
+                    <time dateTime={latestEvidence.created_at}>{date(latestEvidence.created_at, { seconds: true })}</time>
+                </RemediationAnchor>
+            </Fact>}
+        </dl>
+        {actions.assignment && <Form class="settings-content settings-form" action={actions.assignment} token={token}
+            onSubmit={event => assignment.submit(event, 'Saving owner…', {
+                query: () => new URLSearchParams(location.search),
+            })}>
+            <Field label="Owner username" name="owner" value={owner ?? ''} maxLength={40}
+                aria-describedby="assignment-help" disabled={Boolean(assignment.pending)}/>
+            <small id="assignment-help">Use an enabled operator or administrator account. Clear the username to unassign.</small>
+            {assignment.pending && <p role="status">{assignment.pending}</p>}
+            {assignment.problem && <p class="notice" role="alert" ref={assignment.alert}
+                id={assignment.errorId} tabIndex={-1}><ConnectionEditorError error={assignment.problem}/></p>}
+            <div class="actions"><button type="submit" class="button secondary" disabled={Boolean(assignment.pending)}>Save owner</button></div>
+        </Form>}
+    </Panel>;
+}
+
+export function RemediationDetail({ data: initialData, csrf: initialCsrf, notices, canManageSettings }) {
     const [refreshRequested, setRefreshRequested] = useState(false);
     const [refreshControl, setRefreshControl] = useState(null);
     const refreshButton = useRef(null);
     const eventResults = useRef(null);
     const [outputPreferences, setOutputPreferences] = useState(() => new Map());
     const progress = useResource(initialData.urls.progress, {
-        enabled: initialData.progress?.active || refreshRequested,
+        enabled: isRemediationActive({ data: initialData }) || refreshRequested,
         initialData: { data: initialData, csrf: initialCsrf }, load: loadRemediationProgress,
-        refreshInterval: 5000, validate: isRemediationSnapshot, refreshWhile: isRemediationActive,
-        preserveDraftOnRefresh: true,
+        refreshInterval: remediationRefreshDelay, validate: isRemediationSnapshot, refreshWhile: isRemediationActive,
+        preserveDraftOnRefresh: true, refreshOnReconnect: true,
     });
     const { data, csrf } = progress.data ?? { data: initialData, csrf: initialCsrf };
     const { change, plan, evidence, urls, title, actions, approval } = data;
@@ -2082,13 +3058,14 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
     const { failuresOnly, query, linkedEvent, unavailableEvent, filtersToRestore, restoreFilters, section, filterEvents, searchEvents, reviewFailures,
         failureCount, matchCount, page, pageCount, offset, visibleEvents, movePage } = useRemediationTimeline(data.events, binary);
     const sections = {
+        'attempt-summary': true,
         approval: Boolean(approval || approvalNotices?.length > 0),
         'remediation-plan': true,
         'candidate-patch': Boolean(urls.patch),
         'pull-request': Boolean(data.pull_request),
         'release-tracking': Boolean(data.release),
-        'docker-deployment': Boolean(data.docker_deployment || data.docker_rollback || ['composer', 'npm', 'docker-base'].includes(change.strategy)
-            && change.status === 'deployed' && evidence.candidate_image),
+        'docker-deployment': Boolean(data.docker_deployment || data.docker_rollback || !data.rollout?.staged_authorized && ['composer', 'npm', 'docker-base'].includes(change.strategy)
+            && ['monitoring', 'deployed'].includes(change.status) && evidence.candidate_image),
         'runtime-verification': Boolean(data.rollout),
         'binary-installation': Boolean(binary && (latestInstallation || installationNotices?.length || urls.binary_download
             || ['binary_approved', 'binary_deployed'].includes(change.display_status))),
@@ -2114,8 +3091,9 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
 
     useEffect(() => {
         if (!refreshControl || progress.pending) return;
-        if (!refreshControl.isConnected && document.activeElement === document.body) {
-            (document.getElementById('approval') ?? refreshButton.current)?.focus();
+        if (!refreshControl.button.isConnected && document.activeElement === document.body) {
+            const section = refreshControl.section && document.getElementById(refreshControl.section);
+            (section ?? refreshButton.current)?.focus();
         }
         setRefreshControl(null);
     }, [refreshControl, progress.pending]);
@@ -2127,7 +3105,8 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
 
     function refreshManually(event) {
         if (progress.pending) return;
-        setRefreshControl(event.currentTarget);
+        const button = event.currentTarget;
+        setRefreshControl({ button, section: button.closest('section[id]')?.id });
         refreshProgress();
     }
 
@@ -2166,6 +3145,10 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
             Could not refresh live progress. Showing the last successful update.{' '}
             <ConnectionEditorError error={{ message: progress.error, code: progress.errorCode }}/>
         </p>}
+        <AttemptSummary change={change} events={data.events} sections={sections} actions={actions}
+            approval={approval} dockerDeployment={data.docker_deployment}
+            nextAttempt={urls.next_attempt} failureUrl={failureUrl} reviewFailures={reviewFailures}
+            owner={data.owner} token={csrf.assignment}/>
         <SectionNavigation label="Remediation sections" sections={remediationSections} available={sections}
             current={section} focusAnchor={focusRemediationAnchor}>
             {executableReturn && <a href={urls.back} aria-label={'← ' + urls.back_label}>← {executableReturn}</a>}
@@ -2184,19 +3167,22 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
             actions={<a href={urls.patch}>Download patch</a>}>
             <pre class="diff"><code>{data.patch}</code></pre>
         </Panel>}
-        {data.pull_request && <VerifiedPullRequest changeId={change.id} publication={data.pull_request} action={actions.pull_request} token={csrf.pull_request}
-            tokenRefreshUrl={urls.pull_request_token}
+        {data.pull_request && <VerifiedPullRequest refreshProgress={refreshProgress} changeId={change.id} publication={data.pull_request} action={actions.pull_request} token={csrf.pull_request}
+            tokenRefreshUrl={urls.pull_request_token} findingUrl={originalUrl}
             notices={noticeSection === '#pull-request' ? notices : null}/>}
         {data.release && <ReleaseTracking changeId={change.id} release={data.release} action={actions.release_tracking} token={csrf.release_tracking}
-            tokenRefreshUrl={urls.release_tracking_token}
+            vaultDestinations={data.vault_destinations} credentialCsrf={csrf} tokenRefreshUrl={urls.release_tracking_token}
             back={releaseList} notices={initialData.release?.notices} refreshProgress={refreshProgress}
             refreshPending={progress.pending} refreshError={progress.error}/>}
-        {sections['docker-deployment'] && <DockerDeployment deployment={data.docker_deployment} token={csrf.docker_deployment}
-            image={evidence.candidate_image} rollback={data.docker_rollback} status={change.status}/>}
+        {sections['docker-deployment'] && <DockerDeployment deployment={data.docker_deployment} token={csrf.docker_deployment} cancelToken={csrf.docker_cancel}
+            image={evidence.candidate_image} rollback={data.docker_rollback} status={change.status} events={data.events}
+            refreshPending={progress.pending} refreshManually={refreshManually}/>}
         {data.rollout && <VerifyRollout changeId={change.id} rollout={data.rollout} action={actions.verify_iac} token={csrf.verify_iac}
             tokenRefreshUrl={urls.verify_iac_token} namespace={plan.namespace}
-            returnPath={urls.refresh + '#runtime-verification'}
-            notices={noticeSection === '#runtime-verification' ? notices : null}/>}
+            returnPath={urls.refresh + '#runtime-verification'} refreshProgress={refreshProgress}
+            notices={noticeSection === '#runtime-verification' ? notices : null}
+            targetAuthorization={actions.authorize_kubernetes && <StagedKubernetesTarget key={data.rollout.staged_review.revision}
+                changeId={change.id} action={actions.authorize_kubernetes} token={csrf.authorize_kubernetes} review={data.rollout.staged_review}/>}/>}
         <Panel id="execution-timeline" title="Execution timeline" aria-label="Execution timeline" tabIndex={-1} actions={<div class="actions">
             {urls.rollout_schedule && <a class="button secondary" href={urls.rollout_schedule}>Manage Docker rollout schedule</a>}
             {urls.previous_attempt && <a href={urls.previous_attempt}>Previous attempt</a>}
@@ -2207,6 +3193,7 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
             </Form>}
             {(failureCount > 0 || failuresOnly) && <label class="check-filter"><input type="checkbox" checked={failuresOnly}
                 onChange={filterEvents}/> Show failures only</label>}
+            {canManageSettings && <a href={'/settings/audit?target=' + encodeURIComponent(change.id)}>View audit history</a>}
             <CopyLink href={location.pathname + timelineSuffix} label="Copy timeline link"/>
         </div>}>
             {noticeSection === '#execution-timeline' && notices?.length > 0 && <div class="settings-content">{notices}</div>}

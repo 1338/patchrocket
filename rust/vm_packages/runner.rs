@@ -7,7 +7,7 @@ use crate::linux_hosts;
 const SCRIPT: &str = include_str!("../../resources/vm-packages/apt.sh");
 const INVALID: &str = "The worker could not validate package evidence from the VM.";
 
-pub(super) fn valid_package(package: &str) -> bool {
+pub(crate) fn valid_package(package: &str) -> bool {
     let (name, architecture) = package.split_once(':').unwrap_or((package, ""));
     valid_name(name) && (!package.contains(':') || valid_arch(architecture))
 }
@@ -39,13 +39,16 @@ fn valid_machine(machine: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-fn valid_version(version: &str) -> bool {
+pub(crate) fn valid_version(version: &str) -> bool {
     (1..=200).contains(&version.len())
         && version.as_bytes()[0].is_ascii_digit()
         && version
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b".:+~-".contains(&byte))
 }
+
+pub(super) const SCHEDULE_EXPIRED: &str =
+    "The package maintenance window or approval expired before SSH dispatch.";
 
 pub(super) fn run(
     resolve: impl FnOnce(&str) -> Result<Value, crate::secrets::Error>,
@@ -59,7 +62,7 @@ pub(super) fn run(
         .ok_or(INVALID)?;
     let (machine, arch, previous, version) = match operation {
         "plan" => ("", "", "", ""),
-        "apply" | "observe" => {
+        "apply" | "observe" | "rollback-plan" | "rollback-apply" => {
             let plan = &job["plan"];
             (
                 plan["machine"]
@@ -83,16 +86,28 @@ pub(super) fn run(
         _ => return Err(INVALID),
     };
     let (target, bundle) = linux_hosts::credentials_with(connection, resolve)?;
+    let (_, _, port) = linux_hosts::ssh_settings(&bundle, &connection["port"])?;
+    if job["asset"] != linux_hosts::ssh_asset_id(target, port)
+        && job["asset"] != linux_hosts::legacy_ssh_asset_id(target)
+    {
+        return Err("The effective SSH port changed. Collect host inventory again.");
+    }
     // Every substituted field is constrained to shell-independent ASCII tokens.
     let script = format!(
         "export LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l\nset -- '{operation}' '{package}' '{machine}' '{arch}' '{previous}' '{version}'\n{SCRIPT}"
     );
-    let apply = operation == "apply";
+    let apply = matches!(operation, "apply" | "rollback-apply");
     let command: &[&str] = if apply && !target.starts_with("root@") {
         &["sudo", "-n", "--", "/bin/sh", "-s"]
     } else {
         &["/bin/sh", "-s"]
     };
+    if apply
+        && let Some(closes) = job["dispatch_window"]["ends_at"].as_i64()
+        && crate::worker::now() >= closes.min(job["expires_at"].as_i64().unwrap_or(closes))
+    {
+        return Err(SCHEDULE_EXPIRED);
+    }
     let (success, output) = linux_hosts::run_ssh(
         target,
         &connection["port"],
@@ -117,8 +132,8 @@ pub(super) fn run(
             "held_package" => "The selected package is held.",
             "unhealthy_packages" => "dpkg reported pending or inconsistent package state.",
             "no_upgrade" => "There is no newer candidate in the host’s current APT indexes.",
-            "simulation_failed" => "APT could not simulate the exact upgrade.",
-            "additional_changes" => "APT could not confirm a single-package upgrade.",
+            "simulation_failed" => "APT could not simulate the exact package transition.",
+            "additional_changes" => "APT could not confirm a single-package transition.",
             "busy" => "Another PatchRocket package update is in progress on this VM.",
             "install_failed" => {
                 "APT did not complete the install. Check the VM’s package manager logs."
@@ -139,18 +154,63 @@ fn parse(package: &str, operation: &str, output: &str) -> Result<Value, &'static
         .trim_end_matches(['\r', '\n'])
         .split('\t')
         .collect::<Vec<_>>();
-    let (identity, name, architecture, installed, candidate) = match (operation, fields.as_slice())
-    {
-        ("plan", [identity, name, arch, installed, candidate])
-            if valid_version(candidate) && candidate != installed =>
-        {
-            (*identity, *name, *arch, *installed, Some(*candidate))
-        }
-        ("observe", [identity, name, arch, installed]) => {
-            (*identity, *name, *arch, *installed, None)
-        }
-        _ => return Err(INVALID),
-    };
+    let (identity, name, architecture, installed, candidate, reboot_marker, boot_hash) =
+        match (operation, fields.as_slice()) {
+            ("plan" | "rollback-plan", [identity, name, arch, installed, candidate])
+                if valid_version(candidate) && candidate != installed =>
+            {
+                (
+                    *identity,
+                    *name,
+                    *arch,
+                    *installed,
+                    Some(*candidate),
+                    None,
+                    None,
+                )
+            }
+            ("observe", [identity, name, arch, installed]) => {
+                (*identity, *name, *arch, *installed, None, None, None)
+            }
+            (
+                "observe",
+                [
+                    identity,
+                    name,
+                    arch,
+                    installed,
+                    marker @ ("present" | "absent"),
+                ],
+            ) => (
+                *identity,
+                *name,
+                *arch,
+                *installed,
+                None,
+                Some(*marker == "present"),
+                None,
+            ),
+            (
+                "observe",
+                [
+                    identity,
+                    name,
+                    arch,
+                    installed,
+                    marker @ ("present" | "absent"),
+                    boot,
+                ],
+            ) if boot.is_empty() || valid_machine(boot) => (
+                *identity,
+                *name,
+                *arch,
+                *installed,
+                None,
+                Some(*marker == "present"),
+                (!boot.is_empty()).then_some(*boot),
+            ),
+            _ => return Err(INVALID),
+        };
     let (expected, arch) = package.split_once(':').unwrap_or((package, ""));
     if !valid_machine(identity)
         || !valid_name(name)
@@ -166,6 +226,12 @@ fn parse(package: &str, operation: &str, output: &str) -> Result<Value, &'static
     if let Some(candidate) = candidate {
         result["previous"] = json!(installed);
         result["version"] = json!(candidate);
+    }
+    if let Some(marker) = reboot_marker {
+        result["reboot_marker"] = json!(marker);
+    }
+    if let Some(boot) = boot_hash {
+        result["boot_hash"] = json!(boot);
     }
     Ok(result)
 }

@@ -26,7 +26,7 @@ const GIT_CONFIG: [(&str, &str); 7] = [
     ("http.lowSpeedTime", "30"),
     ("fetch.unpackLimit", "1"),
 ];
-const FETCH_FAILED: &str = "The worker could not fetch the configured HTTPS repository. Check the URL, credentials, and HEAD.";
+const FETCH_FAILED: &str = "The worker could not fetch the configured HTTPS repository. Check the URL, Git branch, and credential. If the server uses a private CA, check the managed CA certificate or the worker's certificate trust store.";
 
 pub struct Checkout {
     _scratch: tempfile::TempDir,
@@ -93,7 +93,7 @@ pub fn origin(target: &str) -> Option<&str> {
 }
 
 pub fn checkout(db: &Connection, connection: &Value) -> Result<Checkout, &'static str> {
-    checkout_branch(db, connection, None)
+    checkout_branch(db, connection, configured_branch(connection))
 }
 
 pub(crate) fn checkout_branch(
@@ -110,7 +110,7 @@ pub(crate) fn checkout_postgres(
     db: &mut postgres::Client,
     connection: &Value,
 ) -> Result<Checkout, &'static str> {
-    checkout_postgres_branch(db, connection, None)
+    checkout_postgres_branch(db, connection, configured_branch(connection))
 }
 
 pub(crate) fn checkout_postgres_branch(
@@ -160,7 +160,8 @@ pub(crate) fn checkout_commit(
         origin,
         revision,
     ]);
-    authorize(&mut fetch, origin, &authorization);
+    let ca = write_repository_ca(scratch.path(), &bundle)?;
+    authorize(&mut fetch, origin, &authorization, ca.as_deref());
     run(fetch, scratch.path(), FETCH_TIMEOUT, Some(&repository))?;
     if local_git(
         &repository,
@@ -183,28 +184,28 @@ fn checkout_using(
     branch: Option<&str>,
     read_bundle: impl FnOnce(&str) -> Result<Value, crate::secrets::Error>,
 ) -> Result<Checkout, &'static str> {
-    if branch.is_some_and(|branch| !valid_base(branch)) {
-        return Err("Choose a valid infrastructure Git branch.");
+    if branch.is_some_and(|branch| !valid_tracking_branch(branch)) {
+        return Err("Choose a valid Git branch.");
     }
     let origin = connection["target"]
         .as_str()
         .and_then(origin)
         .ok_or("Supply an HTTPS Git repository URL without embedded credentials.")?;
-    let reference = connection["credential"]
-        .as_str()
-        .filter(|reference| !reference.is_empty())
-        .ok_or("Choose a managed credential for the HTTPS repository.")?;
+    let reference = connection["credential"].as_str().unwrap_or_default();
     let scope = connection["subdirectory"]
         .as_str()
         .filter(|scope| !scope.is_empty());
     if scope.is_some_and(|scope| !valid_scope(scope)) {
         return Err("Supply a repository-relative directory without traversal segments.");
     }
+    if reference.is_empty() {
+        return checkout_with(origin, scope, branch, None);
+    }
     let bundle = read_bundle(reference).map_err(
         |_| "The managed Git credential is unavailable. Check the configured secret reference.",
     )?;
     let credentials = authorization(origin, &bundle)?;
-    checkout_with(origin, scope, &credentials, branch)
+    checkout_with(origin, scope, branch, Some((&credentials, &bundle)))
 }
 
 fn valid_scope(scope: &str) -> bool {
@@ -224,7 +225,43 @@ fn authorization(origin: &str, bundle: &Value) -> Result<String, &'static str> {
 
 pub(crate) fn validate_bundle(target: &str, bundle: &Value) -> Result<(), &'static str> {
     let origin = origin(target).ok_or("Enter the exact HTTPS repository URL.")?;
-    bundle_credentials(origin, bundle).map(drop)
+    bundle_credentials(origin, bundle)?;
+    repository_ca(bundle).map(drop)
+}
+
+fn repository_ca(bundle: &Value) -> Result<Option<&str>, &'static str> {
+    let Some(value) = bundle
+        .get("ca_certificate")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let error = "Supply a PEM-encoded CA certificate or CA bundle for Git.";
+    let pem = value
+        .as_str()
+        .filter(|pem| pem.len() <= 65536)
+        .ok_or(error)?;
+    let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(|_| error)?;
+    if certs.is_empty() {
+        return Err(error);
+    }
+    let mut verifier = reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false);
+    for certificate in certs {
+        verifier = verifier.add_root_certificate(certificate);
+    }
+    verifier.build().map_err(|_| error)?;
+    Ok(Some(pem))
+}
+
+fn write_repository_ca(scratch: &Path, bundle: &Value) -> Result<Option<PathBuf>, &'static str> {
+    let Some(certificate) = repository_ca(bundle)? else {
+        return Ok(None);
+    };
+    let path = scratch.join("repository-ca.pem");
+    fs::write(&path, certificate).map_err(|_| "Could not write the private Git CA file.")?;
+    Ok(Some(path))
 }
 
 fn bundle_credentials<'a>(
@@ -256,6 +293,18 @@ pub fn publish_branch(
     revision: &str,
     patch: &str,
 ) -> Result<String, &'static str> {
+    publish_branch_checked(remote, bundle, base, change_id, revision, patch, || Ok(()))
+}
+
+pub(crate) fn publish_branch_checked<E: From<&'static str>>(
+    remote: &str,
+    bundle: &Value,
+    base: &str,
+    change_id: &str,
+    revision: &str,
+    patch: &str,
+    before_push: impl FnOnce() -> Result<(), E>,
+) -> Result<String, E> {
     let remote = origin(remote).ok_or("Choose a valid HTTPS repository.")?;
     let authorization = authorization(remote, bundle)?;
     if !valid_base(base)
@@ -264,7 +313,7 @@ pub fn publish_branch(
         || !matches!(revision.len(), 40 | 64)
         || !lower_hex(revision)
     {
-        return Err("Supply a valid base branch, change ID, and verified commit ID.");
+        return Err("Supply a valid base branch, change ID, and verified commit ID.".into());
     }
     let scratch = tempfile::tempdir().map_err(|_| "Could not create a private Git workspace.")?;
     let repository = scratch.path().join("repository");
@@ -275,20 +324,22 @@ pub fn publish_branch(
     let base_ref = format!("refs/heads/{base}");
     let publish_ref = format!("refs/heads/patchrocket/{change_id}");
     local_git(&repository, &["check-ref-format", &base_ref])?;
+    let ca = write_repository_ca(scratch.path(), bundle)?;
     let network = |args: &[&str]| {
         let mut command = git_command(&repository);
         command.args(args);
-        authorize(&mut command, remote, &authorization);
+        authorize(&mut command, remote, &authorization, ca.as_deref());
         run(command, scratch.path(), FETCH_TIMEOUT, Some(&repository))
     };
     network(&["fetch", "--depth=1", "--no-tags", "--", remote, &base_ref])?;
     let commit = verified_commit(&repository, revision, patch)?;
     let remote_base = network(&["ls-remote", "--refs", "--", remote, &base_ref])?;
     if remote_base != format!("{revision}\t{base_ref}") {
-        return Err("The remote base changed. Reverify the patch before publishing.");
+        return Err("The remote base changed. Reverify the patch before publishing.".into());
     }
     let remote_head = network(&["ls-remote", "--refs", "--", remote, &publish_ref])?;
     if remote_head.is_empty() {
+        before_push()?;
         network(&[
             "push",
             &format!("--force-with-lease={publish_ref}:"),
@@ -297,7 +348,7 @@ pub fn publish_branch(
             &format!("{commit}:{publish_ref}"),
         ])?;
     } else if remote_head != format!("{commit}\t{publish_ref}") {
-        return Err("The existing remediation branch contains a different commit.");
+        return Err("The existing remediation branch contains a different commit.".into());
     }
     Ok(commit)
 }
@@ -316,6 +367,21 @@ pub fn valid_base(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
 }
 
+pub(crate) fn configured_branch(settings: &Value) -> Option<&str> {
+    settings["branch"]
+        .as_str()
+        .filter(|branch| !branch.is_empty())
+}
+
+pub(crate) fn valid_tracking_branch(value: &str) -> bool {
+    valid_base(value)
+        && value != "HEAD"
+        && !value.contains("..")
+        && !value.ends_with('.')
+        && value.split('/').all(|segment| {
+            !segment.is_empty() && !segment.starts_with('.') && !segment.ends_with(".lock")
+        })
+}
 fn local_git(repository: &Path, args: &[&str]) -> Result<String, &'static str> {
     let mut command = git_command(repository);
     command.args(args);
@@ -375,7 +441,7 @@ fn verified_commit(repository: &Path, revision: &str, patch: &str) -> Result<Str
     run(commit, repository, LOCAL_TIMEOUT, None)
 }
 
-fn authorize(command: &mut Command, origin: &str, authorization: &str) {
+fn authorize(command: &mut Command, origin: &str, authorization: &str, ca: Option<&Path>) {
     let index = GIT_CONFIG.len();
     command
         .env("GIT_CONFIG_COUNT", (index + 1).to_string())
@@ -384,13 +450,23 @@ fn authorize(command: &mut Command, origin: &str, authorization: &str) {
             format!("http.{origin}.extraHeader"),
         )
         .env(format!("GIT_CONFIG_VALUE_{index}"), authorization);
+    if let Some(ca) = ca {
+        let index = index + 1;
+        command
+            .env("GIT_CONFIG_COUNT", (index + 1).to_string())
+            .env(
+                format!("GIT_CONFIG_KEY_{index}"),
+                format!("http.{origin}.sslCAInfo"),
+            )
+            .env(format!("GIT_CONFIG_VALUE_{index}"), ca);
+    }
 }
 
 fn checkout_with(
     origin: &str,
     scope: Option<&str>,
-    authorization: &str,
     branch: Option<&str>,
+    managed: Option<(&str, &Value)>,
 ) -> Result<Checkout, &'static str> {
     let scratch = tempfile::Builder::new()
         .prefix("patchrocket-git-")
@@ -415,7 +491,10 @@ fn checkout_with(
     clone.args(["--", origin, "repository"]);
     // Configuration values passed through the environment do not enter Git's arguments
     // or the checkout's on-disk configuration. Only the exact origin path gets the header.
-    authorize(&mut clone, origin, authorization);
+    if let Some((authorization, bundle)) = managed {
+        let ca = write_repository_ca(scratch.path(), bundle)?;
+        authorize(&mut clone, origin, authorization, ca.as_deref());
+    }
     run(clone, scratch.path(), FETCH_TIMEOUT, Some(&repository))?;
     if let Some(branch) = branch
         && !local_git(&repository, &["symbolic-ref", "HEAD"])
@@ -460,6 +539,7 @@ fn git_command(directory: &Path) -> Command {
     command
         .current_dir(directory)
         .process_group(0)
+        .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -490,14 +570,29 @@ fn run(
         .map_err(|_| "Could not open private Git output.")?;
     let mut child = command
         .stdout(Stdio::from(stdout))
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "Git could not start on the worker host.")?;
-    if let Err(failure) = wait(&mut child, &output, timeout, repository) {
-        if !matches!(child.try_wait(), Ok(Some(_))) {
-            terminate(&mut child);
+        .map_err(|error| git_execution_issue(error.kind()))?;
+    let mut stderr = child.stderr.take().expect("Git stderr is piped");
+    thread::scope(|scope| {
+        let diagnostic = scope.spawn(|| {
+            let mut prefix = Vec::new();
+            let _ = stderr.by_ref().take(MAX_OUTPUT).read_to_end(&mut prefix);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            prefix
+        });
+        if let Err(failure) = wait(&mut child, &output, timeout, repository) {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                terminate(&mut child);
+            }
+            if failure == FETCH_FAILED && repository.is_some() {
+                let prefix = diagnostic.join().unwrap_or_default();
+                return Err(fetch_diagnostic(&String::from_utf8_lossy(&prefix)));
+            }
+            return Err(failure);
         }
-        return Err(failure);
-    }
+        Ok(())
+    })?;
     // Reading through a cap prevents a child from returning a large response to the worker.
     output.seek(SeekFrom::Start(0)).map_err(|_| FETCH_FAILED)?;
     let mut bytes = Vec::new();
@@ -512,6 +607,49 @@ fn run(
         .map_err(|_| FETCH_FAILED)?
         .trim()
         .to_owned())
+}
+
+fn fetch_diagnostic(stderr: &str) -> &'static str {
+    const CERTIFICATE: &str = "Git could not verify the HTTPS repository certificate. Check the managed CA certificate or the worker's certificate trust store.";
+    const ACCESS: &str = "Git could not access the HTTPS repository. Check the repository permissions and managed Git credential.";
+
+    for line in stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("fatal: "))
+    {
+        if line.starts_with("Authentication failed for ") {
+            return ACCESS;
+        }
+        let Some((_, cause)) = line.split_once("': ") else {
+            continue;
+        };
+        if cause.starts_with("SSL certificate problem:")
+            || cause.starts_with("server certificate verification failed")
+        {
+            return CERTIFICATE;
+        }
+        if matches!(
+            cause,
+            "terminal prompts disabled"
+                | "The requested URL returned error: 401"
+                | "The requested URL returned error: 403"
+        ) {
+            return ACCESS;
+        }
+    }
+    FETCH_FAILED
+}
+
+pub(crate) fn git_execution_issue(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::NotFound => {
+            "Git could not be found. Install Git and check PATH on the PatchRocket instance running this operation."
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            "PatchRocket cannot execute Git. Check executable permissions."
+        }
+        _ => "Git could not start on the worker host.",
+    }
 }
 
 fn wait(
@@ -571,6 +709,53 @@ fn terminate(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn https_diagnostics_report_the_failure_without_git_output() {
+        let url = "https://git.example.test/private/repository";
+        for cause in [
+            "SSL certificate problem: self-signed certificate",
+            "server certificate verification failed. CAfile: fixture-private-key",
+        ] {
+            let stderr = format!("fatal: unable to access '{url}': {cause}");
+            let message = fetch_diagnostic(&stderr);
+            assert!(message.contains("could not verify the HTTPS repository certificate"));
+            assert!(!message.contains(url));
+            assert!(!message.contains("fixture-private-key"));
+        }
+        for stderr in [
+            format!("fatal: Authentication failed for '{url}'"),
+            format!("fatal: could not read Username for '{url}': terminal prompts disabled"),
+            format!("fatal: unable to access '{url}': The requested URL returned error: 403"),
+        ] {
+            let message = fetch_diagnostic(&stderr);
+            assert!(
+                message.contains("Check the repository permissions and managed Git credential")
+            );
+            assert!(!message.contains(url));
+        }
+        assert_eq!(
+            fetch_diagnostic("remote: fatal: Authentication failed for fixture"),
+            FETCH_FAILED
+        );
+        assert_eq!(
+            fetch_diagnostic(&format!(
+                "fatal: unable to access '{url}': Failed to connect to git.example.test"
+            )),
+            FETCH_FAILED
+        );
+    }
+
+    #[test]
+    fn verbose_git_diagnostics_do_not_fail_a_successful_operation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 131072 /dev/zero >&2; printf 'completed'"]);
+        assert_eq!(
+            run(command, scratch.path(), LOCAL_TIMEOUT, None),
+            Ok("completed".into())
+        );
+    }
 
     #[test]
     fn publication_builds_a_repeatable_commit_on_the_exact_fetched_base() {
@@ -647,6 +832,13 @@ mod tests {
     fn matches_managed_credentials_to_exact_origin_without_command_arguments() {
         let url = "https://git.example.test/team/project.git";
         let credential = json!({"repository":url,"username":"worker","token":"fixture-token"});
+        assert!(validate_bundle(url, &credential).is_ok());
+        let mut malformed_ca = credential.clone();
+        malformed_ca["ca_certificate"] = json!("not a certificate");
+        assert_eq!(
+            validate_bundle(url, &malformed_ca),
+            Err("Supply a PEM-encoded CA certificate or CA bundle for Git.")
+        );
         assert_eq!(
             authorization(url, &credential).unwrap(),
             format!(

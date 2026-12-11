@@ -465,6 +465,11 @@ function RemediationAttempt({ change, selected, findUrl, selectedPage }) {
     const context = <>
         {change.advisory && change.advisory !== change.title && <small>{change.advisory}</small>}
         {change.asset_name && <small class="anywhere">{change.asset_name}</small>}
+        {Object.hasOwn(change, 'owner') && <small>{change.owner ? 'Owner ' + change.owner : 'Unassigned'}</small>}
+        {change.status === 'awaiting_approval' && Object.hasOwn(change, 'approval_wait_started_at') &&
+            <small>{change.approval_wait_started_at != null
+                ? <>Waiting since <InventoryTime value={new Date(change.approval_wait_started_at * 1000).toISOString()}/></>
+                : 'Approval wait start unknown'}</small>}
         <small>
             <span id={metadata}>Attempt <span class="mono">{change.id.slice(0, 8)}</span></span>
             {previous && <> · <a href={fromFilteredList('/remediations/' + previous + '?events=failed#execution-timeline', anchor)}
@@ -506,7 +511,7 @@ function isRemediationList(data) {
     return Array.isArray(data.changes) && data.changes.every(change => typeof change?.id === 'string')
         && (data.selected_change == null || typeof data.selected_change.id === 'string')
         && ['status_groups', 'statuses', 'strategies'].every(key => Array.isArray(data[key]))
-        && ['search', 'status', 'strategy', 'month', 'attempt'].every(key => typeof data[key] === 'string')
+        && ['search', 'status', 'strategy', 'month', 'attempt', 'ownership', 'owner'].every(key => typeof data[key] === 'string')
         && Number.isInteger(data.page) && typeof data.next === 'boolean';
 }
 
@@ -534,7 +539,9 @@ function RemediationList({ data, path, selected }) {
     const results = useRef(null);
     const [filtersOpenByDefault] = useState(() => window.matchMedia('(min-width: 761px)').matches);
     const [draftStatus, setDraftStatus] = useState(data.status);
+    const [draftSort, setDraftSort] = useState(data.sort);
     const [draftStrategy, setDraftStrategy] = useState(data.strategy);
+    const [draftOwnership, setDraftOwnership] = useState(data.ownership);
     const selectionAnchor = selected ? '#' + remediationResultPrefix + selected : remediationResultsAnchor;
     useEffect(() => {
         if (selected) {
@@ -545,7 +552,7 @@ function RemediationList({ data, path, selected }) {
     }, []);
     const scope = { fleet_from: data.fleet_from, executable_from: data.executable_from };
     const view = { status: data.status, strategy: data.strategy, q: data.search, month: data.month, attempt: data.attempt,
-        executable: data.executable?.id };
+        executable: data.executable?.id, repository: data.repository?.id, ownership: data.ownership, owner: data.owner, sort: data.sort };
     const query = { ...scope, ...view };
     const hasSelectedAttempt = selected && data.changes.some(change => change.id === selected);
     const selection = selected && !hasSelectedAttempt && data.selected_change?.id === selected ? data.selected_change : null;
@@ -554,17 +561,20 @@ function RemediationList({ data, path, selected }) {
     const filters = [
         ['attempt', 'Attempt', data.attempt],
         ['executable', 'Executable', data.executable?.name],
+        ['repository', 'Repository', data.repository?.name],
         ['q', 'Search', data.search],
         ['month', 'Attempt month', data.month],
         ['status', 'Status', remediationStatus(data.status)],
         ['strategy', 'Strategy', remediationStrategy(data.strategy)],
+        ['ownership', 'Ownership', data.ownership && (data.ownership === 'assigned' ? 'Assigned' : 'Unassigned')],
+        ['owner', 'Owner', data.owner],
     ].filter(([, , value]) => value);
     const resultsUrl = params => filteredListUrl(path, params, selectionAnchor);
     const canClearFilters = filters.some(([name]) => name !== 'executable');
-    const clearFilters = resultsUrl({ ...scope, executable: view.executable });
+    const clearFilters = resultsUrl({ ...scope, executable: view.executable, sort: view.sort });
     const selectedPage = data.selectedPage !== data.page ? data.selectedPage : null;
     const findUrl = selectedPage ? resultsUrl({ ...query, page: selectedPage > 1 ? selectedPage : null })
-        : resultsUrl({ ...scope, executable: view.executable, attempt: selected });
+        : resultsUrl({ ...scope, executable: view.executable, repository: view.repository, attempt: selected, sort: view.sort });
     const outOfRange = data.page > 1 && data.changes.length === 0;
     const empty = outOfRange ? <>No remediations on this page. <a href={resultsUrl(query)}>First page</a></>
         : canClearFilters ? <>No remediations match these filters. <a href={clearFilters}>Clear filters</a></>
@@ -576,6 +586,7 @@ function RemediationList({ data, path, selected }) {
             {data.fleet_from && <input type="hidden" name="fleet_from" value={data.fleet_from}/>}
             {data.attempt && <input type="hidden" name="attempt" value={data.attempt}/>}
             {data.executable && <input type="hidden" name="executable" value={data.executable.id}/>}
+            {data.repository && <input type="hidden" name="repository" value={data.repository.id}/>}
             {data.executable_from && <input type="hidden" name="executable_from" value={data.executable_from}/>}
             <label class="filter-field">Find a remediation
                 <input name="q" type="search" defaultValue={data.search} placeholder="Title, advisory, asset, or ID"/>
@@ -583,6 +594,14 @@ function RemediationList({ data, path, selected }) {
             <details class="list-filter-options" id="remediation-filter-options" open={filtersOpenByDefault}>
                 <summary>Filter options</summary>
                 <div class="filters list-filter-fields">
+                    <label class="filter-field">Sort attempts
+                        <select name="sort" value={draftStatus !== 'awaiting_approval' && draftSort === 'approval-wait' ? '' : draftSort}
+                            onChange={event => setDraftSort(event.currentTarget.value)}>
+                            <option value="">Newest attempts first</option>
+                            <option value="oldest">Oldest attempts first</option>
+                            {draftStatus === 'awaiting_approval' && <option value="approval-wait">Longest approval wait first</option>}
+                        </select>
+                    </label>
                     <label class="filter-field">Attempt month (UTC)
                         <input name="month" type="month" defaultValue={data.month}/>
                     </label>
@@ -606,6 +625,16 @@ function RemediationList({ data, path, selected }) {
                                 <option value={draftStrategy}>{remediationStrategy(draftStrategy)}</option>}
                             {data.strategies.map(strategy => <option key={strategy} value={strategy}>{remediationStrategy(strategy)}</option>)}
                         </select>
+                    </label>
+                    <label class="filter-field">Ownership
+                        <select name="ownership" value={draftOwnership} onChange={event => setDraftOwnership(event.currentTarget.value)}>
+                            <option value="">All attempts</option>
+                            <option value="assigned">Assigned</option>
+                            <option value="unassigned">Unassigned</option>
+                        </select>
+                    </label>
+                    <label class="filter-field">Owner username
+                        <input name="owner" defaultValue={data.owner} maxLength={40} disabled={draftOwnership === 'unassigned'}/>
                     </label>
                 </div>
             </details>
@@ -706,6 +735,7 @@ function AdvisoryImpact({ data, scope }) {
         <Table id="advisory-impact" aria-label="Advisory impact" tabIndex={-1} header={<>
             <header><h2>Advisory impact</h2>
                 {exposure.length > 0 && data.exposure_count > exposure.length && <small>Showing {exposure.length} of {data.exposure_count} groups</small>}
+                {data.exposure_count > 0 && <a href={filteredListUrl('/api/fleet/advisory-impact.csv', filters)}>Download advisory impact CSV</a>}
                 <a href="/findings?view=advisories">Browse vulnerabilities</a>
             </header>
             <form class="settings-content filters" action={path + anchor} method="get" role="search" aria-label="Filter advisory impact">
@@ -937,7 +967,7 @@ function FleetReport({ data }) {
         <SectionNavigation label="Fleet sections" sections={fleetSections} current={fragment.slice(1).split('/')[0]}
             focusAnchor={restoreFleetFocus}/>
         <section class="metrics" aria-label="Remediation outcomes">
-            {Object.entries({ Attempts: 'attempts', 'Verified patches': 'verified_patches', 'Running digest verified': 'deployed', 'Failed attempts': 'failed' }).map(([name, key]) =>
+            {Object.entries({ Attempts: 'attempts', 'Verified patches': 'verified_patches', 'Deployments observed': 'deployed', 'Failed attempts': 'failed' }).map(([name, key]) =>
                 <div key={key} class="metric"><small>{name}</small><strong>{history[key]}</strong></div>
             )}
         </section>
@@ -988,15 +1018,21 @@ function FleetReport({ data }) {
         <div id="remediation-history" role="region" aria-label="Fleet remediation history" tabIndex={-1}><Table
             header={<header><h2>Remediation history</h2>
                 {data.month_count > months.length && <small>{months.length} months on this page · {data.month_count} total</small>}
-                {history.median_seconds_to_running != null && <small>Median to verified runtime {Math.round(history.median_seconds_to_running / 6) / 10} min</small>}
+                {history.median_seconds_to_running != null && <small>Median to verified runtime {Math.round(history.median_seconds_to_running / 6) / 10} min · {history.runtime_duration_samples} timed attempts</small>}
             </header>}
             columns={['Attempt month (UTC)', 'Attempts', 'Verified patches', 'Verified deployments', 'Failed', 'Rollbacks']}
             empty={data.month_page > 1 ? 'No remediation history on this page.' : 'No remediation history recorded.'}>
-            {months.map(([month, row]) =>
-                <tr key={month}><td><a data-fleet-group={month} href={'/remediations?' + new URLSearchParams({
+            {months.map(([month, row]) => {
+                const filters = {
                     month, fleet_from: location.pathname + location.search + '#remediation-history/' + month,
-                }) + remediationResultsAnchor}>{month}</a></td>
-                    <td>{row.attempts}</td><td>{row.verified}</td><td>{row.deployed}</td><td>{row.failed}</td><td>{row.rollbacks}</td></tr>)}
+                };
+                const observed = month + '-observed';
+                return <tr key={month}><td><a data-fleet-group={month} href={filteredListUrl('/remediations', filters, remediationResultsAnchor)}>{month}</a></td>
+                    <td>{row.attempts}</td><td>{row.verified}</td><td>{row.deployed > 0
+                        ? <a data-fleet-group={observed} aria-label={'View observed deployments for ' + month}
+                            href={filteredListUrl('/remediations', { ...filters, fleet_from: filters.fleet_from + '-observed', status: 'runtime_observed' }, remediationResultsAnchor)}>{row.deployed}</a>
+                        : row.deployed}</td><td>{row.failed}</td><td>{row.rollbacks}</td></tr>;
+            })}
         </Table><Pager page={data.month_page} next={data.month_next} label="Remediation history pages"
             parameter="month_page" anchor="#remediation-history" empty={months.length === 0}/></div>
     </>;

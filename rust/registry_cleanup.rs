@@ -11,7 +11,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::secrets::{Error, valid_reference};
+use crate::{
+    database::read::Connection as Read,
+    secrets::{Error, valid_reference},
+};
 
 const STATUS: &[&str] = &[
     "awaiting_approval",
@@ -33,6 +36,7 @@ pub(crate) struct Form {
     provider: String,
     #[serde(default)]
     credential: String,
+    worker_installation: Option<String>,
     #[serde(default)]
     asset: String,
     #[serde(default)]
@@ -43,17 +47,93 @@ pub(crate) struct Form {
     reviewed: String,
 }
 
-pub(crate) fn configure(tx: &mut Transaction<'_>, form: &Form, remove: bool) -> Result<(), Error> {
+pub(crate) fn configure(
+    tx: &mut Transaction<'_>,
+    form: &Form,
+    remove: bool,
+    actor: &str,
+) -> Result<(), Error> {
     let (id, settings) = configuration(form, remove)?;
+    let previous: Option<String> = tx
+        .query_opt(
+            "SELECT data FROM operator_settings WHERE id=$1 FOR UPDATE",
+            &[&id],
+        )?
+        .map(|row| row.try_get(0))
+        .transpose()?;
+    let (settings, event) = configure_worker(
+        &Read::borrowed_transaction(tx),
+        previous.as_deref(),
+        settings,
+        form.worker_installation.as_deref(),
+    )?;
     if let Some(data) = settings {
         tx.execute("INSERT INTO operator_settings(id,data) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET data=excluded.data", &[&id,&data])?;
     } else {
         tx.execute("DELETE FROM operator_settings WHERE id=$1", &[&id])?;
     }
+    if let Some(event) = event {
+        tx.execute("INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES ($1,'registry_cleanup_worker',$2,$3,$4)",
+            &[&crate::connections::random_id()?, &actor, &crate::worker::now(), &event.to_string()])?;
+    }
     Ok(())
 }
 
-fn configuration(form: &Form, remove: bool) -> Result<(String, Option<String>), Error> {
+#[derive(Debug)]
+struct PlacementError(&'static str);
+
+impl std::fmt::Display for PlacementError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PlacementError {}
+
+pub(crate) fn request_error(error: &Error) -> &'static str {
+    error.downcast_ref::<PlacementError>().map_or(
+        "The cleanup request could not be updated. Check its current state, registry settings, and runtime observations.",
+        |error| error.0,
+    )
+}
+
+fn configure_worker(
+    db: &Read<'_>,
+    previous: Option<&str>,
+    mut settings: Option<Value>,
+    selection: Option<&str>,
+) -> Result<(Option<String>, Option<Value>), Error> {
+    let previous: Value = previous
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    let before = previous["worker_installation"].as_str();
+    let after = settings.as_ref().and_then(|_| match selection {
+        Some(id) => (!id.is_empty()).then_some(id),
+        None => before,
+    });
+    if let Some(worker) = after
+        && before != after
+        && !crate::queue::installations(db)?
+            .iter()
+            .any(|entry| entry["id"] == worker)
+    {
+        return Err(PlacementError("Choose a recently connected cleanup worker.").into());
+    }
+    if let Some(data) = &mut settings
+        && let Some(worker) = after
+    {
+        data["worker_installation"] = json!(worker);
+    }
+    let event = (before != after).then(|| {
+        json!({
+            "host":settings.as_ref().unwrap_or(&previous)["host"],"before":before,"after":after,
+        })
+    });
+    Ok((settings.map(|data| data.to_string()), event))
+}
+
+fn configuration(form: &Form, remove: bool) -> Result<(String, Option<Value>), Error> {
     let host = form.host.trim().to_ascii_lowercase();
     let (domain, port) = host.split_once(':').unwrap_or((&host, ""));
     if domain.len() > 253
@@ -79,7 +159,7 @@ fn configuration(form: &Form, remove: bool) -> Result<(String, Option<String>), 
     if !matches!(form.provider.as_str(), "harbor" | "oci") || !valid_reference(credential) {
         return Err("Choose a supported registry API and managed cleanup credential.".into());
     }
-    let data = json!({"host":host,"provider":form.provider,"credential":credential}).to_string();
+    let data = json!({"host":host,"provider":form.provider,"credential":credential});
     Ok((id, Some(data)))
 }
 
@@ -145,6 +225,10 @@ fn dashboard_with(
         )?.into_iter().map(read_record).collect::<Result<Vec<_>,_>>()?,
         ViewStore::Sqlite(db) => sqlite::configurations(db)?,
     };
+    let workers = match &mut store {
+        ViewStore::Postgres(db) => crate::queue::installations(&Read::borrowed_postgres(db))?,
+        ViewStore::Sqlite(db) => crate::queue::installations(&Read::Sqlite(db))?,
+    };
     let job = request
         .map(|id| store.record(&format!("registry-cleanup-job:{id}")))
         .transpose()?
@@ -191,6 +275,7 @@ fn dashboard_with(
     }
     Ok(json!({
         "configuration": configuration,
+        "workers": workers,
         "requestId": request,
         "job": job,
         "history": {"rows":history,"next":next,"page":page},
@@ -384,10 +469,19 @@ fn mutate_with(
             if !same_image(&image, &job) || !store.matches_configuration(&job)? {
                 return Err("The artifact or cleanup configuration changed.".into());
             }
+            let config_key = config_id(job["host"].as_str().ok_or("Registry host missing.")?);
+            let settings: Value = serde_json::from_str(
+                &store
+                    .lock_record(&config_key, true)?
+                    .ok_or("Configure cleanup for this registry first.")?,
+            )?;
+            let clusters = store.clusters()?;
+            let worker = cleanup_worker(&settings, &clusters).map_err(PlacementError)?;
             let token = crate::connections::random_id()?;
             let at = crate::worker::now();
-            let payload = json!({"request":form.id,"token":token});
-            store.enqueue(&payload, at)?;
+            let payload = json!({"request":form.id,"token":token,"worker_installation":worker});
+            store.enqueue(&crate::queue::repository_queue(worker), &payload, at)?;
+            job["worker_installation"] = json!(worker);
             job["status"] = json!("queued");
             job["approved_at"] = json!(at);
             job["approved_by"] = json!(actor);
@@ -457,14 +551,20 @@ impl MutationStore<'_, '_> {
             .is_some_and(|raw| configuration_matches(&raw, job)))
     }
 
-    fn enqueue(&mut self, payload: &Value, at: i64) -> Result<(), Error> {
+    fn clusters(&mut self) -> Result<Vec<Value>, Error> {
+        match self {
+            Self::Postgres(tx) => worker::clusters(*tx, true),
+            Self::Sqlite(db) => sqlite::clusters(db),
+        }
+    }
+
+    fn enqueue(&mut self, transport: &str, payload: &Value, at: i64) -> Result<(), Error> {
         match self {
             Self::Postgres(tx) => {
-                tx.execute("INSERT INTO rust_jobs(queue_name,kind,payload,available_at) VALUES ('jobs',$1,$2,$3)",
-                    &[&KIND,&payload.to_string(),&at])?;
+                crate::queue::enqueue_postgres(tx, transport, KIND, &payload.to_string(), at)?;
             }
             Self::Sqlite(db) => {
-                crate::queue::enqueue(db, "jobs", KIND, payload, at)?;
+                crate::queue::enqueue(db, transport, KIND, payload, at)?;
             }
         }
         Ok(())
@@ -483,6 +583,36 @@ impl MutationStore<'_, '_> {
             Self::Sqlite(db) => sqlite::transition(db, key, job, actor),
         }
     }
+}
+
+fn cleanup_worker<'a>(
+    settings: &'a Value,
+    clusters: &'a [Value],
+) -> Result<Option<&'a str>, &'static str> {
+    let mut assignments = std::iter::once(settings)
+        .chain(clusters)
+        .filter_map(|data| data["worker_installation"].as_str());
+    let selected = assignments.next();
+    if selected.is_some_and(|worker| assignments.any(|other| other != worker)) {
+        return Err(
+            "Cleanup requires one worker that can reach the registry and all saved Kubernetes clusters. Review their worker assignments.",
+        );
+    }
+    Ok(selected)
+}
+
+fn route_matches(
+    settings: &Value,
+    clusters: &[Value],
+    job: &Value,
+    payload: &Value,
+    transport: &str,
+) -> bool {
+    cleanup_worker(settings, clusters).is_ok_and(|worker| {
+        worker == job["worker_installation"].as_str()
+            && job["worker_installation"] == payload["worker_installation"]
+            && crate::queue::repository_queue(worker) == transport
+    })
 }
 
 fn configuration_matches(raw: &str, job: &Value) -> bool {
@@ -534,10 +664,61 @@ fn transition_event(job: &Value, actor: &str) -> Result<(String, Value), Error> 
         job["status"].as_str().ok_or("Invalid cleanup status.")?
     );
     let event = json!({"id":job["id"],"host":job["host"],"repository":job["repository"],
-        "digest":job["digest"],"actor":actor,"result":job["result"]});
+        "digest":job["digest"],"actor":actor,"result":job["result"],"worker_installation":job["worker_installation"]});
     Ok((kind, event))
 }
 
 fn timestamp(db: &mut impl GenericClient) -> Result<String, Error> {
     Ok(db.query_one("SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00'", &[])?.try_get(0)?)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_requires_one_worker_to_cover_all_saved_clusters() {
+        let registry = json!({"worker_installation":"registry-worker"});
+        let unassigned = json!({});
+        let matching = json!({"worker_installation":"registry-worker"});
+        let other = json!({"worker_installation":"other-worker"});
+        let approved = json!({"worker_installation":"registry-worker"});
+        assert_eq!(
+            cleanup_worker(&registry, std::slice::from_ref(&matching)),
+            Ok(Some("registry-worker"))
+        );
+        assert_eq!(
+            cleanup_worker(&unassigned, std::slice::from_ref(&other)),
+            Ok(Some("other-worker"))
+        );
+        assert!(cleanup_worker(&registry, std::slice::from_ref(&other)).is_err());
+        assert!(!route_matches(
+            &registry,
+            &[other],
+            &approved,
+            &approved,
+            "worker-installation:registry-worker"
+        ));
+        assert!(!route_matches(
+            &registry,
+            std::slice::from_ref(&matching),
+            &approved,
+            &approved,
+            "jobs"
+        ));
+        assert!(route_matches(
+            &registry,
+            &[matching],
+            &approved,
+            &approved,
+            "worker-installation:registry-worker"
+        ));
+        assert!(route_matches(
+            &unassigned,
+            &[],
+            &unassigned,
+            &unassigned,
+            "jobs"
+        ));
+    }
 }

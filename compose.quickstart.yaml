@@ -1,0 +1,32 @@
+x-installation: &installation
+  image: patchrocket-quickstart:local
+  volumes:
+    - state:/app/var
+
+services:
+  initialize:
+    <<: *installation
+    command: ["bootstrap", "--if-needed", "127.0.0.1:${PATCHROCKET_PORT:-8080}"]
+  dashboard:
+    <<: *installation
+    init: true
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      initialize:
+        condition: service_completed_successfully
+    command: ["serve", "127.0.0.1:${PATCHROCKET_PORT:-8080}"]
+  worker:
+    <<: *installation
+    init: true
+    environment:
+      XDG_CACHE_HOME: /app/var/cache
+    restart: unless-stopped
+    stop_signal: SIGINT
+    depends_on:
+      initialize:
+        condition: service_completed_successfully
+    command: ["worker", "var/patchrocket.db", "--watch"]
+
+volumes:
+  state:

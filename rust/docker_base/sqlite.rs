@@ -59,7 +59,14 @@ pub(crate) fn enqueue(
     tx.execute("INSERT INTO changes(id,asset_id,finding_id,status,created_at,strategy,data)
         VALUES (?1,?2,?3,'queued',strftime('%Y-%m-%dT%H:%M:%S+00:00',?5,'unixepoch'),'docker-base',?4)",
         params![id,target.source.repository,finding,snapshot.to_string(),at])?;
-    queue::enqueue(tx, "jobs", KIND, &json!({"id":id}), at)?;
+    let mut payload = json!({"id":id});
+    let transport = crate::asset_schedules::place_repository_job(
+        &ReadConnection::Sqlite(tx),
+        &target.source.repository,
+        &mut payload,
+        false,
+    )?;
+    queue::enqueue(tx, &transport, KIND, &payload, at)?;
     event(
         tx,
         &id,
@@ -131,6 +138,12 @@ pub(crate) fn process(db: &mut Connection, job: &ClaimedJob) -> Result<&'static 
     }
     let mut data: Value = serde_json::from_str(&raw)?;
     let inputs = snapshot(&tx, &finding, &asset, &data)?;
+    let placed = crate::asset_schedules::repository_job_matches(
+        &ReadConnection::Sqlite(&tx),
+        &asset,
+        &job.payload,
+        job.transport(),
+    )?;
     transition(
         &tx,
         id,
@@ -139,9 +152,13 @@ pub(crate) fn process(db: &mut Connection, job: &ClaimedJob) -> Result<&'static 
     )?;
     tx.commit()?;
 
-    let output = inputs.map_or(Err(STALE), |(target, inputs)| {
-        build_selected(db, &target, &inputs)
-    });
+    let output = if placed {
+        inputs.map_or(Err(STALE), |(target, inputs)| {
+            build_selected(db, &target, &inputs)
+        })
+    } else {
+        Err(WORKER_CHANGED)
+    };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM changes WHERE id=?1 AND status='patching' AND data=?2)",
@@ -225,6 +242,7 @@ pub(crate) fn verify_independent(
     finding: &str,
     raw: &str,
     data: &Value,
+    audit: crate::independent::VerificationAudit<'_>,
 ) -> Result<crate::independent::Outcome, Error> {
     use crate::independent::Outcome;
     const STALE: &str = "The recorded Dockerfile or image trace changed. Prepare a new candidate.";
@@ -271,7 +289,7 @@ pub(crate) fn verify_independent(
         &tx,
         id,
         "independent",
-        json!({"passed":passed,"patch_sha256":patch}),
+        audit.annotate(json!({"passed":passed,"patch_sha256":patch})),
     )?;
     tx.commit()?;
     Ok(if passed {
@@ -296,6 +314,14 @@ mod tests {
         db.execute(
             "INSERT INTO assets VALUES (?1,'repository','Fixture source','time',?2)",
             params![repository, source.to_string()],
+        )
+        .unwrap();
+        let worker = "d".repeat(32);
+        db.execute(
+            "INSERT INTO inventory_connections VALUES ('repository','repository','Fixture',?1)",
+            [json!({"target":source["path"],"inventory_worker":worker,
+              "last_discovery":{"asset_id":repository}})
+            .to_string()],
         )
         .unwrap();
         let image = json!({
@@ -332,7 +358,13 @@ mod tests {
         );
         tx.commit().unwrap();
 
-        let job = queue::claim(&mut db, "jobs", now(), crate::worker::LEASE_SECONDS)
+        assert!(
+            queue::claim(&mut db, "jobs", now(), crate::worker::LEASE_SECONDS)
+                .unwrap()
+                .is_none()
+        );
+        let transport = queue::installation_queue(&worker);
+        let job = queue::claim(&mut db, &transport, now(), crate::worker::LEASE_SECONDS)
             .unwrap()
             .unwrap();
         assert_eq!(job.kind, KIND);
@@ -355,7 +387,7 @@ mod tests {
             .unwrap();
         assert_ne!(id, next);
         tx.commit().unwrap();
-        let retry = queue::claim(&mut db, "jobs", now(), crate::worker::LEASE_SECONDS)
+        let retry = queue::claim(&mut db, &transport, now(), crate::worker::LEASE_SECONDS)
             .unwrap()
             .unwrap();
         assert_eq!(retry.kind, KIND);

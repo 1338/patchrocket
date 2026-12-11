@@ -1,6 +1,6 @@
 use super::*;
 
-const REGISTER: &str = "usage: patchrocket inventory repository PATH_OR_HTTPS_URL [--name NAME] [--subdirectory PATH] [--credential REF] [--editable FILE ...] [--interval MINUTES] [--role application|infrastructure] [--infra-context CONTEXT] [--canonical-url URL]";
+const REGISTER: &str = "usage: patchrocket inventory repository PATH_OR_HTTPS_URL [--name NAME] [--subdirectory PATH] [--branch BRANCH] [--credential REF] [--editable FILE ...] [--interval MINUTES] [--role application|infrastructure] [--infra-context CONTEXT] [--canonical-url URL]";
 
 pub(super) fn register(store: &mut Store, target: &str, flags: &[String]) -> Result<Value, Error> {
     let target = target.trim();
@@ -14,7 +14,7 @@ pub(super) fn register(store: &mut Store, target: &str, flags: &[String]) -> Res
     } else {
         target
     };
-    let mut fields = [""; 7];
+    let mut fields = [""; 8];
     let names = [
         "--name",
         "--subdirectory",
@@ -23,6 +23,7 @@ pub(super) fn register(store: &mut Store, target: &str, flags: &[String]) -> Res
         "--role",
         "--infra-context",
         "--canonical-url",
+        "--branch",
     ];
     let mut editable = Vec::new();
     for (name, value) in options(flags)? {
@@ -51,7 +52,11 @@ pub(super) fn register(store: &mut Store, target: &str, flags: &[String]) -> Res
         role,
         context,
         canonical,
+        branch,
     ] = fields;
+    if !branch.is_empty() && (!remote || !crate::remote_git::valid_tracking_branch(branch)) {
+        return Err("Choose a valid branch for an HTTPS repository.".into());
+    }
     let explicit_name = (!name.is_empty()).then_some(name);
     let interval = if interval.is_empty() { "0" } else { interval };
     let minutes: i64 = interval
@@ -66,11 +71,6 @@ pub(super) fn register(store: &mut Store, target: &str, flags: &[String]) -> Res
         return Err("Choose an application or infrastructure role. Kubernetes context applies to infrastructure repositories.".into());
     }
     let role = if role.is_empty() { "application" } else { role };
-    if matches!(store, Store::Sqlite(_)) && (role == "infrastructure" || !canonical.is_empty()) {
-        return Err(
-            "Infrastructure repository discovery and canonical URLs require PostgreSQL.".into(),
-        );
-    }
     if target.starts_with('/') && !credential.is_empty() {
         return Err("A managed Git credential applies to an HTTPS repository.".into());
     }
@@ -101,6 +101,7 @@ pub(super) fn register(store: &mut Store, target: &str, flags: &[String]) -> Res
         role: Some(role.into()),
         infra_context: Some(context.into()),
         canonical_url: Some(if remote { target } else { canonical }.into()),
+        branch: Some(branch.into()),
         editable,
         interval: minutes.to_string(),
         ..Default::default()
@@ -131,10 +132,15 @@ pub(super) fn register(store: &mut Store, target: &str, flags: &[String]) -> Res
                     path: form.path,
                     credential: Some(form.credential),
                     subdirectory: Some(form.subdirectory),
+                    role: form.role,
+                    infra_context: form.infra_context,
+                    canonical_url: form.canonical_url,
+                    branch: form.branch,
                     interval: Some(form.interval),
                     editable: form.editable,
                     ..Default::default()
                 },
+                "Local CLI",
             )?;
             tx.commit()?;
             result
@@ -155,13 +161,14 @@ pub(super) fn register(store: &mut Store, target: &str, flags: &[String]) -> Res
                 form.id = id;
                 form.action = "discover".into();
             }
-            let result = postgres_worker::save_setting(&mut tx, &form)?;
+            let result = postgres_worker::save_setting(&mut tx, &form, "Local CLI")?;
             tx.commit()?;
             result
         }
     };
     let id = id.ok_or(match status {
         "invalid-editable" => "Choose up to 32 PHP source files below src/.",
+        "invalid-infrastructure" => "Choose a valid Kubernetes context and canonical HTTPS URL.",
         "invalid-scope" => "Enter a safe repository-relative subdirectory.",
         _ => "Enter an absolute checkout path or managed HTTPS repository with valid settings.",
     })?;
@@ -187,6 +194,7 @@ fn matching(
         if name.is_none_or(|name| saved_name == name)
             && string("credential") == form.credential
             && string("subdirectory") == form.subdirectory
+            && string("branch") == form.branch.as_deref().unwrap_or_default()
             && data["role"].as_str().unwrap_or("application")
                 == form.role.as_deref().unwrap_or("application")
             && string("infra_context") == form.infra_context.as_deref().unwrap_or_default()

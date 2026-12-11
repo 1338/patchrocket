@@ -2,10 +2,53 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::policy::{ApprovalPolicy, IndependentProof};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+pub(crate) fn unassigned_pending_count(
+    db: &crate::database::read::Connection<'_>,
+) -> Result<i64, Error> {
+    Ok(db
+        .one(
+            &format!(
+                "SELECT COUNT(*) FROM changes c WHERE c.status='awaiting_approval' AND {} IS NULL",
+                crate::assignment::owner_sql("c.id"),
+            ),
+            &[],
+            |row| row.get::<_, i64>(0),
+        )?
+        .unwrap_or_default())
+}
+
+pub(crate) fn pending_wait_starts(
+    db: &crate::database::read::Connection<'_>,
+    now: i64,
+) -> Result<std::collections::BTreeMap<String, Option<i64>>, Error> {
+    let destination = db.json_text("a.data", &["to"]);
+    let pending = db.query(
+        &format!(
+            "SELECT c.id, a.created_at FROM changes c
+            LEFT JOIN audit a ON a.change_id=c.id AND a.kind='transition'
+                AND {destination}='awaiting_approval'
+            WHERE c.status='awaiting_approval'"
+        ),
+        &[],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+    )?;
+    let mut latest = std::collections::BTreeMap::<_, Option<i64>>::new();
+    for (id, timestamp) in pending {
+        let entered = timestamp.as_deref().and_then(crate::read_api::timestamp);
+        let last = latest.entry(id).or_default();
+        *last = (*last).max(entered);
+    }
+    for entered in latest.values_mut() {
+        *entered = entered.filter(|entered| *entered <= now);
+    }
+    Ok(latest)
+}
 
 pub enum Outcome {
     Approved { section: &'static str },
@@ -13,10 +56,35 @@ pub enum Outcome {
     Held(&'static str),
 }
 
+const POLICY_CHANGED: &str =
+    "The repository policy changed. Refresh and review it before approving.";
+
+pub(crate) fn policy_version(policy: Option<&str>, revision: Option<i64>) -> String {
+    match policy {
+        Some(policy) => format!(
+            "{}:{:x}",
+            revision.unwrap_or_default(),
+            Sha256::digest(policy)
+        ),
+        None => "default".to_owned(),
+    }
+}
+
 pub fn approve(tx: Transaction<'_>, id: &str, actor: &str) -> Result<Outcome, Error> {
-    let Some((strategy, status, raw, policy, finding, asset)) = tx
+    approve_reviewed(tx, id, actor, None)
+}
+
+pub(crate) fn approve_reviewed(
+    tx: Transaction<'_>,
+    id: &str,
+    actor: &str,
+    reviewed_policy: Option<&str>,
+) -> Result<Outcome, Error> {
+    let Some((strategy, status, raw, policy, finding, asset, revision)) = tx
         .query_row(
-            "SELECT c.strategy, c.status, c.data, p.data, c.finding_id, c.asset_id FROM changes c
+            "SELECT c.strategy, c.status, c.data, p.data, c.finding_id, c.asset_id,
+                (SELECT CASE WHEN h.data=p.data THEN h.revision END FROM approval_policy_history h
+                 WHERE h.repository_id=p.id ORDER BY h.revision DESC LIMIT 1) FROM changes c
          LEFT JOIN approval_policies p ON c.asset_id = p.id WHERE c.id = ?1",
             [id],
             |row| {
@@ -27,6 +95,7 @@ pub fn approve(tx: Transaction<'_>, id: &str, actor: &str) -> Result<Outcome, Er
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
                 ))
             },
         )
@@ -36,6 +105,10 @@ pub fn approve(tx: Transaction<'_>, id: &str, actor: &str) -> Result<Outcome, Er
     };
     if let Some(reason) = status_hold(&status) {
         return Ok(Outcome::Held(reason));
+    }
+    if reviewed_policy.is_some_and(|version| version != policy_version(policy.as_deref(), revision))
+    {
+        return Ok(Outcome::Held(POLICY_CHANGED));
     }
     let data: Value = serde_json::from_str(&raw)?;
     if strategy == "standalone-binary"
@@ -50,12 +123,23 @@ pub fn approve(tx: Transaction<'_>, id: &str, actor: &str) -> Result<Outcome, Er
         && data["native_iac_preparation"] == true
         && crate::iac_preparation::independent_target(&tx, &finding, &asset, &data)?.is_none()
     {
-        return Ok(Outcome::Held(
-            "The Deployment trace changed. Refresh inventory and prepare again.",
-        ));
+        return Ok(Outcome::Held(deployment_trace_hold(&data)));
     }
-    if let Some(policy) = policy
-        && let Some(reason) = policy_hold(&tx, id, &strategy, &data, &policy)?
+    if let Some(label) = crate::iac_preparation::argo_render_label(&data) {
+        let render: Option<String> = tx
+            .query_row(
+                "SELECT data FROM audit WHERE change_id=?1 AND kind='check'
+             AND json_extract(data, '$.label')=?2 ORDER BY created_at DESC,id DESC LIMIT 1",
+                [id, label],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(reason) = argo_render_hold(&data, render.as_deref())? {
+            return Ok(Outcome::Held(reason));
+        }
+    }
+    if let Some(policy) = &policy
+        && let Some(reason) = policy_hold(&tx, id, &strategy, &data, policy)?
     {
         return Ok(Outcome::Held(reason));
     }
@@ -75,7 +159,14 @@ pub fn approve(tx: Transaction<'_>, id: &str, actor: &str) -> Result<Outcome, Er
         params![
             audit_id,
             id,
-            json!({"to":"approved","note":note,"actor":actor}).to_string()
+            approval_record(
+                note,
+                actor,
+                policy.as_deref(),
+                revision,
+                data["patch_sha256"].as_str()
+            )?
+            .to_string()
         ],
     )?;
     tx.commit()?;
@@ -86,9 +177,12 @@ pub(crate) fn approve_postgres(
     mut tx: postgres::Transaction<'_>,
     id: &str,
     actor: &str,
+    reviewed_policy: Option<&str>,
 ) -> Result<Outcome, Error> {
     let Some(change) = tx.query_opt(
-        "SELECT c.strategy,c.status,c.data,p.data,c.asset_id,c.finding_id FROM changes c
+        "SELECT c.strategy,c.status,c.data,p.data,c.asset_id,c.finding_id,
+            (SELECT CASE WHEN h.data=p.data THEN h.revision END FROM approval_policy_history h
+             WHERE h.repository_id=p.id ORDER BY h.revision DESC LIMIT 1) FROM changes c
         LEFT JOIN approval_policies p ON c.asset_id=p.id WHERE c.id=$1 FOR UPDATE OF c",
         &[&id],
     )?
@@ -98,6 +192,12 @@ pub(crate) fn approve_postgres(
     let status: String = change.try_get(1)?;
     if let Some(reason) = status_hold(&status) {
         return Ok(Outcome::Held(reason));
+    }
+    let policy: Option<String> = change.try_get(3)?;
+    let revision: Option<i64> = change.try_get(6)?;
+    if reviewed_policy.is_some_and(|version| version != policy_version(policy.as_deref(), revision))
+    {
+        return Ok(Outcome::Held(POLICY_CHANGED));
     }
     let strategy: String = change.try_get(0)?;
     let data: Value = serde_json::from_str(change.try_get(2)?)?;
@@ -120,13 +220,24 @@ pub(crate) fn approve_postgres(
         )?
         .is_none()
     {
-        return Ok(Outcome::Held(
-            "The Deployment trace changed. Refresh inventory and prepare again.",
-        ));
+        return Ok(Outcome::Held(deployment_trace_hold(&data)));
+    }
+    if let Some(label) = crate::iac_preparation::argo_render_label(&data) {
+        let render: Option<String> = tx
+            .query_opt(
+                "SELECT data FROM audit WHERE change_id=$1 AND kind='check'
+             AND data::jsonb->>'label'=$2 ORDER BY created_at DESC,id DESC LIMIT 1",
+                &[&id, &label],
+            )?
+            .map(|row| row.try_get(0))
+            .transpose()?;
+        if let Some(reason) = argo_render_hold(&data, render.as_deref())? {
+            return Ok(Outcome::Held(reason));
+        }
     }
 
-    if let Some(policy) = change.try_get::<_, Option<String>>(3)? {
-        let policy: ApprovalPolicy = serde_json::from_str(&policy)?;
+    if let Some(policy) = &policy {
+        let policy: ApprovalPolicy = serde_json::from_str(policy)?;
         let hold = policy.hold::<Error>(&strategy,data.get("patch_sha256"),|| {
             let proof:Option<String>=tx.query_opt("SELECT data FROM audit WHERE change_id=$1 AND kind='independent' ORDER BY id DESC LIMIT 1",&[&id])?
                 .map(|row|row.try_get(0)).transpose()?;
@@ -138,7 +249,14 @@ pub(crate) fn approve_postgres(
     }
     let (note, section) = approval_note(&strategy);
     let audit_id = approval_event_id()?;
-    let data = json!({"to":"approved","note":note,"actor":actor}).to_string();
+    let data = approval_record(
+        note,
+        actor,
+        policy.as_deref(),
+        revision,
+        data["patch_sha256"].as_str(),
+    )?
+    .to_string();
     let updated = tx.execute(
         "UPDATE changes SET status='approved' WHERE id=$1 AND status='awaiting_approval'",
         &[&id],
@@ -150,6 +268,64 @@ pub(crate) fn approve_postgres(
         VALUES ($1,$2,'transition',to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC','YYYY-MM-DD') || 'T' || to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC','HH24:MI:SS') || '+00:00',$3)",&[&audit_id,&id,&data])?;
     tx.commit()?;
     Ok(Outcome::Approved { section })
+}
+
+fn deployment_trace_hold(data: &Value) -> &'static str {
+    if data["plan"]["argo_helm_pin"].is_object() {
+        "The Argo Helm mapping, source connections, or workload observation changed. Review repository Settings, refresh inventory, and prepare the patch again."
+    } else if data["plan"]["argo_kustomize_pin"].is_object() {
+        "The Argo Kustomize mapping, source connection, or workload observation changed. Review repository Settings, refresh inventory, and prepare the patch again."
+    } else {
+        "The Deployment trace changed. Refresh inventory and prepare again."
+    }
+}
+
+fn argo_render_hold(data: &Value, raw: Option<&str>) -> Result<Option<&'static str>, Error> {
+    let check: Value = raw
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or(Value::Null);
+    let binding = &data["argo_render_patch_sha256"];
+    if data["plan"]["argo_helm_pin"].is_object() && !binding.is_string() {
+        return Ok(Some(
+            "The Argo Helm patch lacks bound render evidence. Prepare the patch again before approval.",
+        ));
+    }
+    if binding.is_null() && data["argo_render"].is_null() && check["argo_render"].is_null() {
+        return Ok(None);
+    }
+    let bound_patch = binding.as_str().is_some_and(|digest| {
+        check["patch_sha256"] == digest
+            && data["patch_sha256"] == digest
+            && data["patch"]
+                .as_str()
+                .is_some_and(|patch| format!("{:x}", Sha256::digest(patch.as_bytes())) == digest)
+    });
+    let matches = check["passed"] == true
+        && check["argo_render"].is_object()
+        && check["argo_render"] == data["argo_render"]
+        && (binding.is_null() && check["patch_sha256"].is_null() || bound_patch);
+    Ok((!matches).then_some("The recorded Argo render check differs from this patch. Prepare the patch again before approval."))
+}
+
+fn approval_record(
+    note: &str,
+    actor: &str,
+    policy: Option<&str>,
+    revision: Option<i64>,
+    patch_sha256: Option<&str>,
+) -> serde_json::Result<Value> {
+    let mut record = json!({"to":"approved","note":note,"actor":actor});
+    if let Some(digest) =
+        patch_sha256.filter(|value| crate::linux_hosts::archives::valid_digest(value))
+    {
+        record["patch_sha256"] = json!(digest);
+    }
+    if let Some(policy) = policy {
+        let snapshot: Value = serde_json::from_str(policy)?;
+        record["policy"] = json!({"revision":revision,"independent":snapshot["independent"]});
+    }
+    Ok(record)
 }
 
 pub(crate) fn proof_for(
@@ -247,6 +423,7 @@ mod tests {
         db.execute_batch(
             r#"INSERT INTO changes VALUES ('c','r','f','awaiting_approval','time','composer','{"patch_sha256":"digest"}');
                INSERT INTO approval_policies VALUES ('r','{"strategies":["composer"],"independent":true}');
+               INSERT INTO approval_policy_history SELECT id, 3, 0, 'administrator', data FROM approval_policies;
                INSERT INTO audit VALUES ('1','c','time','independent','{"passed":true,"patch_sha256":"stale"}');"#,
         ).unwrap();
         assert!(matches!(approve_fixture(&mut db), Outcome::Held(_)));
@@ -259,5 +436,19 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
         assert_eq!(record, ("approved".to_owned(), 1));
+        let report = crate::operational_audit::report(
+            &crate::database::read::Connection::Sqlite(&db),
+            &[("kind".into(), "remediation_approved".into())].into(),
+        )
+        .unwrap();
+        let events = report["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["actor"], "operator");
+        assert_eq!(events[0]["target"], "c");
+        assert_eq!(
+            events[0]["outcome"],
+            "Approved · Policy revision 3 · Independent verification required"
+        );
+        assert!(events[0]["created_at"].as_i64().is_some());
     }
 }

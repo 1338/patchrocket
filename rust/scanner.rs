@@ -27,6 +27,49 @@ const PROFILES: [(&str, [&str; 2]); 3] = [
 ];
 type ScanResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
+pub(crate) const TRIVY_MISSING: &str =
+    "Trivy could not be found on the worker. Install Trivy and check the worker PATH.";
+pub(crate) const TRIVY_TIMEOUT: &str =
+    "Trivy exceeded the configured scan timeout. Review the timeout in Settings.";
+
+#[derive(Debug)]
+pub(crate) enum ExecutionFailure {
+    Start(io::ErrorKind),
+    Timeout,
+}
+
+impl ExecutionFailure {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Start(io::ErrorKind::NotFound) => TRIVY_MISSING,
+            Self::Start(io::ErrorKind::PermissionDenied) => {
+                "The worker cannot execute Trivy. Check executable permissions on the worker."
+            }
+            Self::Start(_) => "The worker could not start Trivy. Check the worker installation.",
+            Self::Timeout => TRIVY_TIMEOUT,
+        }
+    }
+}
+
+impl std::fmt::Display for ExecutionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl Error for ExecutionFailure {}
+
+pub(crate) fn execution_issue(
+    error: &(dyn Error + 'static),
+    fallback: &'static str,
+) -> &'static str {
+    error
+        .downcast_ref::<ExecutionFailure>()
+        .map_or(fallback, ExecutionFailure::message)
+}
+
+pub(crate) const REPOSITORY_SCAN_FAILURE: &str = "The scanner could not complete this repository scan. Check Trivy, its vulnerability database and the configured timeout.";
+
 pub struct ScanReport {
     source: &'static str,
     findings: Vec<Finding>,
@@ -315,7 +358,27 @@ fn scan_project_with_binary(
     })
 }
 
-pub(crate) fn scan_apt(
+#[derive(Debug)]
+pub(crate) struct MissingLinuxPackageEvidence;
+
+impl MissingLinuxPackageEvidence {
+    pub(crate) const MESSAGE: &str =
+        "Trivy returned no analyzed packages for the expected Linux distribution.";
+}
+
+impl std::fmt::Display for MissingLinuxPackageEvidence {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(Self::MESSAGE)
+    }
+}
+
+impl Error for MissingLinuxPackageEvidence {}
+
+pub(crate) fn uses_sqlite_rpm(family: &str) -> bool {
+    matches!(family, "rocky" | "alma" | "redhat")
+}
+
+pub(crate) fn scan_linux_packages(
     os_release: &[u8],
     package_status: &[u8],
     family: &str,
@@ -325,12 +388,16 @@ pub(crate) fn scan_apt(
     let binary = Path::new("trivy");
     let scratch = Scratch::create()?;
     fs::create_dir_all(scratch.path.join("rootfs/etc"))?;
-    fs::create_dir_all(scratch.path.join("rootfs/var/lib/dpkg"))?;
+    let database = match family {
+        "debian" | "ubuntu" => "var/lib/dpkg/status",
+        "alpine" => "lib/apk/db/installed",
+        family if uses_sqlite_rpm(family) => "var/lib/rpm/rpmdb.sqlite",
+        _ => return Err("Unsupported Linux package database.".into()),
+    };
+    let database = scratch.path.join("rootfs").join(database);
+    fs::create_dir_all(database.parent().expect("package database has a parent"))?;
     fs::write(scratch.path.join("rootfs/etc/os-release"), os_release)?;
-    fs::write(
-        scratch.path.join("rootfs/var/lib/dpkg/status"),
-        package_status,
-    )?;
+    fs::write(database, package_status)?;
     fs::write(scratch.path.join("trivy.yaml"), "{}\n")?;
     fs::write(scratch.path.join("trivy.ignore"), "")?;
     let timeout_arg = format!("{}s", timeout.as_secs());
@@ -353,6 +420,9 @@ pub(crate) fn scan_apt(
             &timeout_arg,
             "--scanners",
             "vuln",
+            "--pkg-types",
+            "os",
+            "--list-all-pkgs",
             "--format",
             "json",
             "--exit-code",
@@ -369,9 +439,18 @@ pub(crate) fn scan_apt(
             target["Class"] == "os-pkgs"
                 && target["Type"] == family
                 && required_str(target, "Target").is_ok()
+                && target["Packages"].as_array().is_some_and(|packages| {
+                    packages.iter().any(|package| {
+                        ["Name", "Version"].iter().all(|field| {
+                            package[*field]
+                                .as_str()
+                                .is_some_and(|value| !value.is_empty())
+                        })
+                    })
+                })
         })
     }) {
-        return Err("Trivy did not analyze the expected APT package database.".into());
+        return Err(MissingLinuxPackageEvidence.into());
     }
     let findings = normalize(&raw, &[])?;
     let sbom = convert(binary, &scratch.path)?;
@@ -789,6 +868,7 @@ fn scan_asset_data(
     fields.insert("scanned_at".into(), json!(observed_at));
     fields.insert("scan_attempted_at".into(), json!(observed_at));
     fields.insert("scan_outcome".into(), json!("complete"));
+    fields.remove("scan_failure_reason");
     if let Some(revision) = revision {
         fields.insert("revision".into(), json!(revision));
     }
@@ -916,7 +996,7 @@ pub(crate) fn run_with_environment(
         .stdout(Stdio::from(stream))
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("Could not start Trivy on the worker host: {error}"))?;
+        .map_err(|error| ExecutionFailure::Start(error.kind()))?;
     let result = wait(&mut child, output, limit);
     if result.is_err() {
         let _ = child.kill();
@@ -941,7 +1021,7 @@ fn wait(child: &mut Child, output: &Path, limit: Duration) -> ScanResult<()> {
             return Err(format!("Trivy failed ({status}).").into());
         }
         if start.elapsed() >= limit {
-            return Err("Trivy exceeded the configured scan timeout.".into());
+            return Err(ExecutionFailure::Timeout.into());
         }
         thread::sleep(Duration::from_millis(25));
     }

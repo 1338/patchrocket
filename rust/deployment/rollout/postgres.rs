@@ -7,7 +7,7 @@ pub(crate) fn preview(
     id: &str,
     previous: &str,
     replacement: &str,
-) -> Result<Option<Target>, Error> {
+) -> Result<Option<(Target, Stage)>, Error> {
     if !container_name(previous) || !container_name(replacement) {
         return Ok(None);
     }
@@ -18,21 +18,29 @@ pub(crate) fn preview(
     let Ok(target) = engine.pair(previous, replacement) else {
         return Ok(None);
     };
-    Ok((stage.candidate == target.candidate_image).then_some(target))
+    Ok((stage.candidate == target.candidate_image).then_some((target, stage)))
+}
+
+pub(crate) fn schedule_stage_matches(
+    db: &mut impl GenericClient,
+    id: &str,
+    expected: &Stage,
+) -> Result<bool, Error> {
+    Ok(load_stage_at(db, id, "monitoring")?.as_ref().ok() == Some(expected))
 }
 
 pub(crate) fn deploy(
     db: &mut Client,
     id: &str,
-    previous: &str,
-    replacement: &str,
+    [previous, replacement]: [&str; 2],
+    expected: Option<&Target>,
     matches_schedule: impl FnOnce(&Target) -> bool,
     guard: impl Fn(&mut Transaction<'_>) -> Result<bool, Error>,
 ) -> Result<ResultState, Error> {
     if !container_name(previous) || !container_name(replacement) {
         return held("Choose the previous and replacement Docker containers.");
     }
-    let engine = match Engine::current() {
+    let engine = match Engine::for_target(expected) {
         Ok(engine) => engine,
         Err(reason) => return held(reason),
     };
@@ -43,25 +51,44 @@ pub(crate) fn deploy(
     if !matches_schedule(&target) {
         return held("Docker no longer matches the rollout schedule.");
     }
-    run_locked(db, id, &engine, target, false, guard)
+    run_locked(db, id, &engine, target, None, None, guard)
 }
 
 pub(crate) fn rollback(db: &mut Client, id: &str) -> Result<ResultState, Error> {
+    rollback_as(db, id, "Local CLI")
+}
+
+pub(crate) fn rollback_as(db: &mut Client, id: &str, actor: &str) -> Result<ResultState, Error> {
     let Some((_, raw)) = load(db, id)? else {
         return Ok(ResultState::Missing);
     };
-    let data = serde_json::from_str(&raw)?;
-    let engine = match Engine::current() {
-        Ok(engine) => engine,
+    let (engine, target) = match Engine::for_rollback(&serde_json::from_str(&raw)?) {
+        Ok(runtime) => runtime,
         Err(reason) => return held(reason),
     };
-    let Some(target) = recorded_target(&data, &engine.host) else {
-        return held("Rollback needs a valid recorded Docker rollout target.");
+    run_locked(db, id, &engine, target, Some(actor), None, |tx| {
+        super::super::placed_observation::busy_kind(
+            &crate::database::read::Connection::borrowed_generic(tx),
+            id,
+            super::super::placed_rollback::KIND,
+        )
+        .map(|busy| !busy)
+    })
+}
+
+pub(in crate::deployment) fn rollback_on(
+    db: &mut Client,
+    id: &str,
+    target: Target,
+    actor: &str,
+    job: &crate::postgres_worker::Job,
+    guard: impl Fn(&mut Transaction<'_>) -> Result<bool, Error>,
+) -> Result<ResultState, Error> {
+    let engine = match Engine::for_rollback(&json!({"rollout":target})) {
+        Ok((engine, _)) => engine,
+        Err(reason) => return held(reason),
     };
-    if engine.host != target.host || engine.context != target.context {
-        return held("Use the original Docker context and socket for rollback.");
-    }
-    run_locked(db, id, &engine, target, true, |_| Ok(true))
+    run_locked(db, id, &engine, target, Some(actor), Some(job), guard)
 }
 
 pub(crate) fn rollback_summary(db: &mut Client, id: &str) -> Result<Option<Value>, Error> {
@@ -80,7 +107,8 @@ fn run_locked(
     id: &str,
     engine: &Engine,
     target: Target,
-    rollback: bool,
+    rollback_actor: Option<&str>,
+    job: Option<&crate::postgres_worker::Job>,
     guard: impl Fn(&mut Transaction<'_>) -> Result<bool, Error>,
 ) -> Result<ResultState, Error> {
     let Some(_file) = lock_service(&target)? else {
@@ -96,7 +124,7 @@ fn run_locked(
     if !locked {
         return held("A rollout for this service is already running.");
     }
-    let result = execute(db, id, engine, target, rollback, guard);
+    let result = execute(db, id, engine, target, rollback_actor, job, guard);
     db.query_one("SELECT pg_advisory_unlock(hashtextextended($1,0))", &[&key])?;
     result
 }
@@ -106,9 +134,11 @@ fn execute(
     id: &str,
     engine: &Engine,
     target: Target,
-    rollback: bool,
+    rollback_actor: Option<&str>,
+    job: Option<&crate::postgres_worker::Job>,
     guard: impl Fn(&mut Transaction<'_>) -> Result<bool, Error>,
 ) -> Result<ResultState, Error> {
+    let rollback = rollback_actor.is_some();
     let (begin, running, done, ready, stop) = if rollback {
         (
             "deployed",
@@ -150,7 +180,8 @@ fn execute(
     };
     let mut change: Value = serde_json::from_str(raw)?;
     if status == running || rollback {
-        if recorded_target(&change, &engine.host).as_ref() != Some(&target) {
+        if !recorded_target(&change, &engine.host).is_some_and(|recorded| recorded.matches(&target))
+        {
             return held(
                 "Resume using the originally recorded Docker context and immutable container IDs.",
             );
@@ -179,6 +210,7 @@ fn execute(
             running,
             &change,
             "Recorded the immutable container pair before changing Docker state.",
+            rollback_actor,
         )?;
     }
     let live = load(&mut tx, id)?;
@@ -195,7 +227,7 @@ fn execute(
             &mut tx,
             id,
             "check",
-            json!({"label":"Docker target health","passed":false,"log":reason,"round":0}),
+            json!({"label":"Docker target health","passed":false,"log":reason,"round":0,"actor":rollback_actor}),
         )?;
         tx.commit()?;
         return held(reason);
@@ -212,19 +244,29 @@ fn execute(
         Ok(active) => active,
         Err(SwapFailure::Held(reason)) => return held(reason),
         Err(SwapFailure::Recovery(restored)) => {
-            event(&mut tx, id, "check", recovery_evidence(restored))?;
+            event(
+                &mut tx,
+                id,
+                "check",
+                recovery_evidence(restored.as_deref(), &target, rollback_actor),
+            )?;
             tx.commit()?;
-            return held(recovery_reason(restored));
+            return held(recovery_reason(restored.is_some()));
         }
     };
-    event(
-        &mut tx,
-        id,
-        "check",
-        json!({"label":if rollback {"Rollback Docker image"} else {"Running Docker image"},
+    let mut evidence = json!({
+        "label":if rollback {"Rollback Docker image"} else {"Running Docker image"},
         "passed":true,"round":0,"container_id":active.id,"observed_image":active.image,"health":active.health,
-        "log":format!("{} · healthy",active.image)}),
-    )?;
+        "docker_daemon_id":target.daemon_id,"actor":rollback_actor,
+        "log":format!("{} · healthy",active.image)
+    });
+    if let Some(job) = job {
+        if !job.finish(&mut tx, crate::worker::now(), None)? {
+            return held("The rollback worker lost its queue lease.");
+        }
+        crate::deployment::placed_rollback::add_queue_evidence(&mut evidence, &job.payload, job.id);
+    }
+    event(&mut tx, id, "check", evidence)?;
     let at: String = tx
         .query_one(
             "SELECT to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00'",
@@ -246,6 +288,7 @@ fn execute(
         } else {
             "Replacement is running healthy at the staged digest."
         },
+        rollback_actor,
     )?;
     tx.commit()?;
     Ok(if rollback {
@@ -279,10 +322,16 @@ fn transition(
     state: &str,
     data: &Value,
     note: &str,
+    actor: Option<&str>,
 ) -> Result<(), Error> {
     tx.execute(
         "UPDATE changes SET status=$2,data=$3 WHERE id=$1",
         &[&id, &state, &data.to_string()],
     )?;
-    event(tx, id, "transition", json!({"to":state,"note":note}))
+    event(
+        tx,
+        id,
+        "transition",
+        transition_evidence(state, note, actor),
+    )
 }

@@ -13,6 +13,10 @@ export const fixtureScenarios = {
         description: 'Accounts are ready and inventory is empty.',
         startPath: '/',
     },
+    'legacy-scan-schedule': {
+        description: 'An inactive asset scan schedule retained from the previous worker.',
+        startPath: '/settings/scanning#saved-scan-schedules',
+    },
     'first-admin': {
         description: 'A one-time code for claiming the first administrator.',
         startPath: '/setup',
@@ -45,6 +49,10 @@ export const fixtureScenarios = {
         description: 'A verified package update at the end of a full host history page.',
         startPath: '/app/queue?vm_state=closed#vm-package-jobs',
     },
+    'repository-audit': {
+        description: 'Repository approvals and scans alongside a shared image and a second branch.',
+        startPath: '/settings/audit',
+    },
     'queue-transports': {
         description: 'Ready work with a recent heartbeat and an expired claim on a separate transport.',
         startPath: '/app/queue#transports',
@@ -64,6 +72,22 @@ export const fixtureScenarios = {
     'finding-sources': {
         description: 'An image finding linked to a build repository, a deployment, and a matching source finding.',
         startPath: '/findings?advisory=PP-PREPARE-FIXTURE&asset_name=patch+target#vulnerability-results',
+    },
+    'finding-kustomize': {
+        description: 'An image finding linked to a deployment transformed by Kustomize.',
+        startPath: '/findings?advisory=PP-GITOPS-SOURCE-FIXTURE#vulnerability-results',
+    },
+    'finding-argo-mapping-unavailable': {
+        description: 'A deployment finding held by an unavailable Argo Kustomize source mapping.',
+        startPath: '/findings?advisory=PP-GITOPS-SOURCE-FIXTURE#vulnerability-results',
+    },
+    'finding-argo-helm-mapped': {
+        description: 'A deployment finding held by its Argo Helm target mapping.',
+        startPath: '/findings?advisory=PP-GITOPS-SOURCE-FIXTURE#vulnerability-results',
+    },
+    'finding-argo-helm-ready': {
+        description: 'An Argo Helm finding with a saved chart and values mapping.',
+        startPath: '/findings?advisory=PP-GITOPS-SOURCE-FIXTURE#vulnerability-results',
     },
     'finding-runtime': {
         description: 'A scanned image digest running across inventory records and container pages.',
@@ -89,9 +113,17 @@ export const fixtureScenarios = {
         description: 'Staged and verified Docker canaries.',
         startPath: '/settings/policy#rollout-schedules',
     },
+    'docker-scoped-operator': {
+        description: 'Two repositories and two Docker hosts for testing Operator grants.',
+        startPath: '/app/users?add=1',
+    },
     'release-queue': {
         description: 'Release trackers in multiple polling states.',
         startPath: '/app/queue?release_state=blocked#release-trackers',
+    },
+    'merge-confirmation-recovery': {
+        description: 'Existing provider evidence for a timed-out scheduled merge.',
+        startPath: '/remediations/' + '9'.repeat(24) + '#pull-request',
     },
     'release-registry': {
         description: 'Release evidence for registry authentication.',

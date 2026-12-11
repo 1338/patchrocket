@@ -1,60 +1,65 @@
-import { Compatibility } from './compatibility.jsx';
-import { ReleasePolling } from './release-polling.jsx';
-import { AssetSchedules } from './asset-schedules.jsx';
-import { RegistryImages } from './registry-images.jsx';
-import { RegistryCleanup } from './registry-cleanup.jsx';
 import { render } from 'preact';
 import { showFormNavigationProgress } from './form-navigation.js';
 import { useEffect, useErrorBoundary, useState } from 'preact/hooks';
 import '../../public/dashboard.css';
-import { Profile, Users } from './accounts.jsx';
-import { Assets, Fleet, Remediations } from './inventory.jsx';
-import { WorkerClusters } from './worker-clusters.jsx';
-import { NativeDeliveryDiscovery } from './native-delivery-discovery.jsx';
-import { LinuxHosts } from './linux-hosts.jsx';
-import { DockerHosts } from './docker-hosts.jsx';
-import { Queue } from './queue.jsx';
-import { LocalRepositories } from './local-repositories.jsx';
-import { Access, SignIn } from './access.jsx';
 import { Sidebar } from './sidebar.jsx';
-import { Overview, Findings } from './workspace.jsx';
-import { AssetDetail, FindingDetail, RemediationDetail, Binaries } from './details.jsx';
-import { SecretManagers } from './secret-managers.jsx';
-import { Settings } from './settings.jsx';
-import { VmPackageHistory } from './vm-packages.jsx';
 import { approvalPolicyEditorSection, clearSettingsCatalogOrigin, gettingStartedDiscoverySection, replaceQueryParameter,
     settingsCatalogReturnUrl, settingsCatalogSection } from './navigation.js';
 
+const loadCompatibility = () => import('./compatibility.jsx');
+const loadReleasePolling = () => import('./release-polling.jsx');
+const loadAssetSchedules = () => import('./asset-schedules.jsx');
+const loadRegistryImages = () => import('./registry-images.jsx');
+const loadRegistryCleanup = () => import('./registry-cleanup.jsx');
+const loadAccounts = () => import('./accounts.jsx');
+const loadInventory = () => import('./inventory.jsx');
+const loadWorkerClusters = () => import('./worker-clusters.jsx');
+const loadNativeDeliveryDiscovery = () => import('./native-delivery-discovery.jsx');
+const loadLinuxHosts = () => import('./linux-hosts.jsx');
+const loadDockerHosts = () => import('./docker-hosts.jsx');
+const loadQueue = () => import('./queue.jsx');
+const loadLocalRepositories = () => import('./local-repositories.jsx');
+const loadAccess = () => import('./access.jsx');
+const loadWorkspace = () => import('./workspace.jsx');
+const loadDetails = () => import('./details.jsx');
+const loadSecretManagers = () => import('./secret-managers.jsx');
+const loadSettings = () => import('./settings.jsx');
+const loadVmPackages = () => import('./vm-packages.jsx');
+
 const views = {
-    overview: ['Overview', Overview, false],
-    findings: ['Vulnerabilities', Findings, false],
-    assets: ['Asset inventory', Assets, false],
-    remediations: ['Remediations', Remediations, false],
-    fleet: ['Fleet', Fleet, false],
-    profile: ['Profile', Profile],
-    users: ['Users', Users],
-    'worker-clusters': ['Kubernetes clusters', WorkerClusters],
-    'native-delivery-discovery': ['Delivery discovery', NativeDeliveryDiscovery],
-    'linux-hosts': ['Linux hosts', LinuxHosts],
-    'docker-hosts': ['Docker hosts', DockerHosts],
-    queue: ['Queue', Queue],
-    'settings-access': ['Access', Access],
-    asset: ['Asset', AssetDetail, false],
-    'vm-package-history': ['VM package update history', VmPackageHistory, false],
-    finding: ['Finding', FindingDetail, false],
-    change: ['Remediation', RemediationDetail, false],
-    binaries: ['Standalone executables', Binaries, false],
-    'settings-executables': ['Standalone executables', Binaries],
-    settings: ['Settings', Settings],
-    'settings-getting-started': ['Getting started', Settings],
-    'settings-local-repositories': ['Connections', LocalRepositories],
-    'settings-registry_cleanup': ['Registry cleanup', RegistryCleanup],
-    'settings-native-secrets': ['Secrets managers', SecretManagers],
-    'settings-compatibility': ['Compatibility repair', Compatibility],
-    'release-polling': ['Release polling', ReleasePolling],
-    'asset-schedules': ['Asset scan schedules', AssetSchedules],
-    'registry-images': ['Registry images', RegistryImages],
-    'settings-policy': ['Policy and rollout', Settings],
+    overview: ['Overview', loadWorkspace, 'Overview', false],
+    findings: ['Vulnerabilities', loadWorkspace, 'Findings', false],
+    assets: ['Asset inventory', loadInventory, 'Assets', false],
+    remediations: ['Remediations', loadInventory, 'Remediations', false],
+    fleet: ['Fleet', loadInventory, 'Fleet', false],
+    profile: ['Profile', loadAccounts, 'Profile'],
+    users: ['Users', loadAccounts, 'Users'],
+    'worker-clusters': ['Kubernetes clusters', loadWorkerClusters, 'WorkerClusters'],
+    'native-delivery-discovery': ['Delivery discovery', loadNativeDeliveryDiscovery, 'NativeDeliveryDiscovery'],
+    'linux-hosts': ['Linux hosts', loadLinuxHosts, 'LinuxHosts'],
+    'docker-hosts': ['Docker hosts', loadDockerHosts, 'DockerHosts'],
+    queue: ['Queue', loadQueue, 'Queue'],
+    'settings-access': ['Access', loadAccess, 'Access'],
+    asset: ['Asset', loadDetails, 'AssetDetail', false],
+    'vm-package-history': ['VM package update history', loadVmPackages, 'VmPackageHistory', false],
+    finding: ['Finding', loadDetails, 'FindingDetail', false],
+    change: ['Remediation', loadDetails, 'RemediationDetail', false],
+    binaries: ['Standalone executables', loadDetails, 'Binaries', false],
+    'settings-executables': ['Standalone executables', loadDetails, 'Binaries'],
+    settings: ['Settings', loadSettings, 'Settings'],
+    'settings-audit': ['Audit history', loadSettings, 'Settings'],
+    'audit-review': ['Audit history', loadSettings, 'Settings'],
+    'settings-monitoring': ['Monitoring', loadSettings, 'Settings'],
+    'settings-worker-pools': ['Worker pools', loadSettings, 'Settings'],
+    'settings-getting-started': ['Getting started', loadSettings, 'Settings'],
+    'settings-local-repositories': ['Connections', loadLocalRepositories, 'LocalRepositories'],
+    'settings-registry_cleanup': ['Registry cleanup', loadRegistryCleanup, 'RegistryCleanup'],
+    'settings-native-secrets': ['Secrets managers', loadSecretManagers, 'SecretManagers'],
+    'settings-compatibility': ['Compatibility repair', loadCompatibility, 'Compatibility'],
+    'release-polling': ['Release polling', loadReleasePolling, 'ReleasePolling'],
+    'asset-schedules': ['Asset scan schedules', loadAssetSchedules, 'AssetSchedules'],
+    'registry-images': ['Registry images', loadRegistryImages, 'RegistryImages'],
+    'settings-policy': ['Policy and rollout', loadSettings, 'Settings'],
 };
 
 function ErrorView({ data }) {
@@ -79,14 +84,14 @@ function ErrorView({ data }) {
             <div class="brand" aria-label="PatchRocket"><span class="brand-icon" aria-hidden="true">⌁</span>Patch<span>Rocket</span></div>
             {!clientError && <p class="kicker">HTTP {status}</p>}<h1>{heading}</h1><p class="error-message">{message}</p>
             {!edgeDenied && <div class="actions">
-                {retry && <a class="button" href={location.origin + location.pathname + location.search} data-dashboard-retry>Try again</a>}
+                {retry && <a class="button" href={location.href} data-dashboard-retry>Try again</a>}
                 <a class={'button' + (retry ? ' secondary' : '')} href="/">Return to dashboard</a>
             </div>}
         </section>
     </main>;
 }
 
-function App({ view, data = {}, csrf = {}, menu, account, notices = {} }) {
+function App({ view, data = {}, csrf = {}, menu, account, notices = {}, View }) {
     const [connectionReturn, setConnectionReturn] = useState(data.connectionReturn);
     const settingsSection = menu?.settings?.find(item => item.active);
     useEffect(() => {
@@ -106,10 +111,10 @@ function App({ view, data = {}, csrf = {}, menu, account, notices = {} }) {
 
     if (view === 'login' || view === 'setup') {
         document.title = (view === 'setup' ? 'Set up dashboard access' : 'Sign in') + ' · PatchRocket';
-        return <SignIn view={view} data={data} csrf={csrf} notices={notices}/>;
+        return <View view={view} data={data} csrf={csrf} notices={notices}/>;
     }
     if (view === 'error' || !views[view]) return <ErrorView data={data}/>;
-    const [title, View, showHeading = true] = views[view];
+    const [title, , , showHeading = true] = views[view];
     const settingsHref = settingsSection ? settingsCatalogReturnUrl(settingsSection.key) : '/settings';
     const showNoticesInView = ['queue', 'binaries', 'settings-executables', 'settings-registry_cleanup'].includes(view)
         || (view === 'settings-access' && location.hash === '#identity-providers')
@@ -139,15 +144,15 @@ function App({ view, data = {}, csrf = {}, menu, account, notices = {} }) {
                 </div></header>}
                 <View data={connectionReturn ? { ...data, connectionReturn } : data} csrf={csrf} view={view} settingsSections={menu.settings}
                     onConnectionSaved={selectSavedConnection} notices={showNoticesInView ? messages : undefined}
-                    canManageSettings={menu.settings.length > 0}/>
+                    canManageSettings={menu.settings.length > 0} account={account}/>
             </main>
         </div>
     </>;
 }
 
-function DashboardBoundary({ page }) {
+function DashboardBoundary({ page, View }) {
     const [error] = useErrorBoundary(error => console.error('Could not render the PatchRocket dashboard.', error));
-    return error ? <ErrorView data={{ clientError: true, retry: true }}/> : <App {...page}/>;
+    return error ? <ErrorView data={{ clientError: true, retry: true }}/> : <App {...page} View={View}/>;
 }
 
 function readPage() {
@@ -166,6 +171,25 @@ function readPage() {
     return { view: 'error', data: { clientError: true, retry: true } };
 }
 
-render(<DashboardBoundary page={readPage()}/>, document.getElementById('app'));
-document.getElementById('dashboard-loading')?.remove();
-showFormNavigationProgress();
+async function startDashboard() {
+    const loading = document.getElementById('dashboard-loading');
+    if (loading) loading.dataset.routeLoading = 'true';
+    const page = readPage();
+    let View;
+    try {
+        if (page.view === 'login' || page.view === 'setup') {
+            ({ SignIn: View } = await import('./sign-in.jsx'));
+        } else if (Object.hasOwn(views, page.view)) {
+            const [, load, name] = views[page.view];
+            View = (await load())[name];
+        }
+        render(<DashboardBoundary page={page} View={View}/>, document.getElementById('app'));
+    } catch (error) {
+        console.error('Could not load the PatchRocket dashboard screen.', error);
+        render(<ErrorView data={{ clientError: true, retry: true }}/>, document.getElementById('app'));
+    }
+    loading?.remove();
+    showFormNavigationProgress();
+}
+
+void startDashboard();

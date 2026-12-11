@@ -2,10 +2,10 @@ import { createContext } from 'preact';
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api, useResource } from './api.js';
 import { CopyLink } from './copy-link.jsx';
-import { remediationStrategy, schedulerRunStatuses } from './evidence-labels.jsx';
+import { remediationStrategy, RepositoryReadRevision, schedulerRunStatuses } from './evidence-labels.jsx';
 import { ActiveFilters, Pager, Resource, Table } from './inventory.jsx';
 import { assetScanScheduleSection, connectionChecksSection as checkSection, connectionEditUrl, editUrl, failedScanAssetsUrl,
-    filteredListUrl, fromFilteredList, inventoryJobFilters as inventoryFilters, inventoryJobsSection as inventorySection,
+    filteredListUrl, fromFilteredList, gettingStartedDiscoverySection, inventoryJobFilters as inventoryFilters, inventoryJobsSection as inventorySection,
     inventoryJobUrl, scannerWorkerSection, scanSchedulerSection, withReturnPath, workerInstallationChecks } from './navigation.js';
 import { vmPackageStatus } from './vm-packages.jsx';
 import { followsLink, SectionNavigation } from './section-navigation.jsx';
@@ -65,8 +65,10 @@ function Section({ title, headers, children, empty, action, summary, id, preserv
 }
 
 const scanSection = 'scheduled-scans';
+const failedLinuxScansUrl = '/settings/linux-hosts?host_scan_failed=1#saved-linux-hosts';
 const remediationSection = 'remediation-jobs';
 const releaseSection = 'release-trackers';
+const mergeSection = 'scheduled-merges';
 const packageSection = 'vm-package-jobs';
 const transportSection = 'transports';
 const workerSection = 'workers';
@@ -75,6 +77,7 @@ const queueRowIds = {
     [inventorySection]: /^(?:[a-f0-9]{32}|[a-f0-9]{64})$/,
     [remediationSection]: /^(?:prepare|independent)\/[a-f0-9]{24}$/,
     [releaseSection]: /^[a-f0-9]{24}$/,
+    [mergeSection]: /^[a-f0-9]{24}$/,
     [scanSection]: /^(?:asset\/[a-f0-9]{64}|connection\/(?:[a-f0-9]{32}|[a-f0-9]{64}))$/,
     [checkSection]: /^[a-f0-9]{32}$/,
     [packageSection]: /^[a-f0-9]{64}$/,
@@ -83,7 +86,7 @@ const queueViewParameters = [
     ...inventoryFilters, 'inventory_connection', 'inventory_page',
     'release_state', 'release_q', 'release_page', 'scan_target', 'scan_state', 'scan_result', 'scan_q', 'scan_page',
     'job_state', 'job_work', 'job_attempt', 'job_page', 'check_state', 'check_page', 'check_id', 'vm_state', 'vm_page', 'vm_asset',
-    'worker_transport', 'worker_page',
+    'worker_transport', 'worker_installation', 'worker_page', 'merge_state', 'merge_id', 'merge_page',
 ];
 const queueContextParameters = ['worker_from', 'from', 'overview_from'];
 const filterParameters = [...queueViewParameters, ...queueContextParameters];
@@ -93,6 +96,7 @@ const queueSections = {
     [remediationSection]: 'Remediation jobs',
     [packageSection]: 'VM package updates',
     [releaseSection]: 'Release trackers',
+    [mergeSection]: 'Scheduled merges',
     [inventorySection]: 'Inventory jobs',
     [checkSection]: 'Connection checks',
     [scanSection]: 'Scheduled scans',
@@ -249,6 +253,8 @@ function QueueRowLookup({ section, row, vmState }) {
             return link(queueGroupUrl('scan', anchor, { scan_target: kind, scan_q: id }), 'Find this scan schedule');
         case remediationSection:
             return link(queueGroupUrl('job', anchor, { job_work: kind, job_attempt: id }), 'Find this remediation job');
+        case mergeSection:
+            return link(queueGroupUrl('merge', anchor, { merge_id: row }), 'Find this scheduled merge');
         case releaseSection:
             return link(queueGroupUrl('release', anchor, { release_q: row }), 'Find this release tracker');
         case checkSection:
@@ -305,6 +311,16 @@ function QueueSearch({ name, value, ...props }) {
     return <input {...props} type="search" name={name} value={draft?.[name] ?? value ?? ''}/>;
 }
 
+function QueueWorkerPool({ id, pools, fallback, purpose, waiting, admin }) {
+    const pool = pools?.[id];
+    const name = pool?.name || fallback || 'Worker pool';
+    return <small>
+        {purpose && purpose + ' · '}
+        {admin ? <a href={'/settings/worker-pools#worker-pool-' + encodeURIComponent(id)}>{name}</a> : name}
+        {waiting && pool?.online === false && <> · No eligible worker online</>}
+    </small>;
+}
+
 function inventoryJobsUrl(remove = [], filters = {}, selected = '') {
     const url = new URL(location.href);
     for (const parameter of ['inventory_page', ...remove]) url.searchParams.delete(parameter);
@@ -334,6 +350,14 @@ function InventoryJobs({ data, canManageSettings, selected, navigation }) {
     const outOfRange = inventoryPage > 1 && !connections.length;
     const filtered = Boolean(inventoryState || inventoryOperation || inventorySearch);
     const exactLookup = selected === inventoryConnection && !filtered && inventoryPage === 1;
+    const params = new URLSearchParams(location.search);
+    const jobIdPattern = /^[1-9]\d{0,18}$/;
+    const cloudJob = params.get('inventory_cloud_job');
+    const isCloudJob = jobIdPattern.test(cloudJob);
+    const auditJob = isCloudJob ? cloudJob : params.get('inventory_scan_job');
+    const auditKind = isCloudJob ? 'cloud_delivery_discovery' : 'asset_scan_runs';
+    const auditJobChanged = data.nativeInventorySettings && inventoryConnection && exactLookup
+        && jobIdPattern.test(auditJob) && !connections.some(job => job.audit_job === auditJob);
     const outsideView = selected && !exactLookup && !connections.some(job => job.id === selected);
     const options = (values, all) => ({ '': all, ...Object.fromEntries(values.map(value => [value, label(value)])) });
     let empty = 'No inventory jobs recorded.';
@@ -346,6 +370,9 @@ function InventoryJobs({ data, canManageSettings, selected, navigation }) {
         <Section id={inventorySection} title="Latest inventory jobs" headers={['Target', 'State', 'Work', 'Queued', 'Finished']} empty={empty}
             summary={<>
                 <small>Shows the latest job for each connection.</small>
+                {auditJobChanged && <p role="status">Queue no longer shows {isCloudJob ? 'cloud discovery' : 'scan'} job {auditJob} for this connection.{' '}
+                    <a href={'/settings/audit?' + new URLSearchParams({ kind: auditKind, target: auditJob })}>View its audit history</a>
+                </p>}
                 {outsideView && <p role="status">The selected job is outside these results.{' '}
                     <QueueRowLookup section={inventorySection} row={selected}/>
                 </p>}
@@ -388,7 +415,36 @@ function InventoryJobs({ data, canManageSettings, selected, navigation }) {
                                 aria-label={'Review discovery for ' + job.name}>Review discovery</a>
                         </small>}
                         {job.result && <small class="anywhere">{job.result}</small>}
-                        {job.status === 'queued' && <WaitingWorkerLink queue={data.queues.patches} rowAnchor={rowAnchor} name={job.name}/>}
+                        {data.nativeInventorySettings && job.kind === 'vm' && job.action === 'scan' && job.state === 'failed' && <small>
+                            <a href={failedLinuxScansUrl}>Review failed Linux package scans</a>
+                        </small>}
+                        {data.nativeInventorySettings && job.kind === 'vm' && job.action === 'discover' && <small>
+                            <a href={'/settings/audit?' + new URLSearchParams({ kind: 'linux_inventory_collection', target: job.id })}
+                                aria-label={'View inventory audit for ' + job.name}>View inventory audit</a>
+                        </small>}
+                        {job.status === 'canceled' && job.audit_job && <small>
+                            <a href={filteredListUrl('/settings/audit', { kind: 'repository_inventory_canceled', target: job.audit_job })}>
+                                View cancellation in Audit
+                            </a>
+                        </small>}
+                        {job.status !== 'canceled' && job.action === 'scan' && job.audit_job && <small>
+                            <a href={'/settings/audit?' + new URLSearchParams({ kind: 'asset_scan_runs', target: job.audit_job })}
+                                aria-label={'View scan audit for ' + job.name}>View scan audit</a>
+                        </small>}
+                        {data.nativeInventorySettings && job.kind === 'cloud' && <small>
+                            <a href={connectionEditUrl(job)}>Open cloud discovery settings</a>
+                            {job.audit_job && <> · <a href={'/settings/audit?' + new URLSearchParams({
+                                kind: 'cloud_delivery_discovery', target: job.audit_job,
+                            })}>View discovery job audit</a></>}
+                        </small>}
+                        {job.worker_pool && <QueueWorkerPool id={job.worker_pool} pools={data.workerPools}
+                            admin={data.nativeInventorySettings} waiting={job.status === 'queued'}/>}
+                        {job.worker_installation ? <small>
+                            <a href={workerUrl('jobs', rowAnchor, job.worker_installation)}>
+                                {job.status === 'canceled' ? 'Inspect assigned worker' : 'Inspect selected worker'}
+                            </a>
+                        </small> : !job.worker_pool && job.status === 'queued' &&
+                            <WaitingWorkerLink queue={data.queues.patches} rowAnchor={rowAnchor} name={job.name}/>}
                         {canManageSettings && job.has_failed_images && <small><a
                             href={fromFilteredList(failedScanAssetsUrl(job.id), '#' + rowAnchor)}
                             aria-label={'View failed images for ' + job.name}>View failed images</a></small>}
@@ -401,7 +457,7 @@ function InventoryJobs({ data, canManageSettings, selected, navigation }) {
     </>;
 }
 
-function workerUrl(transport, rowAnchor) {
+function workerUrl(transport, rowAnchor, installation) {
     const url = new URL(location.href);
     if (rowAnchor) {
         const origin = new URL(url);
@@ -411,6 +467,8 @@ function workerUrl(transport, rowAnchor) {
     url.searchParams.delete('worker_page');
     if (transport) url.searchParams.set('worker_transport', transport);
     else url.searchParams.delete('worker_transport');
+    if (installation) url.searchParams.set('worker_installation', installation);
+    else if (rowAnchor) url.searchParams.delete('worker_installation');
     return url.pathname + url.search + '#' + workerSection;
 }
 
@@ -476,14 +534,14 @@ function WorkerQueueLinks({ queues }) {
     </nav>;
 }
 
-function WorkerBacklog({ queue, setupUrl, now }) {
+function WorkerBacklog({ queue, setupUrl, now, installation = false }) {
     const states = backlogStates.filter(state => state.key !== 'redeliverable' || queue.redeliverable > 0);
     return <>
         <div class="actions">
-            <WorkerHeartbeat queue={queue}/>
+            {!installation && <WorkerHeartbeat queue={queue}/>}
             {setupUrl && <a href={setupUrl}>Review worker setup</a>}
         </div>
-        <ul class="worker-backlog" aria-label="Message backlog">
+        <ul class="worker-backlog" aria-label={installation ? 'Assigned work backlog' : 'Message backlog'}>
             {states.map(state => <li key={state.key}>
                 <strong>{queue[state.key]} {state.label}</strong>
                 <BacklogTime state={state} queue={queue} now={now}/>
@@ -493,17 +551,32 @@ function WorkerBacklog({ queue, setupUrl, now }) {
     </>;
 }
 
-function WorkerTable({ queues, workers, workerTransport, workerPage, workerNext, workerRecentSeconds, workerReturn, canManageSettings, now }) {
+function WorkerTools({ tools }) {
+    const recorded = Object.entries(tools ?? {}).filter(([, available]) => typeof available === 'boolean');
+    if (!recorded.length) return <small>Tool availability was not reported.</small>;
+    const missing = recorded.filter(([, available]) => !available).map(([name]) => name);
+    return <>
+        {missing.length > 0 && <small>Missing on PATH: {missing.join(', ')}</small>}
+        <details>
+            <summary>Worker tools on PATH</summary>
+            <ul>{recorded.map(([name, available]) => <li key={name}><code>{name}</code> · {available ? 'Found' : 'Missing'}</li>)}</ul>
+        </details>
+    </>;
+}
+
+function WorkerTable({ queues, workers, workerTransport, workerInstallation, installationRecentWorkers, installationBacklog, needsDockerWorkerUpdate, assignedInstallations, workerPage, workerNext, workerRecentSeconds, workerReturn, canManageSettings, nativeInventorySettings, now }) {
     const workerQueues = Object.values(queues).filter(queue => queue.transport);
     const transport = workerQueues.find(queue => queue.transport === workerTransport);
     const options = { '': 'All queues', ...Object.fromEntries(workerQueues.map(queue => [queue.transport, queue.name])) };
     const anchor = '#' + workerSection;
-    const setupSection = canManageSettings && workerInstallationChecks[transport?.transport];
+    const setupTransport = transport?.transport ?? (workerInstallation ? 'jobs' : undefined);
+    const setupSection = (canManageSettings || nativeInventorySettings) && workerInstallationChecks[setupTransport];
     const setupUrl = setupSection && !workerReturn?.url.endsWith('#' + setupSection)
         ? fromFilteredList('/settings/getting-started#' + setupSection, anchor) : null;
     const outOfRange = workerPage > 1 && !workers.length;
     const empty = outOfRange ? <>No workers on this page. <QueueViewLink href={workerUrl(workerTransport)}>First page</QueueViewLink></>
-        : workerTransport ? 'No worker heartbeats recorded for this queue in the last 24 hours.' : 'No worker heartbeats recorded.';
+        : workerInstallation ? 'No worker heartbeats match this installation in the last 24 hours.'
+            : workerTransport ? 'No worker heartbeats recorded for this queue in the last 24 hours.' : 'No worker heartbeats recorded.';
 
     return <>
         <Section id={workerSection} title="Workers" headers={['Worker host', 'Heartbeat']} empty={empty}
@@ -511,19 +584,53 @@ function WorkerTable({ queues, workers, workerTransport, workerPage, workerNext,
                 {workerReturn && <a href={workerReturn.url}>{workerReturn.label}</a>}
                 <QueueAppliedFilters group="worker" section={workerSection} label="Active worker filters" filters={[
                     ['worker_transport', 'Worker queue', transport?.name],
+                    ['worker_installation', 'Worker installation', workerInstallation],
                 ]}/>
-                {transport ? <WorkerBacklog queue={transport} setupUrl={setupUrl} now={now}/> : <WorkerQueueLinks queues={workerQueues}/>}
-                <small>Recent heartbeats are within the last {workerRecentSeconds} seconds. A long-running job can delay a heartbeat.</small>
+                {Number.isInteger(installationRecentWorkers) && <p role="status" aria-label="Selected installation heartbeat">
+                    {installationRecentWorkers === 0 ? 'No recent heartbeat for this installation'
+                        : installationRecentWorkers === 1 ? '1 process recently seen for this installation'
+                            : `${installationRecentWorkers} processes recently seen for this installation`}
+                    {transport && ` on ${transport.name}`}.
+                </p>}
+                {needsDockerWorkerUpdate && (!workerTransport || setupTransport === 'jobs') && <p class="notice warning" role="status">
+                    Update {workerInstallation ? 'the assigned worker' : 'a PatchRocket worker'} to process waiting Docker staging or verification requests.
+                </p>}
+                {installationBacklog ? <>
+                    <small>Work assigned to this installation</small>
+                    <WorkerBacklog queue={installationBacklog} setupUrl={setupUrl} now={now} installation/>
+                </> : transport ? <WorkerBacklog queue={transport} setupUrl={setupUrl} now={now}/> : <WorkerQueueLinks queues={workerQueues}/>}
+                {!workerInstallation && assignedInstallations?.length > 0 && <details>
+                    <summary>Installations with pending assigned work</summary>
+                    <ul>{assignedInstallations.map(({ id, total }) => <li key={id}>
+                        <QueueViewLink href={workerUrl(null, null, id)}><code>{id}</code> · {total} pending</QueueViewLink>
+                    </li>)}</ul>
+                </details>}
+                <small>Recent heartbeats are within the last {workerRecentSeconds} seconds.</small>
             </>}
             action={<div class="actions">
-                <QueueFilterForm group="worker" anchor={anchor} subject="workers">
+                {workerInstallation && <CopyLink label="Copy worker installation link"
+                    href={'/app/queue?worker_installation=' + encodeURIComponent(workerInstallation) + anchor}/>}
+                <QueueFilterForm group="worker" anchor={anchor} subject="workers" omitEmpty>
                     {workerReturn && <input type="hidden" name="worker_from" value={workerReturn.url}/>}
                     <QueueFilter name="worker_transport" title="Worker queue" value={workerTransport} options={options}/>
+                    <label class="filter-field">Worker installation ID
+                        <QueueSearch name="worker_installation" value={workerInstallation} pattern="[a-f0-9]{32}"
+                            maxLength={32} placeholder="32-character ID"/>
+                    </label>
                     <button class="button secondary">Filter workers</button>
                 </QueueFilterForm>
             </div>}>
             {workers.map(worker => <tr key={worker.id}><th scope="row">{worker.host}
-                <small>{worker.transports.join(', ')}</small></th>
+                <small>{worker.transports.join(', ')}{Number.isInteger(worker.pid) && <> · PID {worker.pid}</>}</small>
+                <small>{worker.version ? `PatchRocket ${worker.version}` : 'Version not reported'}
+                    {worker.revision && <> · <code title={worker.revision}>{worker.revision.slice(0, 12)}</code></>}
+                </small>
+                {worker.installation_id && worker.installation_id !== workerInstallation &&
+                    <small><QueueViewLink href={workerUrl(workerTransport, null, worker.installation_id)}>
+                        View installation heartbeats
+                    </QueueViewLink></small>}
+                {(worker.tools || worker.transports.includes('jobs')) && <WorkerTools tools={worker.tools}/>}
+            </th>
                 <td><span class={'status ' + (workerTones[worker.state] ?? '')}>{worker.state}</span>
                     <small><QueueTime value={worker.seen} now={now}/></small></td></tr>)}
         </Section>
@@ -532,10 +639,10 @@ function WorkerTable({ queues, workers, workerTransport, workerPage, workerNext,
 }
 
 const scanTargets = { '': 'All targets', asset: 'Assets', connection: 'Connections' };
-const scanStates = { '': 'All states', due: 'Due', running: 'Running', queued: 'Queued', scheduled: 'Scheduled' };
+const scanStates = { '': 'All states', due: 'Due', running: 'Running', queued: 'Queued', scheduled: 'Scheduled', inactive: 'Inactive' };
 const scanResults = { '': 'All results', failed: 'Failed', successful: 'Successful', unrecorded: 'No result recorded' };
 
-function ScheduledScans({ schedules, connections, scheduler, canManageSettings, csrf, notices, selected, workerQueue, overviewReturn, settingsReturn, now }) {
+function ScheduledScans({ schedules, connections, scheduler, workerPools, canManageSettings, nativeInventorySettings, csrf, notices, selected, workerQueue, overviewReturn, settingsReturn, now }) {
     const { rows, page, next, state, target, result, search, searchId } = schedules;
     const nativeSettings = schedules.nativeRetry && Boolean(csrf['scan-retry']);
     const anchor = queueSelectionAnchor(scanSection, selected);
@@ -557,7 +664,7 @@ function ScheduledScans({ schedules, connections, scheduler, canManageSettings, 
                 {(scheduler.latest || rows.length > 0 || scheduler.due_count > 0 || connections.due_count > 0)
                 && <SchedulerSummary scheduler={scheduler} runName="scan scheduler run">
                     <ScanRunCounts counts={scheduler.latest?.counts}/>
-                    {canManageSettings && (!scheduler.latest || scheduler.latest.status === 'failed') && <small>
+                    {(canManageSettings || nativeInventorySettings) && (!scheduler.latest || scheduler.latest.status === 'failed') && <small>
                         <a href={fromFilteredList('/settings/scanning#' + scanSchedulerSection, anchor)}>Review scan scheduler setup</a>
                     </small>}
                     <SchedulerBacklog backlog={scheduler} work="asset scan"
@@ -595,9 +702,10 @@ function ScheduledScans({ schedules, connections, scheduler, canManageSettings, 
                 const isConnection = scan.target_type === 'connection';
                 const returnToSettings = !isConnection && settingsReturn?.id === scan.id ? settingsReturn.url : null;
                 const busy = ['running', 'queued'].includes(scan.state);
-                const nextDue = busy ? null : scan.next_at;
+                const nextDue = busy || scan.state === 'inactive' ? null : scan.next_at;
+                const canEditConnection = canManageSettings || (nativeInventorySettings && scan.kind === 'vm');
                 const href = isConnection
-                    ? (canManageSettings ? fromFilteredList(connectionEditUrl(scan), returnAnchor) : null)
+                    ? (canEditConnection ? fromFilteredList(connectionEditUrl(scan), returnAnchor) : null)
                     : fromFilteredList('/assets/' + scan.id + '#' + assetScanScheduleSection, returnAnchor);
                 const failed = scan.outcome === 'failed';
                 const retryAction = isConnection ? 'run' : 'scan-retry';
@@ -611,18 +719,38 @@ function ScheduledScans({ schedules, connections, scheduler, canManageSettings, 
                         ? <a href={returnToSettings}>Return to scan schedule</a>
                         : <a href={fromFilteredList(editUrl('/settings/scanning', 'asset', scan.id, '#recurring-scans'), returnAnchor)}
                             aria-label={'Manage schedule for ' + scan.name}>Manage schedule</a>}</small>}
+                    {nativeInventorySettings && !isConnection && scan.state === 'inactive' && ['image', 'repository'].includes(scan.kind) && <small>
+                        <a href={editUrl('/settings/scanning', 'asset', scan.id, '#recurring-scans')}
+                            aria-label={'Review inactive schedule for ' + scan.name}>Review schedule</a>
+                    </small>}
+                    {nativeSettings && !isConnection && scan.native_retry === true && <small>
+                        <a href={'/settings/audit?' + new URLSearchParams({ kind: 'scheduled_asset_scan', target: scan.id })}
+                            aria-label={'View scan audit history for ' + scan.name}>Scan audit history</a>
+                    </small>}
                 </th>
                     <td><span class={'status ' + (scan.state === 'due' ? 'awaiting_approval' : busy ? 'queued' : '')}>{label(scan.state)}</span>
                         {busy && scan.operation && scan.operation !== 'scan' && <small>{label(scan.operation)}</small>}
                         {busy && scan.queued_at != null && <small>Queued at <QueueTime value={scan.queued_at} now={scan.state === 'queued' ? now : undefined}/></small>}
-                        {isConnection && scan.state === 'queued' && <WaitingWorkerLink queue={workerQueue} rowAnchor={rowAnchor} name={scan.name}/>}
+                        {busy && scan.worker_pool && <QueueWorkerPool id={scan.worker_pool} pools={workerPools}
+                            purpose="Current job pool" admin={nativeInventorySettings} waiting={scan.state === 'queued'}/>}
+                        {isConnection && scan.state === 'queued' && !scan.worker_pool &&
+                            <WaitingWorkerLink queue={workerQueue} rowAnchor={rowAnchor} name={scan.name}/>}
+                        {!busy && scan.schedule_worker_pool && <QueueWorkerPool id={scan.schedule_worker_pool} pools={workerPools}
+                            purpose="Scheduled scan pool" admin={nativeInventorySettings}/>}
+                        {!busy && failed && scan.retry_worker_pool && scan.retry_worker_pool !== scan.schedule_worker_pool &&
+                            <QueueWorkerPool id={scan.retry_worker_pool} pools={workerPools}
+                                purpose="Retry pool" admin={nativeInventorySettings}/>}
                         <small>{scan.outcome ? <>Last result <span class={failed ? 'status failed' : undefined}>{label(scan.outcome)}</span></>
                             : 'No result recorded'}</small>
                         {scan.checked_at && <small>Last attempt <QueueTime value={scan.checked_at}/></small>}
                         {nextDue != null && <small class="scan-next-due-inline">{scan.state === 'due' ? 'Due since ' : 'Next due '}
                             <QueueTime value={nextDue}/></small>}
                         {scan.failure_reason && <small class="anywhere">{scan.failure_reason}</small>}
-                        {failed && canManageSettings && <small><a href={fromFilteredList('/settings/scanning#' + scannerWorkerSection, returnAnchor)}
+                        {failed && nativeInventorySettings && isConnection && scan.kind === 'vm' && <small>
+                            <a href={failedLinuxScansUrl}>Review failed Linux package scans</a>
+                        </small>}
+                        {failed && (canManageSettings || nativeInventorySettings) && !(isConnection && scan.kind === 'vm') && <small><a href={fromFilteredList(
+                            nativeInventorySettings ? '/settings/connections#scanner' : '/settings/scanning#' + scannerWorkerSection, returnAnchor)}
                             aria-label={'Review scanner settings for ' + scan.name}>Review scanner settings</a></small>}
                         {scan.has_failed_images && <small><a href={fromFilteredList(failedScanAssetsUrl(scan.id), returnAnchor)}
                             aria-label={'View failed images for ' + scan.name}>View failed images</a></small>}
@@ -694,7 +822,10 @@ function RemediationJobs({ jobs, selected, workerQueue }) {
                     </th>
                     <td><span class={'status ' + (job.state === 'interrupted' ? 'awaiting_approval' : job.state)}>{jobStates[job.state]}</span>
                         {job.state === 'running' && job.stage && <small>{label(job.stage)}</small>}
-                        {job.state === 'queued' && <WaitingWorkerLink queue={workerQueue} rowAnchor={rowAnchor} name={job.title}/>}
+                        {job.worker_installation ? <small>
+                            <a href={workerUrl('jobs', rowAnchor, job.worker_installation)}>Inspect selected worker</a>
+                        </small> : job.state === 'queued' &&
+                            <WaitingWorkerLink queue={workerQueue} rowAnchor={rowAnchor} name={job.title}/>}
                     </td>
                     <td>{jobWork[job.work]}</td>
                     <td><QueueTime value={job.updated_at}/></td>
@@ -704,6 +835,67 @@ function RemediationJobs({ jobs, selected, workerQueue }) {
         <QueuePager page={page} next={next} label="Remediation job pages" parameter="job_page" anchor={anchor}
             empty={rows.length === 0}/>
     </>;
+}
+
+const mergeLabels = {
+    queued: 'Queued', running: 'Running', expired: 'Window expired',
+    confirming: 'Awaiting provider confirmation', confirmed: 'Provider confirmed',
+    held: 'Held', unconfirmed: 'Unconfirmed', submitted: 'Sent to provider', cancelled: 'Cancelled',
+};
+
+function ScheduledMerges({ merges, selected, now, canViewAudit }) {
+    const { rows, state, lookup, page, next } = merges;
+    const anchor = queueSelectionAnchor(mergeSection, selected);
+    const missing = selected && !rows.some(row => row.id === selected);
+    return <section id={mergeSection} tabIndex={-1} aria-label="Scheduled merges">
+        {missing && <p class="notice" role="status">{lookup === selected && !state
+            ? 'The scheduled merge is unavailable.'
+            : <>The scheduled merge is outside these results. <QueueRowLookup section={mergeSection} row={selected}/></>}</p>}
+        <Section title="Scheduled merges" headers={['Remediation', 'Status', 'Window opens', 'Window closes']}
+            preserveFocusIn={mergeSection} empty={state || lookup ? 'No scheduled merges match these filters.' : 'No pull request merges scheduled.'}
+            summary={<QueueAppliedFilters group="merge" section={mergeSection} selected={selected}
+                label="Active scheduled merge filters" filters={[
+                    ['merge_state', 'Merge state', { pending: 'Pending', attention: 'Needs attention', closed: 'Closed' }[state]],
+                    ['merge_id', 'Remediation ID', lookup],
+                ]}/>}
+            action={<QueueFilterForm group="merge" anchor={anchor} subject="scheduled merges" omitEmpty>
+                <label class="filter-field">Remediation ID
+                    <QueueSearch name="merge_id" value={lookup} maxLength={24}/>
+                </label>
+                <QueueFilter name="merge_state" title="Merge state" value={state}
+                    options={{ '': 'All merges', pending: 'Pending', attention: 'Needs attention', closed: 'Closed' }}/>
+                <button class="button secondary">Filter merges</button>
+            </QueueFilterForm>}>
+            {rows.map(row => {
+                const rowAnchor = mergeSection + '/' + row.id;
+                return <tr key={row.id} data-queue-row={rowAnchor}>
+                    <th scope="row">
+                        <a id={rowAnchor} class="anywhere" aria-current={row.id === selected ? 'location' : undefined}
+                            href={fromFilteredList('/remediations/' + row.id + '#pull-request', '#' + rowAnchor)}>{row.title}</a>
+                        {row.requested_by && <small>Requested by {row.requested_by}</small>}
+                        {row.base && <small class="anywhere">Scheduled base branch <code>{row.base}</code></small>}
+                        {row.worker_installation && <small>
+                            <a href={workerUrl('jobs', rowAnchor, row.worker_installation)}>Inspect selected worker</a>
+                        </small>}
+                        {canViewAudit && <small>
+                            <a href={'/settings/audit?' + new URLSearchParams({ kind: 'source_publication', target: row.id })}>View merge audit</a>
+                        </small>}
+                    </th>
+                    <td>{mergeLabels[row.status] ?? label(row.status)}
+                        {row.status === 'queued' && row.closes != null && now >= row.closes && <small>Window closed before worker dispatch</small>}
+                        {row.merge_commit && <small class="anywhere">Merge commit <code>{row.merge_commit}</code></small>}
+                        {row.confirmation?.attempts > 0 && <small>Confirmation checks {row.confirmation.attempts}</small>}
+                        {row.confirmation?.next_at != null && <small>Next check <QueueTime value={row.confirmation.next_at}/></small>}
+                        {row.confirmation?.last_result && <small class="anywhere">{row.confirmation.last_result}</small>}
+                        {row.note && <small class="anywhere">{row.note}</small>}
+                    </td>
+                    <td><QueueTime value={row.opens}/></td>
+                    <td>{row.closes == null ? 'No window configured' : <QueueTime value={row.closes}/>}</td>
+                </tr>;
+            })}
+        </Section>
+        <QueuePager page={page} next={next} label="Scheduled merge pages" parameter="merge_page" anchor={anchor} empty={rows.length === 0}/>
+    </section>;
 }
 
 function ReleaseTrackers({ trackers, selected }) {
@@ -751,13 +943,17 @@ function ReleaseTrackers({ trackers, selected }) {
                     <small class="anywhere"><span id={'release-attempt-' + tracker.id}>Attempt <span class="mono">{tracker.id.slice(0, 8)}</span></span>
                         {tracker.advisory && tracker.advisory !== tracker.title && <> · {tracker.advisory}</>}</small>
                 </th>
-                <td><span class={'status ' + (trackerTones[tracker.poll_state] ?? '')}>{trackerLabels[tracker.poll_state]}</span></td>
+                <td><span class={'status ' + (trackerTones[tracker.poll_state] ?? '')}>{trackerLabels[tracker.poll_state]}</span>
+                    {tracker.worker_installation && <small>
+                        <a href={workerUrl('jobs', releaseSection + '/' + tracker.id, tracker.worker_installation)}>Inspect selected worker</a>
+                    </small>}
+                </td>
                 <td class="release-result">{tracker.last_status ? <span class={'status ' + (tracker.last_status === 'blocked' ? 'failed' : tracker.last_status === 'verified' ? 'passed' : '')}>
                     {label(tracker.last_status)}</span> : '—'}
                     {tracker.stage && <small>{tracker.stage}</small>}
                     {tracker.note && <small class="anywhere">{tracker.note}</small>}
                 </td>
-                <td><QueueTime value={tracker.poll_state === 'running' ? null : tracker.next_at}/></td>
+                <td><QueueTime value={['due', 'scheduled'].includes(tracker.poll_state) ? tracker.next_at : null}/></td>
                 <td><QueueTime value={tracker.checked_at}/></td>
             </tr>)}
         </Section>
@@ -765,7 +961,7 @@ function ReleaseTrackers({ trackers, selected }) {
     </section>;
 }
 
-const checkStates = { queued: 'Queued', running: 'Running', passed: 'Passed', failed: 'Failed', complete: 'Complete' };
+const checkStates = { queued: 'Queued', running: 'Running', passed: 'Passed', failed: 'Failed', canceled: 'Canceled', complete: 'Complete' };
 const checkRowId = check => check.id.replace(/^kube-check:/, '');
 
 function ConnectionChecks({ data, selected }) {
@@ -799,7 +995,13 @@ function ConnectionChecks({ data, selected }) {
                     <td>
                         <span class={'status ' + job.outcome}>{checkStates[job.outcome] ?? label(job.status)}</span>
                         {job.diagnostic && <small class="anywhere">{job.diagnostic}</small>}
-                        {job.outcome === 'queued' && <WaitingWorkerLink queue={data.queues.kubernetes_checks ?? data.queues.patches} rowAnchor={rowAnchor} name={target}/>}
+                        <RepositoryReadRevision revision={job.repository_revision}/>
+                        {job.worker_pool && <QueueWorkerPool id={job.worker_pool} pools={data.workerPools}
+                            fallback={job.worker_pool_name} admin={data.nativeInventorySettings} waiting={job.outcome === 'queued'}/>}
+                        {job.worker_installation ? <small>
+                            <a href={workerUrl('jobs', rowAnchor, job.worker_installation)}>Inspect selected worker</a>
+                        </small> : !job.worker_pool && job.outcome === 'queued' &&
+                            <WaitingWorkerLink queue={data.queues.kubernetes_checks ?? data.queues.patches} rowAnchor={rowAnchor} name={target}/>}
                     </td>
                     <td>{job.action === 'repository' ? 'Repository access test' : label(job.action)}</td>
                     <td><QueueTime value={job.checked_at ?? job.queued_at}/></td>
@@ -903,6 +1105,8 @@ function isQueueSnapshot(data) {
         && Array.isArray(data.scanSchedules?.rows) && Number.isInteger(data.scanSchedules.page) && typeof data.scanSchedules.next === 'boolean'
         && typeof data.scanSchedules.search === 'string'
         && (data.scanSchedules.searchId == null || typeof data.scanSchedules.searchId === 'string')
+        && Array.isArray(data.scheduledMerges?.rows) && Number.isInteger(data.scheduledMerges.page)
+        && typeof data.scheduledMerges.next === 'boolean'
         && Array.isArray(data.releaseTrackers?.rows) && Array.isArray(data.releaseTrackers.states)
         && Array.isArray(data.remediationJobs?.rows) && Number.isInteger(data.remediationJobs.page)
         && typeof data.remediationJobs.next === 'boolean' && typeof data.remediationJobs.attempt === 'string'
@@ -942,6 +1146,10 @@ function queueRowStatus(data, key) {
         case remediationSection: {
             const job = data.remediationJobs?.rows.find(item => item.work === id && item.id === nestedId);
             return job && { name: job.title, status: `${jobWork[job.work]} job is ${label(job.state).toLowerCase()}.` };
+        }
+        case mergeSection: {
+            const merge = data.scheduledMerges?.rows.find(item => item.id === id);
+            return merge && { name: merge.title, status: (mergeLabels[merge.status] ?? label(merge.status)) + '.' };
         }
         case releaseSection: {
             const tracker = data.releaseTrackers?.rows.find(item => item.id === id);
@@ -1057,7 +1265,19 @@ function QueueRefreshStatus({ now, pending, loadingResults, warning, shareUrl })
 export function Queue({ data: page, notices }) {
     const resource = useResource('/api/queue', {
         refreshInterval: 10000, validate: isQueueSnapshot, load: loadQueue, preserveDraftOnRefresh: true,
+        refreshOnReconnect: true,
     });
+    const [offline, setOffline] = useState(() => !navigator.onLine);
+    useEffect(() => {
+        const syncOnline = () => setOffline(!navigator.onLine);
+        window.addEventListener('online', syncOnline);
+        window.addEventListener('offline', syncOnline);
+        syncOnline();
+        return () => {
+            window.removeEventListener('online', syncOnline);
+            window.removeEventListener('offline', syncOnline);
+        };
+    }, []);
     const [view, setView] = useState(() => ({ hash: location.hash, search: location.search }));
     const currentView = useRef(view);
     const lastHandledView = useRef(null);
@@ -1133,6 +1353,13 @@ export function Queue({ data: page, notices }) {
     const data = resource.data;
     const { canManageSettings, csrf } = data;
     const { section, row } = queueAnchor(hash);
+    const from = new URLSearchParams(view.search).get('from');
+    const setup = section === inventorySection && row && from?.startsWith('/settings/getting-started?')
+        ? new URL(from, location.origin) : null;
+    const checklistReturn = setup?.pathname === '/settings/getting-started'
+        && setup.searchParams.get('connection') === row
+        && setup.hash === '#' + gettingStartedDiscoverySection + '/' + row
+        ? setup.pathname + setup.search + setup.hash : page.checklistReturn;
     const selected = id => section === id ? row : undefined;
     const atScans = section === scanSection;
     const sections = data.vmPackageJobs ? queueSections : { ...queueSections, [packageSection]: null };
@@ -1156,7 +1383,7 @@ export function Queue({ data: page, notices }) {
             {showingPreviousResults ? loadingResults : announcement.message}
         </div>
         {!atScans && notices}
-        {(canManageSettings || data.nativeInventorySettings) && page.checklistReturn && <a class="back" href={page.checklistReturn}>← Getting started</a>}
+        {(canManageSettings || data.nativeInventorySettings) && checklistReturn && <a class="back" href={checklistReturn}>← Getting started</a>}
         {page.assetScheduleReturn && <a class="back" href={page.assetScheduleReturn}>← Recurring asset scan</a>}
         <SectionNavigation label="Queue sections" sections={sections} current={section} focusAnchor={focusQueueAnchor}>
             {resource.errorCode === 'sign_in_required' && <a class="queue-sign-in" href="/login" target="_blank" rel="noopener"
@@ -1169,6 +1396,7 @@ export function Queue({ data: page, notices }) {
             <QueueRefreshStatus now={data.now} pending={resource.pending} loadingResults={loadingResults} warning={resultsWarning || refreshWarning}
                 shareUrl={sharedQueueUrl(sections[section] && section, row)}/>
         </SectionNavigation>
+        {offline && <p class="notice warning" role="status">Browser offline. Showing the last successful Queue update.</p>}
         {data.inventoryOverdue > 0 && <div class="actions">
             <QueueViewLink class="status awaiting_approval" href={inventoryJobsUrl([...inventoryFilters, 'inventory_connection'], { inventory_state: 'overdue' })}>
                 {data.inventoryOverdue} overdue inventory {data.inventoryOverdue === 1 ? 'job' : 'jobs'}
@@ -1201,12 +1429,16 @@ export function Queue({ data: page, notices }) {
         <WorkerTable {...data} workerReturn={page.workerReturn}/>
         <RemediationJobs jobs={data.remediationJobs} selected={selected(remediationSection)} workerQueue={data.queues.patches}/>
         {data.vmPackageJobs && <VmPackageJobs jobs={data.vmPackageJobs} selected={selected(packageSection)} workerQueue={data.queues.patches}/>}
+        <ScheduledMerges merges={data.scheduledMerges} selected={selected(mergeSection)} now={data.now}
+            canViewAudit={data.nativeInventorySettings}/>
         <ReleaseTrackers trackers={data.releaseTrackers} selected={selected(releaseSection)}/>
         <InventoryJobs data={data} canManageSettings={canManageSettings} selected={selected(inventorySection)}
-            navigation={page}/>
+            navigation={{ ...page, checklistReturn }}/>
         <ConnectionChecks data={data} selected={selected(checkSection)}/>
         <ScheduledScans schedules={data.scanSchedules} connections={data.connectionScans} scheduler={data.scanScheduler}
-            canManageSettings={canManageSettings} csrf={csrf ?? {}} notices={atScans && notices} selected={selected(scanSection)}
+            workerPools={data.workerPools}
+            canManageSettings={canManageSettings} nativeInventorySettings={data.nativeInventorySettings}
+            csrf={csrf ?? {}} notices={atScans && notices} selected={selected(scanSection)}
             workerQueue={data.queues.patches} overviewReturn={page.overviewScanReturn} settingsReturn={canManageSettings ? page.scanSettingsReturn : null}
             now={data.now}/>
     </QueueViewContext.Provider>;

@@ -15,6 +15,28 @@ use serde_json::{Value, json};
 pub type Query = HashMap<String, String>;
 pub type Output = (u16, Value);
 
+pub(crate) const FLEET_EXPOSURE_CSV: &str = "/api/fleet/advisory-impact.csv";
+
+pub(crate) fn fleet_exposure_csv(
+    db: &ReadConnection<'_>,
+    query: &Query,
+) -> ReadResult<axum::response::Response> {
+    use axum::{http::header, response::IntoResponse};
+    let body = fleet::exposure_csv(db, query)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=patchrocket-advisory-impact.csv",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
 pub fn handle(db: &Connection, path: &str, query: &Query, admin: bool) -> Result<Option<Output>> {
     match path {
         "/api/findings/group-page" => findings::group_page(db, query).map(Some),
@@ -279,6 +301,54 @@ fn context<'a>(value: &'a str, paths: &[&str], fragment: impl Fn(&str) -> bool) 
     (paths.contains(&path) && fragment(section)).then_some(value)
 }
 
+fn runtime_observation_predicate(db: &ReadConnection<'_>) -> String {
+    let label = db.json_text("a.data", &["label"]);
+    let passed = db.json_text("a.data", &["passed"]);
+    let status = db.json_text("a.data", &["status"]);
+    let observed_image = db.json_text("a.data", &["observed_image"]);
+    let deployment_uid = db.json_text("a.data", &["deployment_uid"]);
+    format!("((a.kind IN ('check','rollout_check')
+                AND CAST({passed} AS TEXT) IN ('1','true')
+                AND (({label}='Running Docker image' AND COALESCE({observed_image},'')<>'')
+                  OR ({label} IN ('Kubernetes running image','IaC rollout digest') AND COALESCE({deployment_uid},'')<>'')))
+            OR (a.kind='release_tracking' AND {status}='verified'))")
+}
+
+pub(crate) fn verified_runtime_observations(
+    db: &ReadConnection<'_>,
+) -> ReadResult<std::collections::BTreeMap<String, Option<i64>>> {
+    let predicate = runtime_observation_predicate(db);
+    let observations = db.query(
+        &format!("SELECT c.id,c.created_at,a.created_at FROM audit a JOIN changes c ON c.id=a.change_id WHERE {predicate}"),
+        &[],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+    )?;
+    let mut first = std::collections::BTreeMap::new();
+    for (change, created, observed) in observations {
+        let duration = timestamp(&created)
+            .zip(timestamp(&observed))
+            .map(|(created, observed)| observed - created)
+            .filter(|duration| *duration >= 0);
+        let earliest = first.entry(change).or_insert(None);
+        if let Some(duration) = duration {
+            *earliest = Some(earliest.map_or(duration, |previous: i64| previous.min(duration)));
+        }
+    }
+    Ok(first)
+}
+
+pub(crate) fn timestamp(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|time| time.timestamp())
+        .ok()
+        .or_else(|| {
+            ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
+                .iter()
+                .find_map(|format| chrono::NaiveDateTime::parse_from_str(value, format).ok())
+                .map(|time| time.and_utc().timestamp())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,7 +408,7 @@ mod tests {
 
     #[test]
     fn live_policy_and_dashboard_summary_read_existing_records() {
-        let (db, _, _, attempt) = fixture();
+        let (db, image, _, attempt) = fixture();
         let (_, data) = handle(&db, "/api/remediations", &Query::new(), true)
             .unwrap()
             .unwrap();
@@ -355,6 +425,23 @@ mod tests {
         assert_eq!(summary["fixable"], 1);
         assert_eq!(summary["pending"], 1);
         assert_eq!(summary["findings"][0]["details"]["advisory"], "CVE-EXAMPLE");
+        assert_eq!(summary["work"]["approval"][0]["id"], attempt);
+        assert!(summary["work"]["approval"][0]["approval_hold"].is_string());
+        db.execute(
+            "INSERT INTO scan_schedules VALUES (?1, 0, 0, 600, '{\"outcome\":\"failed\",\"attempted_at\":\"2026-01-03T00:00:00+00:00\"}')",
+            [&image],
+        ).unwrap();
+        let work = overview(&db, false).unwrap()["work"].clone();
+        assert_eq!(work["failed_assets"][0]["id"], image);
+        assert_eq!(work["failed_assets"][0]["failed_schedule"], 1);
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.scanned_at','2026-01-04T00:00:00+00:00') WHERE id=?1",
+            [&image],
+        ).unwrap();
+        assert_eq!(
+            overview(&db, false).unwrap()["work"]["failed_assets"],
+            json!([])
+        );
     }
 
     #[test]
@@ -383,6 +470,31 @@ mod tests {
             "INSERT INTO audit VALUES ('1', ?, '2026-01-03', 'check', '{\"label\":\"Check\",\"passed\":true}')",
             [&attempt],
         ).unwrap();
+        for (id, data) in [
+            (
+                "2",
+                json!({"to":"approved","actor":"fixture-approver","private":"hidden"}),
+            ),
+            ("3", json!({"to":"approved"})),
+            ("4", json!({"to":"failed","actor":"fixture-worker"})),
+        ] {
+            db.execute(
+                "INSERT INTO audit VALUES (?, ?, '2026-01-03', 'transition', ?)",
+                params![id, attempt, data.to_string()],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO audit VALUES ('5', ?, '2026-01-03', 'rollout_check', ?)",
+            params![
+                attempt,
+                json!({"passed":false,"context":"east","namespace":"production",
+                "deployment":"keystone","container":"web","deployment_uid":"deployment-id",
+                "ready_pod_uids":["pod-id"],"kubeconfig":"private-config"})
+                .to_string()
+            ],
+        )
+        .unwrap();
         let asset = asset(&db, &image, &Query::new(), true).unwrap().unwrap();
         assert_eq!(asset["finding_count"], 1);
         assert_eq!(asset["findings"][0]["id"], finding_id);
@@ -398,11 +510,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(viewer["patch"].is_null());
+        assert!(viewer["events"][1]["details"].get("actor").is_none());
+        assert!(viewer["events"][4]["details"].get("context").is_none());
+        assert!(
+            viewer["events"][4]["details"]
+                .get("deployment_uid")
+                .is_none()
+        );
+        assert!(
+            viewer["events"][4]["details"]
+                .get("ready_pod_uids")
+                .is_none()
+        );
         let operator = remediation(&db, &attempt, &Query::new(), "operator")
             .unwrap()
             .unwrap();
         assert_eq!(operator["patch"], "fixture patch");
         assert_eq!(operator["events"][0]["details"]["passed"], true);
+        assert_eq!(
+            operator["events"][1]["details"]["actor"],
+            "fixture-approver"
+        );
+        assert!(operator["events"][1]["details"].get("private").is_none());
+        assert_eq!(
+            operator["events"][2]["details"].get("actor"),
+            Some(&Value::Null)
+        );
+        assert!(operator["events"][3]["details"].get("actor").is_none());
+        let scope = &operator["events"][4]["details"];
+        assert_eq!(scope["context"], "east");
+        assert_eq!(scope["namespace"], "production");
+        assert_eq!(scope["deployment"], "keystone");
+        assert_eq!(scope["container"], "web");
+        assert_eq!(scope["deployment_uid"], "deployment-id");
+        assert_eq!(scope["ready_pod_uids"], json!(["pod-id"]));
+        assert!(scope.get("kubeconfig").is_none());
     }
     #[test]
     fn fleet_projects_running_exposure_and_shared_dependency_history() {
@@ -433,5 +575,21 @@ mod tests {
         let (_, report) = handle(&db, "/api/fleet", &query, true).unwrap().unwrap();
         assert_eq!(report["dependency"]["assets"][0]["versions"], json!(["2"]));
         assert_eq!(report["dependency"]["match_count"], 2);
+
+        db.execute(
+            "UPDATE findings SET data = json_set(data, '$.package', ?, '$.type', 'composer') WHERE asset_id = ?",
+            params!["=demo,\"quoted\"", image],
+        )
+        .unwrap();
+        let query = Query::from([("impact_running".into(), "true".into())]);
+        let csv = fleet::exposure_csv(&ReadConnection::Sqlite(&db), &query).unwrap();
+        assert!(csv.contains(",\"'=demo,\"\"quoted\"\"\",\"composer\",\"HIGH\",\"1\","));
+        db.execute(
+            "UPDATE findings SET data = json_remove(data, '$.fixed')",
+            [],
+        )
+        .unwrap();
+        let csv = fleet::exposure_csv(&ReadConnection::Sqlite(&db), &query).unwrap();
+        assert!(csv.ends_with(",\"no\"\r\n"));
     }
 }

@@ -35,6 +35,7 @@ struct Target {
 struct Credentials {
     username: String,
     token: String,
+    ca_certificate: Option<String>,
 }
 
 pub fn validate(target: &str, platform: &str) -> Result<(), &'static str> {
@@ -47,8 +48,12 @@ pub fn scan(db: &Connection, settings: &Value) -> Result<Report, &'static str> {
     let credentials = credentials(db, &target.host, settings)?;
     let timeout = scanner::timeout(db)
         .map_err(|_| "The Trivy timeout is invalid. Check Scanning Settings.")?;
-    scan_with_binary(target, credentials.as_ref(), timeout, Path::new("trivy"))
-        .map_err(|_| "Trivy could not scan and verify the configured registry digest and platform.")
+    scan_with_binary(target, credentials.as_ref(), timeout, Path::new("trivy")).map_err(|error| {
+        scanner::execution_issue(
+            error.as_ref(),
+            "Trivy could not scan and verify the configured registry digest and platform.",
+        )
+    })
 }
 
 pub(crate) fn scan_postgres(
@@ -59,8 +64,12 @@ pub(crate) fn scan_postgres(
     check_repository_postgres(db, &target).map_err(|_| "Supply a registered source repository.")?;
     let credentials = credentials_postgres(db, &target.host, settings)?;
     let timeout = timeout_postgres(db)?;
-    scan_with_binary(target, credentials.as_ref(), timeout, Path::new("trivy"))
-        .map_err(|_| "Trivy could not scan and verify the configured registry digest and platform.")
+    scan_with_binary(target, credentials.as_ref(), timeout, Path::new("trivy")).map_err(|error| {
+        scanner::execution_issue(
+            error.as_ref(),
+            "Trivy could not scan and verify the configured registry digest and platform.",
+        )
+    })
 }
 
 pub(crate) fn timeout_postgres(db: &mut postgres::Client) -> Result<Duration, &'static str> {
@@ -167,21 +176,24 @@ fn verify_release_with(
         tempfile::tempdir().map_err(|_| "Could not create an isolated registry workspace.")?;
     let variables = auth_environment(scratch.path(), host, Some(&credentials))
         .map_err(|_| "Could not prepare isolated registry credentials.")?;
-    let inspect = |reference, field, output| {
-        inspect_release(scratch.path(), &variables, reference, field, output)
-    };
     let tag = format!("{repository}:{revision}");
-    let manifest = inspect(&tag, "{{json .Manifest}}", "manifest.json")?;
-    let (root, digest) = release_manifest(&manifest, platform)?;
-    let image = format!("{repository}@{digest}");
-    let config = inspect(&image, "{{json .Image}}", "config.json")?;
-    verify_release_config(&config, platform, revision)?;
-    let digests = if root == digest {
-        json!([root])
-    } else {
-        json!([root, digest])
-    };
-    let artifact = json!({"image":image,"tag":tag,"digests":digests});
+    let resolved = resolve_tag(
+        scratch.path(),
+        &variables,
+        &tag,
+        repository,
+        platform,
+        "manifest.json",
+    )?;
+    confirm_tag_revision(
+        scratch.path(),
+        &variables,
+        &resolved.image,
+        platform,
+        revision,
+        "config.json",
+    )?;
+    let artifact = resolved.evidence(&tag);
     if previous.is_object()
         && ["image", "tag", "digests"]
             .iter()
@@ -195,21 +207,210 @@ fn verify_release_with(
         return Ok(artifact);
     }
 
-    let target = configured_target(&json!({"target":image,"platform":platform}))?;
+    let target = configured_target(&json!({"target":resolved.image,"platform":platform}))?;
     let timeout = timeout()?;
     let raw = scanner::remote_image_raw(
         Path::new("trivy"),
         scratch.path(),
-        &image,
+        &resolved.image,
         platform,
         timeout,
         &variables,
     )
-    .map_err(|_| "Trivy could not rescan the release artifact.")?;
+    .map_err(|error| {
+        scanner::execution_issue(
+            error.as_ref(),
+            "Trivy could not rescan the release artifact.",
+        )
+    })?;
     verify_identity(&target, &raw)
         .map_err(|_| "Trivy did not confirm the release digest and platform.")?;
     verify_release_scan(change, &raw)?;
     Ok(artifact)
+}
+
+pub(crate) fn recheck_commit_tag(
+    db: &Connection,
+    approved_tag: &str,
+    platform: &str,
+    recorded: &Value,
+) -> Result<(), &'static str> {
+    recheck_commit_tag_with(approved_tag, platform, recorded, |host| {
+        credentials(db, host, &Value::Null)
+    })
+}
+
+pub(crate) fn recheck_commit_tag_postgres(
+    db: &mut postgres::Client,
+    approved_tag: &str,
+    platform: &str,
+    recorded: &Value,
+) -> Result<(), &'static str> {
+    recheck_commit_tag_with(approved_tag, platform, recorded, |host| {
+        credentials_postgres(db, host, &Value::Null)
+    })
+}
+
+fn recheck_commit_tag_with(
+    approved_tag: &str,
+    platform: &str,
+    recorded: &Value,
+    credential: impl FnOnce(&str) -> Result<Option<Credentials>, &'static str>,
+) -> Result<(), &'static str> {
+    let incomplete = "The approved commit tag has incomplete registry evidence. Prepare and approve the patch again.";
+    let (repository, revision) =
+        crate::iac_preparation::commit_tag(approved_tag).ok_or(incomplete)?;
+    let image = recorded["image"].as_str().ok_or(incomplete)?;
+    let host = parse_target(image, platform)?;
+    if recorded["tag"] != approved_tag
+        || image.split_once('@').map(|(repo, _)| repo) != Some(repository)
+    {
+        return Err(incomplete);
+    }
+    let credentials = credential(host)?;
+    let scratch =
+        tempfile::tempdir().map_err(|_| "Could not create an isolated registry workspace.")?;
+    let variables = auth_environment(scratch.path(), host, credentials.as_ref())
+        .map_err(|_| "Could not prepare isolated registry credentials.")?;
+    let artifact = resolve_tag(
+        scratch.path(),
+        &variables,
+        approved_tag,
+        repository,
+        platform,
+        "approved-manifest.json",
+    )?;
+    let resolved = artifact.evidence(approved_tag);
+    if resolved["image"] != image || resolved["digests"] != recorded["digests"] {
+        return Err(
+            "The approved image tag changed registry digests. Prepare and approve the patch again.",
+        );
+    }
+    confirm_tag_revision(
+        scratch.path(),
+        &variables,
+        image,
+        platform,
+        revision,
+        "approved-config.json",
+    )
+}
+
+pub(crate) fn assess_commit_tags(
+    db: &Connection,
+    observed: &str,
+    baseline: &str,
+    candidate: &str,
+    platform: &str,
+    finding: &Value,
+) -> Result<Value, &'static str> {
+    assess_commit_tags_with(
+        observed,
+        baseline,
+        candidate,
+        platform,
+        finding,
+        |host| credentials(db, host, &Value::Null),
+        || scanner::timeout(db).map_err(|_| "Check the Trivy timeout in Scanning Settings."),
+    )
+}
+
+pub(crate) fn assess_commit_tags_postgres(
+    db: &mut postgres::Client,
+    observed: &str,
+    baseline: &str,
+    candidate: &str,
+    platform: &str,
+    finding: &Value,
+) -> Result<Value, &'static str> {
+    let db = std::cell::RefCell::new(db);
+    assess_commit_tags_with(
+        observed,
+        baseline,
+        candidate,
+        platform,
+        finding,
+        |host| credentials_postgres(&mut db.borrow_mut(), host, &Value::Null),
+        || timeout_postgres(&mut db.borrow_mut()),
+    )
+}
+
+fn assess_commit_tags_with(
+    observed: &str,
+    baseline: &str,
+    candidate: &str,
+    platform: &str,
+    finding: &Value,
+    credential: impl FnOnce(&str) -> Result<Option<Credentials>, &'static str>,
+    timeout: impl FnOnce() -> Result<Duration, &'static str>,
+) -> Result<Value, &'static str> {
+    let host = parse_target(observed, platform)?;
+    let (repository, observed_digest) = observed.split_once('@').ok_or(INVALID_TARGET)?;
+    let (_, baseline_revision) = crate::iac_preparation::commit_tag(baseline)
+        .filter(|(source, _)| *source == repository)
+        .ok_or("Supply the baseline commit tag from the observed image repository.")?;
+    let (_, candidate_revision) = crate::iac_preparation::commit_tag(candidate)
+        .filter(|(source, revision)| *source == repository && *revision != baseline_revision)
+        .ok_or("Supply a different commit tag from the observed image repository.")?;
+    let credentials = credential(host)?;
+    let scratch =
+        tempfile::tempdir().map_err(|_| "Could not create an isolated registry workspace.")?;
+    let variables = auth_environment(scratch.path(), host, credentials.as_ref())
+        .map_err(|_| "Could not prepare isolated registry credentials.")?;
+    let baseline_artifact = resolve_tag(
+        scratch.path(),
+        &variables,
+        baseline,
+        repository,
+        platform,
+        "baseline-manifest.json",
+    )?;
+    if baseline_artifact.root_digest != observed_digest
+        && baseline_artifact.platform_digest != observed_digest
+    {
+        return Err("The baseline tag does not resolve to the observed runtime image digest.");
+    }
+    confirm_tag_revision(
+        scratch.path(),
+        &variables,
+        &baseline_artifact.image,
+        platform,
+        baseline_revision,
+        "baseline-config.json",
+    )?;
+    let candidate_artifact = resolve_tag(
+        scratch.path(),
+        &variables,
+        candidate,
+        repository,
+        platform,
+        "candidate-manifest.json",
+    )?;
+    if candidate_artifact.platform_digest == baseline_artifact.platform_digest {
+        return Err("The replacement resolved to the platform digest already running.");
+    }
+    confirm_tag_revision(
+        scratch.path(),
+        &variables,
+        &candidate_artifact.image,
+        platform,
+        candidate_revision,
+        "candidate-config.json",
+    )?;
+    scan_upstream_artifact(
+        scratch.path(),
+        &variables,
+        &candidate_artifact.image,
+        platform,
+        finding,
+        timeout()?,
+    )?;
+    let mut baseline_evidence = baseline_artifact.evidence(baseline);
+    baseline_evidence["observed_image"] = json!(observed);
+    let mut proof = candidate_artifact.evidence(candidate);
+    proof["baseline"] = baseline_evidence;
+    proof["advisories"] = json!([finding["advisory"]]);
+    Ok(proof)
 }
 
 pub(crate) fn assess_upstream(
@@ -276,25 +477,96 @@ fn assess_upstream_with(
         );
     }
     let image = format!("{repository}@{digest}");
+    scan_upstream_artifact(
+        scratch.path(),
+        &variables,
+        &image,
+        platform,
+        finding,
+        timeout()?,
+    )?;
+    let artifact = ResolvedArtifact {
+        image,
+        root_digest: root.into(),
+        platform_digest: digest.into(),
+    };
+    let mut proof = artifact.evidence(pin);
+    proof["advisories"] = json!([finding["advisory"]]);
+    Ok(proof)
+}
+
+fn scan_upstream_artifact(
+    scratch: &Path,
+    variables: &[(&str, OsString)],
+    image: &str,
+    platform: &str,
+    finding: &Value,
+    timeout: Duration,
+) -> Result<(), &'static str> {
     let target = configured_target(&json!({"target":image,"platform":platform}))?;
     let raw = scanner::remote_image_raw(
         Path::new("trivy"),
-        scratch.path(),
-        &image,
+        scratch,
+        image,
         platform,
-        timeout()?,
-        &variables,
+        timeout,
+        variables,
     )
-    .map_err(|_| "Trivy could not scan the pinned upstream image.")?;
+    .map_err(|error| {
+        scanner::execution_issue(
+            error.as_ref(),
+            "Trivy could not scan the pinned upstream image.",
+        )
+    })?;
     verify_identity(&target, &raw)
         .map_err(|_| "Trivy did not confirm the upstream digest and platform.")?;
-    verify_upstream_scan(&raw, finding)?;
-    let digests = if root == digest {
-        json!([root])
-    } else {
-        json!([root, digest])
-    };
-    Ok(json!({"image":image,"tag":pin,"digests":digests,"advisories":[finding["advisory"]]}))
+    verify_upstream_scan(&raw, finding)
+}
+
+struct ResolvedArtifact {
+    image: String,
+    root_digest: String,
+    platform_digest: String,
+}
+
+impl ResolvedArtifact {
+    fn evidence(&self, tag: &str) -> Value {
+        let digests = if self.root_digest == self.platform_digest {
+            json!([self.root_digest])
+        } else {
+            json!([self.root_digest, self.platform_digest])
+        };
+        json!({"image":self.image,"tag":tag,"digests":digests})
+    }
+}
+
+fn resolve_tag(
+    scratch: &Path,
+    variables: &[(&str, OsString)],
+    tag: &str,
+    repository: &str,
+    platform: &str,
+    output: &str,
+) -> Result<ResolvedArtifact, &'static str> {
+    let manifest = inspect_release(scratch, variables, tag, "{{json .Manifest}}", output)?;
+    let (root, digest) = release_manifest(&manifest, platform)?;
+    Ok(ResolvedArtifact {
+        image: format!("{repository}@{digest}"),
+        root_digest: root.into(),
+        platform_digest: digest.into(),
+    })
+}
+
+fn confirm_tag_revision(
+    scratch: &Path,
+    variables: &[(&str, OsString)],
+    image: &str,
+    platform: &str,
+    revision: &str,
+    output: &str,
+) -> Result<(), &'static str> {
+    let config = inspect_release(scratch, variables, image, "{{json .Image}}", output)?;
+    verify_release_config(&config, platform, revision)
 }
 
 fn verify_upstream_scan(raw: &Value, finding: &Value) -> Result<(), &'static str> {
@@ -354,7 +626,16 @@ fn inspect_release(
         Duration::from_secs(45),
         variables,
     )
-    .map_err(|_| "Could not inspect the tracked artifact. Check Docker Buildx, registry credentials, and the image reference.")?;
+    .map_err(|error| match error.downcast_ref::<scanner::ExecutionFailure>() {
+        Some(scanner::ExecutionFailure::Start(kind)) => crate::deployment::docker_start_issue(
+            *kind,
+            "Docker CLI could not start on the worker.",
+        ),
+        Some(scanner::ExecutionFailure::Timeout) => {
+            "Docker Buildx timed out while inspecting the tracked artifact. Check registry connectivity."
+        }
+        None => "Could not inspect the tracked artifact. Check Docker Buildx, registry credentials, and the image reference.",
+    })?;
     let reader =
         fs::File::open(path).map_err(|_| "Could not read the registry inspection result.")?;
     serde_json::from_reader(reader)
@@ -660,7 +941,35 @@ fn exact_credentials(host: &str, data: &Value) -> Result<Credentials, &'static s
     Ok(Credentials {
         username: username.to_owned(),
         token: token.to_owned(),
+        ca_certificate: registry_ca(data)?.map(str::to_owned),
     })
+}
+
+pub(crate) fn registry_ca(bundle: &Value) -> Result<Option<&str>, &'static str> {
+    let Some(value) = bundle
+        .get("ca_certificate")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    let invalid = "Supply a PEM-encoded CA certificate or CA bundle for the registry.";
+    let pem = value
+        .as_str()
+        .filter(|pem| pem.len() <= 65536)
+        .ok_or(invalid)?;
+    let certificates =
+        reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(|_| invalid)?;
+    if certificates.is_empty() {
+        return Err(invalid);
+    }
+    let mut verifier = reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false);
+    for certificate in certificates {
+        verifier = verifier.add_root_certificate(certificate);
+    }
+    verifier.build().map_err(|_| invalid)?;
+    Ok(Some(pem))
 }
 
 pub(crate) fn validate_credentials(host: &str, data: &Value) -> Result<(), &'static str> {
@@ -709,6 +1018,20 @@ fn auth_environment(
     let config = match credentials {
         None => json!({"auths":{}}),
         Some(credentials) => {
+            if let Some(pem) = &credentials.ca_certificate {
+                let cert_dir = scratch.join("registry-ca");
+                fs::create_dir(&cert_dir)?;
+                fs::write(cert_dir.join("ca.pem"), pem)?;
+                // Both Trivy and the Buildx CLI plugin use Go's system root pool.
+                // Extend its existing directory lookup only for this operation.
+                let inherited = std::env::var_os("SSL_CERT_DIR")
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "/etc/ssl/certs:/etc/pki/tls/certs".into());
+                let directories = std::env::join_paths(
+                    std::env::split_paths(&inherited).chain(std::iter::once(cert_dir)),
+                )?;
+                variables.push(("SSL_CERT_DIR", directories));
+            }
             let server = if matches!(host, "docker.io" | "index.docker.io") {
                 "https://index.docker.io/v1/"
             } else {
@@ -1026,6 +1349,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commit_tag_recheck_rejects_mismatched_evidence_before_resolving_credentials() {
+        let tag = format!("registry.example/team/app:{}", "a".repeat(40));
+        let wrong_tag = format!("registry.example/team/app:{}", "b".repeat(40));
+        let wrong_image = format!("other.example/team/app@sha256:{}", "c".repeat(64));
+        for evidence in [
+            json!({"tag":wrong_tag,"image":reference()}),
+            json!({"tag":tag,"image":wrong_image}),
+        ] {
+            let result = recheck_commit_tag_with(&tag, "linux/amd64", &evidence, |_| {
+                panic!("Invalid approval evidence must not resolve credentials.")
+            });
+            assert!(result.unwrap_err().contains("incomplete registry evidence"));
+        }
+    }
+
+    #[test]
+    fn commit_tags_hold_cross_repository_or_unchanged_pins_before_registry_access() {
+        let observed = reference();
+        let revision = "a".repeat(40);
+        let baseline = format!("registry.example/team/app:{revision}");
+        let other = format!("other.example/team/app:{}", "b".repeat(40));
+        for (old, new, expected) in [
+            (
+                other.as_str(),
+                baseline.as_str(),
+                "Supply the baseline commit tag from the observed image repository.",
+            ),
+            (
+                baseline.as_str(),
+                other.as_str(),
+                "Supply a different commit tag from the observed image repository.",
+            ),
+            (
+                baseline.as_str(),
+                baseline.as_str(),
+                "Supply a different commit tag from the observed image repository.",
+            ),
+        ] {
+            assert_eq!(
+                assess_commit_tags_with(
+                    &observed,
+                    old,
+                    new,
+                    "linux/amd64",
+                    &Value::Null,
+                    |_| panic!("Invalid tag pairs must not resolve credentials."),
+                    || panic!("Invalid tag pairs must not inspect scanner settings."),
+                ),
+                Err(expected),
+            );
+        }
+    }
+
+    #[test]
     fn release_requires_one_matching_manifest_exact_revision_and_clean_scan() {
         let root = format!("sha256:{}", "a".repeat(64));
         let digest = format!("sha256:{}", "b".repeat(64));
@@ -1149,6 +1526,25 @@ mod tests {
         assert!(result.status.success());
         let returned: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(returned["Secret"], "only-current-host");
+    }
+
+    #[test]
+    fn validates_optional_registry_ca_before_using_the_credential() {
+        let host = "registry.example:5443";
+        let mut bundle = json!({"host":host,"username":"fixture","token":"only-current-host"});
+        assert!(validate_credentials(host, &bundle).is_ok());
+        for invalid in [
+            json!(1),
+            json!("not a certificate"),
+            json!("-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----"),
+            json!("x".repeat(65_537)),
+        ] {
+            bundle["ca_certificate"] = invalid;
+            assert_eq!(
+                validate_credentials(host, &bundle),
+                Err("Supply a PEM-encoded CA certificate or CA bundle for the registry.")
+            );
+        }
     }
 
     #[test]

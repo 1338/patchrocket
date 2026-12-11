@@ -31,6 +31,15 @@ pub(crate) struct Form {
     port: String,
 }
 
+impl Form {
+    pub(crate) fn destination(&self) -> &'static str {
+        match self.action.as_str() {
+            "save-jenkins" | "remove-jenkins" => "/settings/delivery-discovery#jenkins-credentials",
+            _ => super::PATH,
+        }
+    }
+}
+
 pub(super) fn dashboard(db: &mut Client, reports: Vec<Value>) -> Result<Value, Error> {
     let cluster_settings = cluster_settings::data_postgres(db, None)?;
     dashboard_data(
@@ -53,6 +62,32 @@ fn dashboard_data(
     cluster_settings: Value,
 ) -> Result<Value, Error> {
     let cloud = super::cloud::settings(db)?;
+    let workers = crate::queue::active_inventory_workers(db, crate::worker::now())?;
+    let cloud_tools = ["aws", "az", "gcloud"]
+        .map(|tool| {
+            let reported = |available| {
+                workers
+                    .iter()
+                    .any(|worker| worker["tools"][tool] == available)
+            };
+            let state = match (reported(true), reported(false)) {
+                _ if workers.is_empty() => "no_workers",
+                (true, true) => "mixed",
+                (false, true) if workers.iter().all(|worker| worker["tools"][tool] == false) => {
+                    "missing"
+                }
+                _ if workers
+                    .iter()
+                    .any(|worker| !worker["tools"][tool].is_boolean()) =>
+                {
+                    "unreported"
+                }
+                _ => "available",
+            };
+            (tool, state)
+        })
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
     let jenkins = jenkins_settings::dashboard(db)?;
     let bindings = db.query(
         "SELECT data FROM operator_settings WHERE id LIKE 'delivery-binding:%'",
@@ -75,15 +110,25 @@ fn dashboard_data(
         .collect();
     Ok(
         json!({"reports":reports,"jenkins":jenkins,"clusters":clusters,
-        "cloud":cloud}),
+        "cloud":cloud,"cloud_tools":cloud_tools}),
     )
 }
 
-pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result<(), Error> {
+pub(crate) fn save_sqlite(
+    tx: &rusqlite::Transaction<'_>,
+    form: &Form,
+    actor: &str,
+) -> Result<(), Error> {
     let reference = form.reference.trim();
     let endpoint = form.endpoint.trim();
     if matches!(form.action.as_str(), "save-jenkins" | "remove-jenkins") {
-        jenkins_settings::update_sqlite(tx, endpoint, reference, form.action == "remove-jenkins")?;
+        jenkins_settings::update_sqlite(
+            tx,
+            endpoint,
+            reference,
+            form.action == "remove-jenkins",
+            actor,
+        )?;
         return Ok(());
     }
     if form.action != "adopt" || !crate::server::asset_id(&form.candidate) {
@@ -106,11 +151,11 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
     let item: Value = serde_json::from_str(&current)?;
     let (target, cluster) = match item["kind"].as_str() {
         Some("jenkins") => (
-            jenkins_settings::update_sqlite(tx, endpoint, reference, false)?,
+            jenkins_settings::update_sqlite(tx, endpoint, reference, false, actor)?,
             None,
         ),
         Some("harbor" | "registry") => {
-            registry_settings::update_credential_sqlite(tx, endpoint, reference, false)?;
+            registry_settings::update_credential_sqlite(tx, endpoint, reference, false, actor)?;
             (endpoint.to_owned(), None)
         }
         Some("argocd") => {
@@ -132,7 +177,7 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
     Ok(())
 }
 
-pub(crate) fn save(tx: &mut Transaction<'_>, form: &Form) -> Result<(), Error> {
+pub(crate) fn save(tx: &mut Transaction<'_>, form: &Form, actor: &str) -> Result<(), Error> {
     let reference = form.reference.trim();
     let endpoint = form.endpoint.trim();
     if matches!(form.action.as_str(), "save-jenkins" | "remove-jenkins") {
@@ -141,6 +186,7 @@ pub(crate) fn save(tx: &mut Transaction<'_>, form: &Form) -> Result<(), Error> {
             endpoint,
             reference,
             form.action == "remove-jenkins",
+            actor,
         )?;
         return Ok(());
     }
@@ -159,11 +205,11 @@ pub(crate) fn save(tx: &mut Transaction<'_>, form: &Form) -> Result<(), Error> {
     let item = record(row)?;
     let (target, cluster) = match item["kind"].as_str() {
         Some("jenkins") => (
-            jenkins_settings::update_postgres(tx, endpoint, reference, false)?,
+            jenkins_settings::update_postgres(tx, endpoint, reference, false, actor)?,
             None,
         ),
         Some("harbor" | "registry") => {
-            registry_settings::update_credential(tx, endpoint, reference, false)?;
+            registry_settings::update_credential(tx, endpoint, reference, false, actor)?;
             (endpoint.to_owned(), None)
         }
         Some("argocd") => {
@@ -301,6 +347,10 @@ fn infrastructure(
         platform: None,
         interval: None,
         host_asset: None,
+        inventory_worker: None,
+        worker_pool: None,
+        scheduled_worker_pool: None,
+        rollout_worker_pool: None,
         id: String::new(),
         name,
         target: target.into(),
@@ -403,6 +453,10 @@ fn argo_form(
         platform: None,
         interval: None,
         host_asset: None,
+        inventory_worker: None,
+        worker_pool: None,
+        scheduled_worker_pool: None,
+        rollout_worker_pool: None,
         id: id.into(),
         name: name.to_owned(),
         target: data["target"].as_str().unwrap_or_default().into(),

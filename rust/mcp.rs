@@ -478,12 +478,61 @@ fn remediation(db: &Connection<'_>, id: &str) -> ToolResult {
             ))
         })?
         .ok_or(ToolError("The remediation does not exist."))?;
-    let mut timeline = db.query("SELECT id, kind, created_at, data FROM audit WHERE change_id = ?1 ORDER BY id DESC LIMIT 40", &[&id], |row| {
-        Ok(merge(json!({"id": row.get::<_, String>(0)?, "kind": row.get::<_, String>(1)?, "created_at": row.get::<_, String>(2)?}),
-            fields(&decode(row, 3)?, &[
-                "to", "note", "label", "passed", "round", "status", "url", "confirmed", "image",
-                "ready", "expected", "unexpected", "issues", "patch_sha256",
-            ])))
+    let mut timeline = db.query("SELECT id, kind, created_at, data FROM audit WHERE change_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 40", &[&id], |row| {
+        let kind: String = row.get(1)?;
+        let evidence = decode(row, 3)?;
+        let mut detail = fields(&evidence, &[
+            "to", "note", "label", "passed", "round", "status", "url", "confirmed", "image",
+            "ready", "expected", "unexpected", "issues", "patch_sha256",
+        ]);
+        if kind == "check" && crate::operational_audit::is_docker_rollout_check(&evidence) {
+            detail.extend(fields(&evidence, &["expected_image", "observed_image", "container_id", "health", "actor"]));
+        }
+        let kubernetes_observation = kind == "rollout_check"
+            || (kind == "check" && evidence["label"] == "Kubernetes running image");
+        if kubernetes_observation || matches!(kind.as_str(),
+            "rollout_unavailable" | crate::kubernetes::SCOPE_REJECTED |
+            crate::kubernetes::STAGED_TARGET_AUTHORIZED | crate::kubernetes::STAGED_TARGET_REVOKED
+        ) {
+            detail.extend(fields(&evidence, &[
+                "connection", "connection_name", "context", "namespace", "deployment", "container", "actor",
+            ]));
+        }
+        if kubernetes_observation {
+            detail.extend(fields(&evidence, &[
+                "declared_image", "deployment_uid", "generation", "resource_version", "ready_pod_uids",
+            ]));
+        }
+        if kind == "transition" && matches!(evidence["to"].as_str(), Some("approved" | "rolling_back" | "rolled_back")) {
+            detail.extend(fields(&evidence, &["actor"]));
+        }
+        if kind == "proposal" {
+            detail.extend(fields(&evidence, &["provider", "model"]));
+        }
+        match kind.as_str() {
+            "release_tracking" => {
+                detail.extend(fields(&evidence, &["request", "actor"]));
+                if evidence["status"] == "verified" {
+                    detail.extend(fields(&evidence, &["build_revision", "build_number", "connection", "connection_name",
+                        "context", "namespace", "deployment", "container", "application", "application_namespace",
+                        "deployment_uid", "generation", "infrastructure_revision", "infrastructure_manifest"]));
+                }
+            }
+            crate::release_poll::REQUEST_EVENT => {
+                detail.extend(fields(&evidence, &["request", "action", "actor"]));
+            }
+            "export" | "publication_base_held" => {
+                detail.extend(fields(&evidence, &["provider", "repository", "base", "base_revision", "head", "actor"]));
+            }
+            "merge" => {
+                detail.extend(fields(&evidence, &["head", "actor"]));
+                if evidence["confirmed"] == true {
+                    detail.extend(fields(&evidence, &["merge_commit"]));
+                }
+            }
+            _ => {}
+        }
+        Ok(merge(json!({"id": row.get::<_, String>(0)?, "kind": kind, "created_at": row.get::<_, String>(2)?}), detail))
     })?;
     timeline.reverse();
 
@@ -622,6 +671,7 @@ fn connection_row(row: &Row<'_>) -> ToolResult {
             &[
                 "role",
                 "subdirectory",
+                "branch",
                 "infra_context",
                 "platform",
                 "argo_namespace",
@@ -915,6 +965,128 @@ mod tests {
         for secret in ["user:pass", "manager:secret", "token=hidden"] {
             assert!(!text.contains(secret));
         }
+    }
+
+    #[test]
+    fn remediation_exposes_kubernetes_scope_and_observations_without_raw_audit_data() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        let id = "a".repeat(24);
+        db.execute(
+            "INSERT INTO changes VALUES (?1, '', '', 'approved', '', 'iac-image', '{}')",
+            [&id],
+        )
+        .unwrap();
+        let mut observation = json!({
+            "connection":"cluster-id", "connection_name":"Staging", "context":"staging",
+            "namespace":"shop", "deployment":"web", "container":"app", "actor":"Operator",
+            "image":"web@sha256:expected", "declared_image":"web:v2", "passed":true,
+            "ready":2, "expected":2, "deployment_uid":"deployment-uid", "generation":3,
+            "resource_version":"42", "ready_pod_uids":["pod-1","pod-2"],
+            "log":"hidden log", "connection_revision":"hidden revision", "kubeconfig":"hidden config",
+        });
+        for (event, kind, label) in [
+            ("1", "rollout_check", "IaC rollout digest"),
+            ("2", "check", "Kubernetes running image"),
+            ("3", crate::kubernetes::SCOPE_REJECTED, ""),
+            ("4", crate::kubernetes::STAGED_TARGET_AUTHORIZED, ""),
+            ("5", "check", "Unrelated check"),
+            ("6", "rollout_unavailable", ""),
+            ("7", crate::kubernetes::STAGED_TARGET_REVOKED, ""),
+        ] {
+            observation["label"] = json!(label);
+            db.execute(
+                "INSERT INTO audit (id, change_id, kind, created_at, data) VALUES (?1, ?2, ?3, 'now', ?4)",
+                params![event, id, kind, observation.to_string()],
+            )
+            .unwrap();
+        }
+        let result = remediation(&Connection::Sqlite(&db), &id).unwrap();
+        let timeline = result["timeline"].as_array().unwrap();
+        for event in &timeline[..2] {
+            assert_eq!(event["connection"], "cluster-id");
+            assert_eq!(event["namespace"], "shop");
+            assert_eq!(event["deployment"], "web");
+            assert_eq!(event["container"], "app");
+            assert_eq!(event["actor"], "Operator");
+            assert_eq!(event["image"], "web@sha256:expected");
+            assert_eq!(event["deployment_uid"], "deployment-uid");
+            assert_eq!(event["ready_pod_uids"], json!(["pod-1", "pod-2"]));
+        }
+        for index in [2, 3, 5, 6] {
+            assert_eq!(timeline[index]["connection_name"], "Staging");
+            assert!(timeline[index].get("ready_pod_uids").is_none());
+        }
+        assert!(timeline[4].get("connection").is_none());
+        assert!(!result.to_string().contains("hidden"));
+    }
+
+    #[test]
+    fn remediation_tracks_verified_release_and_publication_evidence_over_stdio() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        let id = "a".repeat(24);
+        db.execute(
+            "INSERT INTO changes VALUES (?1, '', '', 'approved', '', 'composer', '{}')",
+            [&id],
+        )
+        .unwrap();
+        let commit = "b".repeat(40);
+        let evidence = json!({
+            "status":"verified","build_revision":commit,"build_number":8,"image":"registry.example/app@sha256:fixture",
+            "ready":2,"expected":2,"request":"request-id","actor":"operator","action":"check",
+            "repository":"team/deploy","provider":"bitbucket","base":"production","base_revision":commit,
+            "head":commit,"confirmed":true,"merge_commit":commit,"credential":"hidden reference","log":"hidden log",
+        });
+        for (index, kind) in [
+            "export",
+            "merge",
+            crate::release_poll::REQUEST_EVENT,
+            "release_tracking",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.execute(
+                "INSERT INTO audit (id, change_id, kind, created_at, data) VALUES (?1, ?2, ?3, 'now', ?4)",
+                params![index.to_string(), id, kind, evidence.to_string()],
+            ).unwrap();
+        }
+        let input = format!(
+            "{}\n{}\n",
+            json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"remediation_get","arguments":{"change_id":id}}
+            })
+        );
+        let mut output = Vec::new();
+        run(
+            &Connection::Sqlite(&db),
+            None,
+            input.as_bytes(),
+            &mut output,
+        )
+        .unwrap();
+        let response: Value = serde_json::from_str(
+            std::str::from_utf8(&output)
+                .unwrap()
+                .lines()
+                .nth(1)
+                .unwrap(),
+        )
+        .unwrap();
+        let result = &response["result"]["structuredContent"];
+        let timeline = result["timeline"]
+            .as_array()
+            .expect("sent a remediation timeline");
+        assert_eq!(timeline[0]["base_revision"], commit);
+        assert_eq!(timeline[1]["merge_commit"], commit);
+        assert_eq!(timeline[2]["request"], timeline[3]["request"]);
+        assert_eq!(timeline[3]["build_revision"], commit);
+        assert_eq!(timeline[3]["build_number"], 8);
+        assert_eq!(timeline[3]["ready"], 2);
+        assert!(!result.to_string().contains("hidden"));
     }
 
     #[test]

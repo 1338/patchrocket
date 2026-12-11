@@ -8,7 +8,7 @@ usage() {
 Usage
   bin/check [all]
   bin/check rust
-  bin/check browser-rust [Playwright options]
+  bin/check browser-rust [--browser NAME] [Playwright options]
   bin/check browser [--postgres | --sqlite] [--replay | --replay-test ID] [Playwright options]
   bin/check browser [--postgres | --sqlite] --failure-history [--search TEXT] [--page N]
 
@@ -16,6 +16,8 @@ Usage
   rust       Check Rust formatting, run Rust tests, and run Clippy.
   browser    Run or replay Preact browser checks against a disposable Rust server.
   browser-rust  Run the Preact browser checks on both Rust databases.
+  --browser NAME
+              Select chromium, firefox, webkit, or all for native browser tests.
   --postgres  Run browser tests with disposable PostgreSQL fixtures.
   --sqlite    Use SQLite fixtures even when the replay record specifies PostgreSQL.
   --replay    Save browser traces and fixture logs in a fresh results directory.
@@ -321,7 +323,65 @@ check_rust() {
 }
 
 check_browser_rust() {
-    node_modules/.bin/playwright test --config playwright.native.config.js "$@"
+    browser_argument=false
+    playwright_operands=false
+    for option in "$@"; do
+        shift
+        if [ "$playwright_operands" = true ]; then
+            set -- "$@" "$option"
+        elif [ "$browser_argument" = true ]; then
+            case "$option" in ''|-*) fail 'Supply a browser for --browser.' ;; esac
+            export PATCHROCKET_BROWSER_OVERRIDE="$option"
+            browser_argument=false
+        else
+            case "$option" in
+                --browser) browser_argument=true ;;
+                --browser=) fail 'Supply a browser for --browser.' ;;
+                --browser=*) export PATCHROCKET_BROWSER_OVERRIDE="${option#*=}" ;;
+                --) playwright_operands=true; set -- "$@" "$option" ;;
+                *) set -- "$@" "$option" ;;
+            esac
+        fi
+    done
+    if [ "$browser_argument" = true ]; then fail 'Supply a browser for --browser.'; fi
+
+    custom_record=false
+    replay_failed=false
+    list_tests=false
+    for option in "$@"; do
+        case "$option" in
+            --output|--output=*|--help|-h)
+                node_modules/.bin/playwright test --config playwright.native.config.js "$@"
+                return
+                ;;
+            --last-failed-file|--last-failed-file=*) custom_record=true ;;
+            --last-failed) replay_failed=true ;;
+            --list) list_tests=true ;;
+        esac
+    done
+    results_root=node_modules/.cache/patchrocket-playwright/native-runs
+    mkdir -p "$results_root"
+    run_dir=$(mktemp -d "$results_root/run.XXXXXXXX")
+    printf 'Browser results: %s\n' "$run_dir"
+    if [ "$custom_record" = true ] || [ -n "${PLAYWRIGHT_LAST_RUN_OUTPUT_FILE:-}" ]; then
+        PATCHROCKET_BROWSER_RECORD_DIR="$run_dir" \
+            node_modules/.bin/playwright test --config playwright.native.config.js --output "$run_dir" "$@"
+        return
+    fi
+
+    latest_record_path=$results_root/.last-run.json
+    run_record=$run_dir/.last-run.json
+    if [ "$replay_failed" = true ] && [ -f "$latest_record_path" ]; then
+        cp "$latest_record_path" "$run_record"
+    fi
+    run_status=0
+    PATCHROCKET_BROWSER_RECORD_DIR="$run_dir" \
+        node_modules/.bin/playwright test --config playwright.native.config.js --output "$run_dir" \
+        --last-failed-file "$run_record" "$@" || run_status=$?
+    if [ "$list_tests" = false ] && [ -f "$run_record" ]; then
+        publish_browser_record "$run_record" "$latest_record_path"
+    fi
+    return "$run_status"
 }
 
 suite=all

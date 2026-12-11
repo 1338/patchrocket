@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+manifest=${1:?Supply the quickstart Compose manifest.}
+previous_manifest=${2:-}
+port=${PATCHROCKET_PORT:-18089}
+restore_port=${PATCHROCKET_RESTORE_PORT:-18094}
+origin="http://127.0.0.1:$port"
+restore_origin="http://127.0.0.1:$restore_port"
+project="patchrocket-smoke-$$"
+compose=(docker compose -f "$manifest" -p "$project")
+restore=(docker compose -f "$manifest" -p "$project-restore")
+initial=("${compose[@]}")
+if [[ -n "$previous_manifest" ]]; then
+    initial=(docker compose -f "$previous_manifest" -p "$project")
+fi
+umask 077
+scratch=$(mktemp -d)
+cleanup() {
+    PATCHROCKET_PORT="$restore_port" "${restore[@]}" down -v >/dev/null 2>&1 || true
+    PATCHROCKET_PORT="$port" "${compose[@]}" down -v >/dev/null 2>&1 || true
+    rm -f "$scratch/operator.json" "$scratch/backup.tar.gz" "$scratch/claim-retry" "$scratch/expired.db"
+    rmdir "$scratch"
+}
+trap cleanup EXIT
+
+check_initial_services() {
+    local service container state
+    for service in dashboard worker; do
+        container=$("${initial[@]}" ps -a -q "$service")
+        state=$(docker inspect --format '{{.State.Status}} {{.RestartCount}}' "$container")
+        if [[ "$state" != 'running 0' ]]; then
+            echo "Quickstart $service did not stay running on its first start ($state)." >&2
+            return 1
+        fi
+    done
+}
+
+export PATCHROCKET_PORT="$port"
+package_version=$(awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)
+test -n "$package_version"
+if ! reported_version=$("${compose[@]}" run --rm --no-deps -T worker --version); then
+    printf 'Quickstart package did not report its version. Expected PatchRocket %s.\n' "$package_version" >&2
+    exit 1
+fi
+if [[ "$reported_version" != "PatchRocket $package_version" ]]; then
+    printf 'Quickstart package version mismatch. Expected PatchRocket %s, received %s.\n' "$package_version" "$reported_version" >&2
+    exit 1
+fi
+printf 'Quickstart package version: %s\n' "$reported_version"
+kubectl_version=$("${compose[@]}" run --rm --no-deps -T --entrypoint kubectl worker version --client)
+kustomize_version=$("${compose[@]}" run --rm --no-deps -T --entrypoint kustomize worker version)
+printf '%s\nStandalone Kustomize: %s\n' "$kubectl_version" "$kustomize_version"
+if [[ -z "$kustomize_version" || "$kubectl_version" != *"Kustomize Version: $kustomize_version" ]]; then
+    echo "The standalone and kubectl Kustomize versions must match." >&2
+    exit 1
+fi
+"${compose[@]}" run --rm --no-deps -T --entrypoint helm worker version --short
+"${compose[@]}" run --rm --no-deps -T --entrypoint trivy worker --version
+"${compose[@]}" run --rm --no-deps -T --entrypoint docker worker --version
+SECONDS=0
+"${initial[@]}" up -d --pull never
+curl --retry 10 --retry-connrefused --retry-delay 1 -fsS "$origin/healthz"
+"${initial[@]}" logs --no-log-prefix initialize | grep -Fx "Setup URL: $origin/setup" >/dev/null
+setup_code=$("${initial[@]}" logs --no-log-prefix initialize | sed -nE 's/^One-time administrator setup code: ([a-f0-9]{40})$/\1/p')
+[[ "$setup_code" =~ ^[a-f0-9]{40}$ ]]
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    printf '::add-mask::%s\n' "$setup_code"
+fi
+claim_mode=claim
+old_code=
+if [[ -n "$previous_manifest" ]]; then
+    claim_mode=claim-upgrade
+else
+    check_initial_services
+    old_code=$setup_code
+    "${compose[@]}" stop dashboard worker
+    "${compose[@]}" run --rm --no-deps -T --entrypoint sh initialize -ec '
+        test ! -s /app/var/patchrocket.db-wal
+        cat /app/var/patchrocket.db
+    ' > "$scratch/expired.db"
+    python3 - "$scratch/expired.db" <<'PYTHON'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("PRAGMA journal_mode=DELETE")
+    expired = db.execute("""
+        UPDATE operator_settings SET data=json_set(data,'$.expires',0)
+        WHERE id='auth:bootstrap' AND json_extract(data,'$.initialized')=0
+    """)
+    assert expired.rowcount == 1, "Expected one unclaimed bootstrap record."
+PYTHON
+    "${compose[@]}" run --rm --no-deps -T --entrypoint sh initialize -ec '
+        test ! -s /app/var/patchrocket.db-wal
+        cat > /app/var/patchrocket.db
+    ' < "$scratch/expired.db"
+    initial_retry=$("${compose[@]}" run --rm --no-deps -T initialize bootstrap --if-needed "127.0.0.1:$port")
+    test -z "$initial_retry"
+    "${compose[@]}" up -d --pull never
+    curl --retry 10 --retry-connrefused --retry-delay 1 -fsS "$origin/healthz"
+    printf '%s\n' "$old_code" | timeout 60s node bin/smoke-quickstart.mjs "$origin" verify-expired
+    setup_code=$("${compose[@]}" run --rm --no-deps -T initialize bootstrap)
+    [[ "$setup_code" =~ ^[a-f0-9]{40}$ && "$setup_code" != "$old_code" ]]
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+        printf '::add-mask::%s\n' "$setup_code"
+    fi
+    old_code=$setup_code
+    setup_code=$("${compose[@]}" run --rm --no-deps -T initialize bootstrap)
+    [[ "$setup_code" =~ ^[a-f0-9]{40}$ && "$setup_code" != "$old_code" ]]
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+        printf '::add-mask::%s\n' "$setup_code"
+    fi
+fi
+printf '%s\n' "$setup_code" "$old_code" | timeout 300s node bin/smoke-quickstart.mjs "$origin" "$claim_mode" "$scratch/operator.json"
+unset setup_code old_code
+if [[ -z "$previous_manifest" ]]; then
+    check_initial_services
+fi
+echo "Quickstart readiness and browser setup after image download: ${SECONDS}s"
+test "$SECONDS" -le 300
+
+if [[ -z "$previous_manifest" ]]; then
+    if "${compose[@]}" run --rm --no-deps -T initialize bootstrap > "$scratch/claim-retry" 2>&1; then
+        echo "Bootstrap unexpectedly succeeded after administrator claim." >&2
+        exit 1
+    fi
+    grep -Fq 'The initial administrator is already configured.' "$scratch/claim-retry"
+fi
+
+"${initial[@]}" restart dashboard worker
+curl --retry 10 --retry-connrefused --retry-delay 1 -fsS "$origin/healthz"
+create_fixture_repository() {
+    local checkout=$1
+    shift
+    "$@" run --rm --no-deps -T --entrypoint sh initialize -ec '
+        git init -q "$1"
+        cd "$1"
+        printf "%s\n" "PatchRocket upgrade fixture" > README.md
+        printf "%s\n" "{\"resource\":{\"terraform_data\":{\"smoke\":{\"input\":\"upgrade fixture\"}}}}" > main.tf.json
+        git add README.md main.tf.json
+        git -c user.name="Upgrade smoke" -c user.email=smoke@example.invalid commit -qm "Initial fixture"
+    ' sh "$checkout"
+}
+
+if [[ -z "$previous_manifest" ]]; then
+    create_fixture_repository /app/var/first-scan-repository "${compose[@]}"
+    timeout 90s node bin/smoke-quickstart.mjs "$origin" guided-first-scan "$scratch/operator.json"
+    worker_identity() {
+        "${compose[@]}" exec -T worker cat /app/var/patchrocket.db.worker-id
+    }
+    original_worker_identity=$(worker_identity)
+    [[ "$original_worker_identity" =~ ^[a-f0-9]{32}$ ]]
+    original_worker_container=$("${compose[@]}" ps -q worker)
+    "${compose[@]}" stop worker
+    create_fixture_repository /app/var/upgrade-smoke-repository "${compose[@]}"
+    timeout 60s node bin/smoke-quickstart.mjs "$origin" queue-upgrade-work "$scratch/operator.json" '' '' "$original_worker_identity"
+    "${compose[@]}" up -d --pull never --no-deps --force-recreate worker
+    replacement_worker_container=$("${compose[@]}" ps -q worker)
+    test "$original_worker_container" != "$replacement_worker_container"
+    replacement_worker_host=$(docker inspect --format '{{.Config.Hostname}}' "$replacement_worker_container")
+    timeout 60s node bin/smoke-quickstart.mjs "$origin" verify "$scratch/operator.json" running "$replacement_worker_host"
+    test "$original_worker_identity" = "$(worker_identity)"
+    echo "The replacement worker retained its installation identity in the Compose volume."
+else
+    timeout 60s node bin/smoke-quickstart.mjs "$origin" verify "$scratch/operator.json"
+fi
+
+if [[ -n "$previous_manifest" ]]; then
+    running_image() {
+        docker inspect --format '{{.Image}}' "$("${compose[@]}" ps -q "$1")"
+    }
+    previous_image=$(running_image dashboard)
+    previous_worker_host=$(docker inspect --format '{{.Config.Hostname}}' "$("${compose[@]}" ps -q worker)")
+    original_key=$("${initial[@]}" run --rm --no-deps -T --entrypoint sha256sum initialize /app/var/app-secret)
+    previous_worker_id=$("${initial[@]}" exec -T worker sh -ec '
+        if [ -f /app/var/patchrocket.db.worker-id ]; then
+            cat /app/var/patchrocket.db.worker-id
+        fi
+    ')
+    if [[ -n "$previous_worker_id" ]]; then
+        [[ "$previous_worker_id" =~ ^[a-f0-9]{32}$ ]]
+    fi
+    "${initial[@]}" stop worker
+    create_fixture_repository /app/var/upgrade-smoke-repository "${initial[@]}"
+    timeout 60s node bin/smoke-quickstart.mjs "$origin" queue-upgrade-work "$scratch/operator.json" '' '' "$previous_worker_id"
+    "${initial[@]}" stop dashboard worker
+    test -z "$("${initial[@]}" ps -q dashboard worker)"
+    "${compose[@]}" up -d --pull never
+    current_image=$(running_image dashboard)
+    test "$previous_image" != "$current_image"
+    test "$(running_image worker)" = "$current_image"
+    current_worker_host=$(docker inspect --format '{{.Config.Hostname}}' "$("${compose[@]}" ps -q worker)")
+    test "$previous_worker_host" != "$current_worker_host"
+    if [[ -n "$previous_worker_id" ]]; then
+        test "$previous_worker_id" = "$("${compose[@]}" exec -T worker cat /app/var/patchrocket.db.worker-id)"
+        echo "The upgrade preserved the worker installation identity in the Compose volume."
+    fi
+    curl --retry 10 --retry-connrefused --retry-delay 1 -fsS "$origin/healthz"
+    test -z "$("${compose[@]}" logs --no-log-prefix initialize | sed -nE 's/^One-time administrator setup code: ([a-f0-9]{40})$/claim/p')"
+    timeout 60s node bin/smoke-quickstart.mjs "$origin" verify "$scratch/operator.json" running "$current_worker_host"
+    timeout 60s node bin/smoke-quickstart.mjs "$origin" scan-upgrade-work "$scratch/operator.json"
+    test "$original_key" = "$("${compose[@]}" run --rm --no-deps -T --entrypoint sha256sum initialize /app/var/app-secret)"
+    echo "The upgrade replaced the dashboard and worker images and preserved the application key."
+fi
+
+pre_restore_worker_id=$("${compose[@]}" exec -T worker cat /app/var/patchrocket.db.worker-id)
+[[ "$pre_restore_worker_id" =~ ^[a-f0-9]{32}$ ]]
+"${compose[@]}" stop dashboard worker
+"${compose[@]}" run --rm --no-deps -T --entrypoint sh initialize -ec '
+    cd /app/var
+    set -- patchrocket.db app-secret
+    if [ -f patchrocket.db-wal ]; then set -- "$@" patchrocket.db-wal; fi
+    exec tar -czf - "$@"
+' > "$scratch/backup.tar.gz"
+original_key=$("${compose[@]}" run --rm --no-deps -T --entrypoint sha256sum initialize /app/var/app-secret)
+
+export PATCHROCKET_PORT="$restore_port"
+"${restore[@]}" run --rm --no-deps -T --entrypoint sh initialize -ec '
+    cd /app/var
+    test ! -e patchrocket.db
+    test ! -e app-secret
+    test ! -e patchrocket.db-wal
+    exec tar -xzf -
+' < "$scratch/backup.tar.gz"
+restored_key=$("${restore[@]}" run --rm --no-deps -T --entrypoint sha256sum initialize /app/var/app-secret)
+test "$original_key" = "$restored_key"
+"${restore[@]}" up -d --pull never dashboard
+curl --retry 10 --retry-connrefused --retry-delay 1 -fsS "$restore_origin/healthz"
+test -z "$("${restore[@]}" logs --no-log-prefix initialize | sed -nE 's/^One-time administrator setup code: ([a-f0-9]{40})$/claim/p')"
+timeout 60s node bin/smoke-quickstart.mjs "$restore_origin" verify "$scratch/operator.json" stopped
+"${restore[@]}" up -d --pull never worker
+restored_worker_host=$(docker inspect --format '{{.Config.Hostname}}' "$("${restore[@]}" ps -q worker)")
+timeout 60s node bin/smoke-quickstart.mjs "$restore_origin" verify "$scratch/operator.json" running "$restored_worker_host"
+restored_worker_id=$("${restore[@]}" exec -T worker cat /app/var/patchrocket.db.worker-id)
+[[ "$restored_worker_id" =~ ^[a-f0-9]{32}$ ]]
+test "$restored_worker_id" != "$pre_restore_worker_id"
+echo "The backup restored the database and application key in a fresh Compose project."

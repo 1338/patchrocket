@@ -3,11 +3,47 @@
 set -eu
 export LC_ALL=C
 printf 'PATCHROCKET-HOST\t1\n'
-printf 'hostname\t%s\n' "$(hostname)"
+printf 'hostname\t%s\n' "$(uname -n)"
 printf 'collected_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 printf 'kernel\t%s\n' "$(uname -r)"
+if [ -s /etc/machine-id ] && [ -r /proc/sys/kernel/random/boot_id ] && command -v sha256sum >/dev/null 2>&1; then
+    machine=$(sha256sum < /etc/machine-id)
+    boot=$(sha256sum < /proc/sys/kernel/random/boot_id)
+    printf 'machine_hash\t%s\nboot_hash\t%s\n' "${machine%% *}" "${boot%% *}"
+fi
+if [ -n "${patchrocket_service_unit:-}" ] && command -v systemctl >/dev/null 2>&1; then
+    service_properties=$(systemctl show --property=LoadState,ActiveState -- "$patchrocket_service_unit" 2>/dev/null) || service_properties=''
+    service_state=$(printf '%s\n' "$service_properties" | awk -F= '
+        $1 == "LoadState" && $2 == "loaded" { loaded=1 }
+        $1 == "ActiveState" { state=$2 }
+        END { if (loaded) print state }
+    ')
+    case "$service_state" in
+        active|inactive|failed|activating|deactivating|reloading)
+            printf 'service_state\t%s\n' "$service_state"
+            ;;
+    esac
+fi
+if [ -n "${patchrocket_health_url:-}" ] && command -v curl >/dev/null 2>&1; then
+    http_status=$(curl --disable --silent --noproxy '*' --proto '=http' --connect-timeout 2 --max-time 4 \
+        --output /dev/null --write-out '%{http_code}' -- "$patchrocket_health_url") || http_status=''
+    case "$http_status" in
+        [2-5][0-9][0-9]) printf 'health_status\t%s\n' "$http_status" ;;
+    esac
+fi
+if [ -n "${patchrocket_release_archive:-}" ] && [ -f "$patchrocket_release_archive" ] &&
+    [ -r "$patchrocket_release_archive" ] && command -v timeout >/dev/null 2>&1 &&
+    command -v sha256sum >/dev/null 2>&1; then
+    if archive_hash=$(timeout 8 sha256sum -- "$patchrocket_release_archive" 2>/dev/null); then
+        printf 'archive_sha256\t%s\n' "${archive_hash%% *}"
+    fi
+fi
 if [ -r /etc/os-release ]; then
     awk '/^(PRETTY_NAME|ID|VERSION_ID)=/ { key=$0; sub(/=.*/, "", key); sub(/^[^=]*=/, ""); gsub(/^"|"$/, ""); printf "%s\t%s\n", key, $0 }' /etc/os-release
+fi
+apk_database=/lib/apk/db/installed
+if [ ! -r "$apk_database" ]; then
+    apk_database=/usr/lib/apk/db/installed
 fi
 if command -v dpkg-query >/dev/null 2>&1; then
     printf 'manager\tAPT\n'
@@ -20,9 +56,55 @@ elif command -v rpm >/dev/null 2>&1; then
         printf 'manager\tDNF\n'
     fi
     rpm -qa --qf 'package\t%{NAME}.%{ARCH}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n'
-elif command -v apk >/dev/null 2>&1 && [ -r /lib/apk/db/installed ]; then
+    rpm_database=''
+    rpm_path="$(rpm --eval '%{_dbpath}')"
+    case "$rpm_path" in
+        /var/lib/rpm|/usr/lib/sysimage/rpm)
+            if [ -r "$rpm_path/rpmdb.sqlite" ]; then
+                rpm_database="$rpm_path/rpmdb.sqlite"
+            fi
+            ;;
+    esac
+    rpm_snapshot=database
+    if [ -n "$rpm_database" ]; then
+        if command -v python3 >/dev/null 2>&1 && python3 -c 'import sqlite3' >/dev/null 2>&1; then
+            rpm_snapshot=ready
+        else
+            rpm_snapshot=python
+        fi
+    fi
+    printf 'rpm_snapshot\t%s\n' "$rpm_snapshot"
+    if [ "${patchrocket_dnf_candidates:-0}" = 1 ]; then
+        distro=$(awk -F= '$1 == "ID" { gsub(/"/, "", $2); print $2 }' /etc/os-release)
+        release=$(awk -F= '$1 == "VERSION_ID" { gsub(/"/, "", $2); print $2 }' /etc/os-release)
+        case "$distro:$release" in
+            rocky:9|rocky:9.*|almalinux:9|almalinux:9.*|rhel:9|rhel:9.*)
+                status=unavailable
+                if command -v timeout >/dev/null 2>&1 && command -v dnf >/dev/null 2>&1; then
+                    format=$(printf '%%{name}.%%{arch}\t%%{epoch}:%%{version}-%%{release}\t%%{reponame}')
+                    if candidates=$(timeout 15 dnf -q --cacheonly --setopt='*.skip_if_unavailable=False' \
+                        repoquery --upgrades --latest-limit=1 --queryformat "$format" 2>/dev/null); then
+                        printf '%s\n' "$candidates" | awk -F '\t' '
+                            NF == 3 && length($1) <= 256 && length($2) <= 256 && length($3) <= 256 &&
+                            $1 ~ /^[a-zA-Z0-9_.+-]+$/ && $2 ~ /^[0-9]+:[a-zA-Z0-9_.+~^-]+$/ &&
+                            $3 ~ /^[a-zA-Z0-9_.:+-]+$/ {
+                                if (!seen[$0]++ && ++count <= 100) print "dnf_candidate\t" $0
+                                next
+                            }
+                            NF { invalid=1 }
+                            END { print "dnf_candidates\t" (invalid ? "unavailable" : (count > 100 ? "truncated" : "complete")) }
+                        '
+                        status=''
+                    fi
+                fi
+                [ -z "$status" ] || printf 'dnf_candidates\t%s\n' "$status"
+                ;;
+            *) printf 'dnf_candidates\tunsupported\n' ;;
+        esac
+    fi
+elif command -v apk >/dev/null 2>&1 && [ -r "$apk_database" ]; then
     printf 'manager\tAPK\n'
-    awk '/^P:/ {p=substr($0,3)} /^V:/ && p {printf "package\t%s\t%s\n",p,substr($0,3);p=""}' /lib/apk/db/installed
+    awk '/^P:/ {p=substr($0,3)} /^V:/ && p {printf "package\t%s\t%s\n",p,substr($0,3);p=""}' "$apk_database"
 elif command -v pacman >/dev/null 2>&1; then
     printf 'manager\tPacman\n'
     installed="$(pacman -Q)"

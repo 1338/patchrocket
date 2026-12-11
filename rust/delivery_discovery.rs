@@ -95,15 +95,12 @@ fi
     } else {
         host.to_ascii_lowercase()
     };
-    let port = settings["port"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .or_else(|| settings["port"].as_u64().map(|value| value.to_string()));
-    let source = port.map_or_else(
-        || format!("SSH · {host}"),
-        |port| format!("SSH · {host}:{port}"),
-    );
+    let (_, _, port) = linux_hosts::ssh_settings(bundle, &settings["port"])?;
+    let source = if port == 22 {
+        format!("SSH · {host}")
+    } else {
+        format!("SSH · {host}:{port}")
+    };
     parse(&host, source, docker, &output)
 }
 

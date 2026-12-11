@@ -30,11 +30,29 @@ pub enum ResultState {
 pub(crate) struct Target {
     pub(crate) context: String,
     pub(crate) host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) daemon_id: Option<String>,
     pub(crate) service: String,
     pub(crate) previous: String,
     pub(crate) replacement: String,
     pub(crate) rollback_image: String,
     pub(crate) candidate_image: String,
+}
+
+impl Target {
+    pub(crate) fn matches(&self, observed: &Self) -> bool {
+        self.context == observed.context
+            && self.host == observed.host
+            && self
+                .daemon_id
+                .as_ref()
+                .is_none_or(|id| observed.daemon_id.as_ref() == Some(id))
+            && self.service == observed.service
+            && self.previous == observed.previous
+            && self.replacement == observed.replacement
+            && self.rollback_image == observed.rollback_image
+            && self.candidate_image == observed.candidate_image
+    }
 }
 
 #[derive(Deserialize)]
@@ -75,20 +93,20 @@ pub fn deploy(
     previous: &str,
     replacement: &str,
 ) -> Result<ResultState, Error> {
-    deploy_guarded(db, id, previous, replacement, |_| Ok(true))
+    deploy_guarded(db, id, [previous, replacement], None, |_| Ok(true))
 }
 
-pub fn deploy_guarded(
+pub(crate) fn deploy_guarded(
     db: &mut Connection,
     id: &str,
-    previous: &str,
-    replacement: &str,
+    [previous, replacement]: [&str; 2],
+    expected: Option<&Target>,
     guard: impl Fn(&Connection) -> Result<bool, Error>,
 ) -> Result<ResultState, Error> {
     if !container_name(previous) || !container_name(replacement) {
         return held("Choose the previous and replacement Docker containers.");
     }
-    let engine = match Engine::current() {
+    let engine = match Engine::for_target(expected) {
         Ok(engine) => engine,
         Err(reason) => return held(reason),
     };
@@ -96,20 +114,21 @@ pub fn deploy_guarded(
         Ok(target) => target,
         Err(reason) => return held(reason),
     };
+    if expected.is_some_and(|expected| !expected.matches(&target)) {
+        return held("The Docker target differs from the scheduled rollout target.");
+    }
     let Some(_lock) = lock_service(&target)? else {
         return held("A rollout for this service is already running.");
     };
-    execute(db, id, &engine, target, false, guard)
+    execute(db, id, &engine, target, None, None, guard)
 }
 
-pub type Preview = (String, String, String, String);
-
-pub fn preview(
+pub(crate) fn preview(
     db: &Connection,
     id: &str,
     previous: &str,
     replacement: &str,
-) -> Result<Option<Preview>, Error> {
+) -> Result<Option<(Target, Stage)>, Error> {
     if !container_name(previous) || !container_name(replacement) {
         return Ok(None);
     }
@@ -123,16 +142,48 @@ pub fn preview(
     if target.candidate_image != stage.candidate {
         return Ok(None);
     }
-    Ok(Some((
-        target.previous,
-        target.replacement,
-        target.context,
-        target.service,
-    )))
+    Ok(Some((target, stage)))
+}
+
+pub(crate) fn schedule_stage_matches(
+    db: &Connection,
+    id: &str,
+    expected: &Stage,
+) -> Result<bool, Error> {
+    Ok(load_stage_at(db, id, "monitoring")?.as_ref().ok() == Some(expected))
+}
+
+pub(crate) fn inspect_scheduled_pair(
+    context: &str,
+    daemon: &str,
+    [previous, replacement]: [&str; 2],
+) -> Result<Target, &'static str> {
+    if !container_name(previous) || !container_name(replacement) {
+        return Err("Choose the previous and replacement Docker containers.");
+    }
+    let engine = Engine {
+        host: super::docker_host_in(Some(context))?,
+        context: context.to_owned(),
+    };
+    if engine.daemon_id()? != daemon {
+        return Err("The Docker daemon differs from the saved schedule host.");
+    }
+    let target = engine.pair(previous, replacement)?;
+    engine.require_daemon(&target)?;
+    if target.daemon_id.as_deref() != Some(daemon) {
+        return Err("The Docker daemon differs from the saved schedule host.");
+    }
+    Ok(target)
 }
 
 pub fn current_context() -> Result<String, &'static str> {
     Ok(Engine::current()?.context)
+}
+
+pub(crate) fn current_context_and_daemon() -> Result<(String, Option<String>), &'static str> {
+    let engine = Engine::current()?;
+    let daemon = engine.daemon_id().ok();
+    Ok((engine.context, daemon))
 }
 
 fn recorded_target(data: &Value, host: &str) -> Option<Target> {
@@ -153,6 +204,36 @@ fn recorded_target(data: &Value, host: &str) -> Option<Target> {
         .then_some(target)
 }
 
+pub(super) fn pinned_rollback(raw: &str) -> Result<Option<Target>, Error> {
+    Ok(
+        recorded_target(&serde_json::from_str(raw)?, "").filter(|target| {
+            super::local_socket(&target.host)
+                && target
+                    .daemon_id
+                    .as_deref()
+                    .is_some_and(super::valid_docker_daemon_id)
+        }),
+    )
+}
+
+pub(super) fn rollback_on(
+    db: &mut Connection,
+    id: &str,
+    target: Target,
+    actor: &str,
+    job: &crate::queue::ClaimedJob,
+    guard: impl Fn(&Connection) -> Result<bool, Error>,
+) -> Result<ResultState, Error> {
+    let engine = match Engine::for_rollback(&json!({"rollout":target})) {
+        Ok((engine, _)) => engine,
+        Err(reason) => return held(reason),
+    };
+    let Some(_lock) = lock_service(&target)? else {
+        return held("A rollout for this service is already running.");
+    };
+    execute(db, id, &engine, target, Some(actor), Some(job), guard)
+}
+
 pub(crate) fn rollback_summary(db: &Connection, id: &str) -> Result<Option<Value>, Error> {
     let Some((status, raw)) = load(db, id)? else {
         return Ok(None);
@@ -166,24 +247,32 @@ pub(crate) fn rollback_summary(db: &Connection, id: &str) -> Result<Option<Value
 }
 
 pub fn rollback(db: &mut Connection, id: &str) -> Result<ResultState, Error> {
+    rollback_as(db, id, "Local CLI")
+}
+
+pub(crate) fn rollback_as(
+    db: &mut Connection,
+    id: &str,
+    actor: &str,
+) -> Result<ResultState, Error> {
     let Some((_, raw)) = load(db, id)? else {
         return Ok(ResultState::Missing);
     };
-    let data: Value = serde_json::from_str(&raw)?;
-    let engine = match Engine::current() {
-        Ok(engine) => engine,
+    let (engine, target) = match Engine::for_rollback(&serde_json::from_str(&raw)?) {
+        Ok(runtime) => runtime,
         Err(reason) => return held(reason),
     };
-    let Some(target) = recorded_target(&data, &engine.host) else {
-        return held("Rollback needs a valid recorded Docker rollout target.");
-    };
-    if engine.host != target.host || engine.context != target.context {
-        return held("Use the original Docker context and socket for rollback.");
-    }
     let Some(_lock) = lock_service(&target)? else {
         return held("A rollout for this service is already running.");
     };
-    execute(db, id, &engine, target, true, |_| Ok(true))
+    execute(db, id, &engine, target, Some(actor), None, |db| {
+        super::placed_observation::busy_kind(
+            &crate::database::read::Connection::Sqlite(db),
+            id,
+            super::placed_rollback::KIND,
+        )
+        .map(|busy| !busy)
+    })
 }
 
 struct Engine {
@@ -192,6 +281,56 @@ struct Engine {
 }
 
 impl Engine {
+    fn for_target(expected: Option<&Target>) -> Result<Self, &'static str> {
+        let Some(target) =
+            expected.filter(|target| target.daemon_id.is_some() && !target.host.is_empty())
+        else {
+            return Self::current();
+        };
+        let engine = Self {
+            host: super::docker_host_in(Some(&target.context))?,
+            context: target.context.clone(),
+        };
+        if engine.host != target.host {
+            return Err("The Docker context no longer uses the recorded socket.");
+        }
+        engine.require_daemon(target)?;
+        Ok(engine)
+    }
+
+    fn for_rollback(data: &Value) -> Result<(Self, Target), &'static str> {
+        const MISSING_TARGET: &str = "Rollback needs a valid recorded Docker rollout target.";
+        let mut target = recorded_target(data, "").ok_or(MISSING_TARGET)?;
+        let engine = if target.daemon_id.is_some() && !target.host.is_empty() {
+            Self::for_target(Some(&target))?
+        } else {
+            // Legacy rollout records may lack the socket or daemon ID.
+            let engine = Self::current()?;
+            target = recorded_target(data, &engine.host).ok_or(MISSING_TARGET)?;
+            engine
+        };
+        if engine.host != target.host || engine.context != target.context {
+            return Err("Use the original Docker context and socket for rollback.");
+        }
+        if data["rollout"]["host"].is_null() {
+            engine.require_daemon(&target)?;
+        }
+        Ok((engine, target))
+    }
+
+    fn daemon_id(&self) -> Result<String, &'static str> {
+        super::docker_daemon_id(["--host", &self.host])
+    }
+
+    fn require_daemon(&self, target: &Target) -> Result<(), &'static str> {
+        if let Some(expected) = &target.daemon_id
+            && &self.daemon_id()? != expected
+        {
+            return Err("The Docker daemon differs from the recorded rollout target.");
+        }
+        Ok(())
+    }
+
     fn current() -> Result<Self, &'static str> {
         let context = docker(&["context", "show"], 4096)?;
         let context = std::str::from_utf8(&context)
@@ -207,6 +346,7 @@ impl Engine {
     }
 
     fn pair(&self, previous: &str, replacement: &str) -> Result<Target, &'static str> {
+        let daemon_id = self.daemon_id()?;
         let old = self.inspect(previous)?;
         let new = self.inspect(replacement)?;
         let service = old
@@ -222,6 +362,7 @@ impl Engine {
         Ok(Target {
             context: self.context.clone(),
             host: self.host.clone(),
+            daemon_id: Some(daemon_id),
             service,
             previous: old.id,
             replacement: new.id,
@@ -262,6 +403,7 @@ impl Engine {
     }
 
     fn inspect_target(&self, target: &Target, id: &str) -> Result<Container, &'static str> {
+        self.require_daemon(target)?;
         let container = self.inspect(id)?;
         let expected = if id == target.previous {
             &target.rollback_image
@@ -283,6 +425,7 @@ impl Engine {
             return Err("The target needs an active Docker healthcheck.");
         }
         if first.stopped() {
+            self.require_daemon(target)?;
             docker(
                 &["--host", &self.host, "container", "start", "--", id],
                 4096,
@@ -306,6 +449,7 @@ impl Engine {
 
     fn stop(&self, target: &Target, id: &str) -> Result<(), &'static str> {
         if self.inspect_target(target, id)?.running {
+            self.require_daemon(target)?;
             docker(
                 &[
                     "--host",
@@ -348,9 +492,11 @@ fn execute(
     id: &str,
     engine: &Engine,
     target: Target,
-    rollback: bool,
+    rollback_actor: Option<&str>,
+    job: Option<&crate::queue::ClaimedJob>,
     guard: impl Fn(&Connection) -> Result<bool, Error>,
 ) -> Result<ResultState, Error> {
+    let rollback = rollback_actor.is_some();
     let (begin, running, done, ready, stop) = if rollback {
         (
             "deployed",
@@ -386,7 +532,8 @@ fn execute(
         Err(_) => return held("The approved stage is unavailable."),
     };
     if status == running || rollback {
-        if recorded_target(&change, &engine.host).as_ref() != Some(&target) {
+        if !recorded_target(&change, &engine.host).is_some_and(|recorded| recorded.matches(&target))
+        {
             return held(
                 "Resume using the originally recorded Docker context and immutable container IDs.",
             );
@@ -416,7 +563,11 @@ fn execute(
             &raw,
             running,
             &change,
-            "Recorded the immutable container pair before changing Docker state.",
+            &transition_evidence(
+                running,
+                "Recorded the immutable container pair before changing Docker state.",
+                rollback_actor,
+            ),
         )?;
     }
     tx.commit()?;
@@ -437,7 +588,7 @@ fn execute(
             id,
             "check",
             &observed_at,
-            &json!({"label":"Docker target health","passed":false,"log":reason,"round":0}),
+            &json!({"label":"Docker target health","passed":false,"log":reason,"round":0,"actor":rollback_actor}),
         )?;
         return held(reason);
     }
@@ -455,23 +606,31 @@ fn execute(
         Ok(active) => active,
         Err(SwapFailure::Held(reason)) => return held(reason),
         Err(SwapFailure::Recovery(restored)) => {
-            audit(&tx, id, "check", &time(&tx)?, &recovery_evidence(restored))?;
+            audit(
+                &tx,
+                id,
+                "check",
+                &time(&tx)?,
+                &recovery_evidence(restored.as_deref(), &target, rollback_actor),
+            )?;
             tx.commit()?;
-            return held(recovery_reason(restored));
+            return held(recovery_reason(restored.is_some()));
         }
     };
     let observed_at = time(&tx)?;
-    audit(
-        &tx,
-        id,
-        "check",
-        &observed_at,
-        &json!({
-            "label":if rollback {"Rollback Docker image"} else {"Running Docker image"},
-            "passed":true,"round":0,"container_id":active.id,"observed_image":active.image,"health":active.health,
-            "log":format!("{} · healthy",active.image)
-        }),
-    )?;
+    let mut evidence = json!({
+        "label":if rollback {"Rollback Docker image"} else {"Running Docker image"},
+        "passed":true,"round":0,"container_id":active.id,"observed_image":active.image,"health":active.health,
+        "docker_daemon_id":target.daemon_id,"actor":rollback_actor,
+        "log":format!("{} · healthy",active.image)
+    });
+    if let Some(job) = job {
+        if !job.complete(&tx, crate::worker::now())? {
+            return held("The rollback worker lost its queue lease.");
+        }
+        super::placed_rollback::add_queue_evidence(&mut evidence, &job.payload, job.id);
+    }
+    audit(&tx, id, "check", &observed_at, &evidence)?;
     let mut data: Value = serde_json::from_str(&live_data)?;
     data[if rollback {
         "rolled_back_at"
@@ -485,11 +644,15 @@ fn execute(
         &live_data,
         done,
         &data,
-        if rollback {
-            "Previous container is running healthy at its recorded digest."
-        } else {
-            "Replacement is running healthy at the staged digest."
-        },
+        &transition_evidence(
+            done,
+            if rollback {
+                "Previous container is running healthy at its recorded digest."
+            } else {
+                "Replacement is running healthy at the staged digest."
+            },
+            rollback_actor,
+        ),
     )?;
     tx.commit()?;
     Ok(if rollback {
@@ -501,7 +664,7 @@ fn execute(
 
 enum SwapFailure {
     Held(&'static str),
-    Recovery(bool),
+    Recovery(Option<Box<Container>>),
 }
 
 fn swap(
@@ -521,7 +684,11 @@ fn swap(
     engine.stop(target, stop).map_err(SwapFailure::Held)?;
     let active = match engine.inspect_target(target, &active.id) {
         Ok(active) if active.healthy() => active,
-        _ => return Err(SwapFailure::Recovery(engine.ready(target, stop).is_ok())),
+        _ => {
+            return Err(SwapFailure::Recovery(
+                engine.ready(target, stop).ok().map(Box::new),
+            ));
+        }
     };
     if !engine
         .inspect_target(target, stop)
@@ -535,9 +702,23 @@ fn swap(
     Ok(active)
 }
 
-fn recovery_evidence(restored: bool) -> Value {
-    json!({"label":"Restore previous Docker state","passed":restored,"round":0,
-        "log":"The target lost confirmed health after the other container was stopped."})
+fn recovery_evidence(restored: Option<&Container>, target: &Target, actor: Option<&str>) -> Value {
+    let mut evidence = json!({
+        "label": "Restore previous Docker state",
+        "passed": restored.is_some(),
+        "round": 0,
+        "log": "The target lost confirmed health after the other container was stopped."
+    });
+    if let Some(container) = restored {
+        evidence["container_id"] = json!(container.id);
+        evidence["observed_image"] = json!(container.image);
+        evidence["health"] = json!(container.health);
+        evidence["docker_daemon_id"] = json!(target.daemon_id);
+    }
+    if let Some(actor) = actor {
+        evidence["actor"] = json!(actor);
+    }
+    evidence
 }
 
 fn recovery_reason(restored: bool) -> &'static str {
@@ -563,6 +744,14 @@ fn load(db: &Connection, id: &str) -> rusqlite::Result<Option<(String, String)>>
     .optional()
 }
 
+fn transition_evidence(to: &str, note: &str, actor: Option<&str>) -> Value {
+    let mut evidence = json!({"to":to,"note":note});
+    if let Some(actor) = actor {
+        evidence["actor"] = json!(actor);
+    }
+    evidence
+}
+
 fn move_change(
     db: &Connection,
     id: &str,
@@ -570,7 +759,7 @@ fn move_change(
     raw: &str,
     to: &str,
     data: &Value,
-    note: &str,
+    evidence: &Value,
 ) -> Result<(), Error> {
     let changed = db.execute(
         "UPDATE changes SET status=?2,data=?3 WHERE id=?1 AND status=?4 AND data=?5",
@@ -579,13 +768,7 @@ fn move_change(
     if changed != 1 {
         return Err("The rollout state changed.".into());
     }
-    audit(
-        db,
-        id,
-        "transition",
-        &time(db)?,
-        &json!({"to":to,"note":note}),
-    )?;
+    audit(db, id, "transition", &time(db)?, evidence)?;
     Ok(())
 }
 

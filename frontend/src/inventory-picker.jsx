@@ -3,6 +3,7 @@ import { api, useResource } from './api.js';
 import { Resource } from './inventory.jsx';
 
 function AssetIdentity({ asset }) {
+    if (asset.kind === 'terraform-file') return <strong class="anywhere">{asset.name}</strong>;
     return <><strong class="anywhere">{asset.name}</strong>
         <small class="anywhere">{asset.kind} · <span class="mono" title={asset.id}>{asset.id.slice(0, 7)}</span>
             {asset.identity && <> · {asset.identity}</>}</small></>;
@@ -10,6 +11,12 @@ function AssetIdentity({ asset }) {
 
 function loadChoices(path, { signal }) {
     return api(path, { signal, preserveDraft: true });
+}
+
+export function SourceRepositoryPicker({ data }) {
+    const [selected, setSelected] = useState(data.selected_repository ?? null);
+    return <InventoryPicker url={data.repository_picker} scope="repository" name="repository"
+        label="Source repository" selected={selected} onSelect={setSelected} optional items="repositories"/>;
 }
 
 export function InventoryPicker({ url, scope, name, label, selected, onSelect, optional, items = 'assets',

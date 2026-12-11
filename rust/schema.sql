@@ -7,6 +7,11 @@ CREATE TABLE IF NOT EXISTS asset_links (
     observed_at TEXT NOT NULL, discovery TEXT NOT NULL,
     PRIMARY KEY (source_id, target_id, kind)
 );
+CREATE TABLE IF NOT EXISTS provisioning_link_files (
+    asset_id TEXT NOT NULL, repository_id TEXT NOT NULL, path TEXT NOT NULL,
+    revision TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (asset_id, repository_id)
+);
 CREATE TABLE IF NOT EXISTS findings (
     id TEXT NOT NULL PRIMARY KEY, asset_id TEXT NOT NULL, source TEXT NOT NULL,
     last_seen TEXT NOT NULL, active INTEGER NOT NULL, data TEXT NOT NULL
@@ -28,6 +33,16 @@ CREATE TABLE IF NOT EXISTS scan_schedules (
 );
 CREATE INDEX IF NOT EXISTS rust_scan_schedules_due ON scan_schedules (next_at, lease_until);
 CREATE TABLE IF NOT EXISTS approval_policies (id TEXT NOT NULL PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS approval_policy_history (
+    repository_id TEXT NOT NULL, revision INTEGER NOT NULL,
+    saved_at INTEGER NOT NULL, actor TEXT NOT NULL, data TEXT NOT NULL,
+    PRIMARY KEY (repository_id, revision)
+);
+CREATE TABLE IF NOT EXISTS operational_audit (
+    id TEXT NOT NULL PRIMARY KEY, kind TEXT NOT NULL,
+    actor TEXT NOT NULL, created_at INTEGER NOT NULL, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS operational_audit_history ON operational_audit (kind, created_at, id);
 CREATE TABLE IF NOT EXISTS rollout_schedules (
     id TEXT NOT NULL PRIMARY KEY, not_before INTEGER NOT NULL, lease_until INTEGER NOT NULL,
     status TEXT NOT NULL, data TEXT NOT NULL

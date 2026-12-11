@@ -44,12 +44,18 @@ if [ "$operation" != plan ]; then
     [ "$machine" = "$expected_machine" ] && [ "$arch" = "$expected_arch" ] || fail identity_changed
 fi
 if [ "$operation" = observe ]; then
-    printf '%s\t%s\t%s\t%s\n' "$machine" "$name" "$arch" "$version"
+    reboot_marker=absent
+    [ ! -e /run/reboot-required ] || reboot_marker=present
+    boot=''
+    if [ -r /proc/sys/kernel/random/boot_id ]; then
+        boot=$(sha256sum < /proc/sys/kernel/random/boot_id)
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$machine" "$name" "$arch" "$version" "$reboot_marker" "${boot%% *}"
     exit 0
 fi
 
 # Serialize PatchRocket runs even if the host was registered through multiple SSH aliases.
-if [ "$operation" = apply ]; then
+if [ "$operation" = apply ] || [ "$operation" = rollback-apply ]; then
     exec 9>>/run/patchrocket-apt.lock
     flock -n 9 || fail busy
     read_installed "$target"
@@ -59,21 +65,33 @@ fi
 audit=$(dpkg --audit) || fail unhealthy_packages
 [ -z "$audit" ] || fail unhealthy_packages
 
-candidate=$(apt-cache policy "$target" | awk '$1 == "Candidate:" { print $2 }')
-case "$candidate" in
-    [0-9]*) ;;
-    *) fail no_upgrade ;;
+allow_downgrades=false
+case "$operation" in
+    rollback-plan|rollback-apply)
+        [ "$version" = "$previous" ] || fail version_changed
+        dpkg --compare-versions "$approved" lt "$version" || fail version_changed
+        candidate=$approved
+        allow_downgrades=true
+        ;;
+    plan|apply)
+        candidate=$(apt-cache policy "$target" | awk '$1 == "Candidate:" { print $2 }')
+        case "$candidate" in
+            [0-9]*) ;;
+            *) fail no_upgrade ;;
+        esac
+        dpkg --compare-versions "$candidate" gt "$version" || fail no_upgrade
+        if [ "$operation" = apply ] && [ "$candidate" != "$approved" ]; then
+            fail version_changed
+        fi
+        ;;
+    *) fail unsupported_operation ;;
 esac
-dpkg --compare-versions "$candidate" gt "$version" || fail no_upgrade
-if [ "$operation" = apply ] && [ "$candidate" != "$approved" ]; then
-    fail version_changed
-fi
 
 apt_install() {
     apt-get --assume-yes --only-upgrade --no-remove --no-install-recommends \
         -o APT::Get::AllowUnauthenticated=false \
         -o Acquire::AllowInsecureRepositories=false \
-        -o APT::Get::allow-downgrades=false \
+        -o "APT::Get::allow-downgrades=$allow_downgrades" \
         -o APT::Get::allow-change-held-packages=false \
         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
         -o DPkg::Lock::Timeout=0 "$@" install -- "$target=$candidate"
@@ -92,7 +110,7 @@ printf '%s\n' "$simulation" | awk -v name="$name" -v target="$target" -v arch="$
     END { if (installed != 1 || configured != 1) exit 1 }
 ' || fail additional_changes
 
-if [ "$operation" = plan ]; then
+if [ "$operation" = plan ] || [ "$operation" = rollback-plan ]; then
     printf '%s\t%s\t%s\t%s\t%s\n' "$machine" "$name" "$arch" "$version" "$candidate"
     exit 0
 fi

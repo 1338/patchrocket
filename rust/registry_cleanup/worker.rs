@@ -42,17 +42,21 @@ pub(crate) fn process(db: &mut Client, queue: &Job) -> Result<&'static str, Erro
             ),
         );
     }
+    if !queue.renew(&mut tx, crate::worker::now())? {
+        return Ok("superseded");
+    }
     job["status"] = json!("running");
     transition(&mut tx, &key, &job, "worker")?;
     tx.commit()?;
 
-    let prepared = preflight(db, &job);
+    let prepared = preflight(db, &job, &queue.payload, queue.transport());
     let mut tx = db.transaction()?;
     if !queue.renew(&mut tx, crate::worker::now())? {
         return Ok("superseded");
     }
     let outcome = match prepared {
-        Ok(registry) => {
+        Ok((registry, checked_clusters)) => {
+            tx.batch_execute("LOCK TABLE inventory_connections IN SHARE MODE")?;
             let current = read_record(tx.query_one(
                 "SELECT data FROM operator_settings WHERE id=$1 FOR UPDATE",
                 &[&key],
@@ -62,6 +66,7 @@ pub(crate) fn process(db: &mut Client, queue: &Job) -> Result<&'static str, Erro
                 || !valid_approval(&job)
                 || !matches_configuration(&mut tx, &job)?
                 || !image.is_ok_and(|image| same_image(&image, &job))
+                || clusters(&mut tx, false)? != checked_clusters
             {
                 Err(CHANGED)
             } else {
@@ -110,7 +115,20 @@ pub(super) fn valid_approval(job: &Value) -> bool {
         .is_some_and(|at| (0..3600).contains(&crate::worker::now().saturating_sub(at)))
 }
 
-fn preflight(db: &mut Client, job: &Value) -> Result<Registry, &'static str> {
+pub(super) fn clusters(db: &mut impl GenericClient, lock: bool) -> Result<Vec<Value>, Error> {
+    let sql = format!(
+        "SELECT data FROM inventory_connections WHERE kind='cluster' ORDER BY id{}",
+        if lock { " FOR SHARE" } else { "" }
+    );
+    db.query(&sql, &[])?.into_iter().map(read_record).collect()
+}
+
+fn preflight(
+    db: &mut Client,
+    job: &Value,
+    payload: &Value,
+    transport: &str,
+) -> Result<(Registry, Vec<Value>), &'static str> {
     if !valid_approval(job)
         || !candidate(db, job["asset"].as_str().unwrap_or_default())
             .map_err(|_| CHANGED)?
@@ -121,23 +139,17 @@ fn preflight(db: &mut Client, job: &Value) -> Result<Registry, &'static str> {
     let settings = checked_configuration(db, job)
         .map_err(|_| CHANGED)?
         .ok_or(CHANGED)?;
+    let clusters = clusters(db, false).map_err(|_| "Could not load saved Kubernetes clusters.")?;
+    if !route_matches(&settings, &clusters, job, payload, transport) {
+        return Err("The cleanup worker or Kubernetes assignments changed after approval.");
+    }
     let credential = settings["credential"].as_str().ok_or(CHANGED)?;
     let secret = crate::secrets::bundle_postgres(db, credential)
         .map_err(|_| "Could not load the managed registry cleanup credential.")?;
-    let clusters = db
-        .query(
-            "SELECT data FROM inventory_connections WHERE kind='cluster' ORDER BY id",
-            &[],
-        )
-        .map_err(|_| "Could not load saved Kubernetes clusters.")?;
-    let clusters = clusters
-        .into_iter()
-        .map(read_record)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "Invalid saved Kubernetes cluster.")?;
-    check_registry(job, &settings, &secret, &clusters, |settings| {
+    let registry = check_registry(job, &settings, &secret, &clusters, |settings| {
         cleanup::references(db, settings)
-    })
+    })?;
+    Ok((registry, clusters))
 }
 
 pub(super) fn check_registry(

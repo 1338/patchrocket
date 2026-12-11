@@ -24,6 +24,105 @@ fn run(directory: &Path, args: &[&str]) {
 }
 
 #[test]
+fn first_start_prints_setup_url_and_code_once() {
+    let fixture = tempfile::tempdir().unwrap();
+    let args = ["bootstrap", "--if-needed", "127.0.0.1:18089"];
+    let output = cli(fixture.path(), &args);
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout).unwrap();
+    let mut lines = output.lines();
+    assert_eq!(
+        lines.next(),
+        Some("Setup URL: http://127.0.0.1:18089/setup")
+    );
+    let code = lines
+        .next()
+        .unwrap()
+        .strip_prefix("One-time administrator setup code: ")
+        .unwrap();
+    assert_eq!(code.len(), 40);
+    assert!(code.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(lines.next().is_none());
+    let repeated = cli(fixture.path(), &args);
+    assert!(repeated.status.success());
+    assert!(repeated.stdout.is_empty());
+}
+
+#[test]
+fn custom_database_bootstrap_creates_and_preserves_credential_key() {
+    let fixture = tempfile::tempdir().unwrap();
+    let bootstrap = || {
+        Command::new(env!("CARGO_BIN_EXE_patchrocket"))
+            .current_dir(fixture.path())
+            .env_remove("APP_SECRET")
+            .args(["bootstrap", "inventory.db"])
+            .output()
+            .unwrap()
+    };
+    assert!(bootstrap().status.success());
+    let key_path = fixture.path().join("var/app-secret");
+    let original = std::fs::read_to_string(&key_path).unwrap();
+    assert_eq!(original.trim().len(), 64);
+    assert!(original.trim().bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(bootstrap().status.success());
+    assert!(original == std::fs::read_to_string(&key_path).unwrap());
+}
+
+#[test]
+fn sqlite_workers_with_separate_identity_files_keep_their_own_assignments() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path();
+    let primary = ["worker", "inventory.db"];
+    let additional = [
+        "worker",
+        "inventory.db",
+        "--identity-file",
+        "workers/additional-id",
+    ];
+    run(path, &primary);
+    run(path, &additional);
+
+    let primary_file = path.join("inventory.db.worker-id");
+    let additional_file = path.join("workers/additional-id");
+    let primary_id = std::fs::read_to_string(&primary_file).unwrap();
+    let additional_id = std::fs::read_to_string(&additional_file).unwrap();
+    assert_ne!(primary_id, additional_id);
+
+    let db = Connection::open(path.join("inventory.db")).unwrap();
+    let transport = format!("worker-installation:{}", additional_id.trim());
+    db.execute(
+        "INSERT INTO rust_jobs(queue_name,kind,payload,available_at)
+         VALUES (?1,'fixture','{}',0)",
+        [&transport],
+    )
+    .unwrap();
+    let job = db.last_insert_rowid();
+
+    let attempts = || {
+        db.query_row("SELECT attempts FROM rust_jobs WHERE id=?1", [job], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    run(path, &primary);
+    assert_eq!(attempts(), 0);
+    run(path, &additional);
+    assert_eq!(attempts(), 1);
+    assert_eq!(std::fs::read_to_string(primary_file).unwrap(), primary_id);
+    assert_eq!(
+        std::fs::read_to_string(additional_file).unwrap(),
+        additional_id
+    );
+
+    let invalid = cli(
+        path,
+        &["worker", "inventory.db", "--identity-file", "--watch"],
+    );
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--identity-file PATH"));
+}
+
+#[test]
 fn legacy_sqlite_cutover_preserves_evidence_and_dispatches_only_adopted_schedules() {
     let fixture = tempfile::tempdir().unwrap();
     let path = fixture.path();

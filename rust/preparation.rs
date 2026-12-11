@@ -230,7 +230,14 @@ pub fn enqueue(
         VALUES (?1,?2,?3,'queued',strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),?4,?5)",
         params![id, plan.asset, finding, plan.strategy, data.to_string()],
     )?;
-    queue::enqueue(tx, "jobs", "prepare-dependency", &json!({"id":id}), now()?)?;
+    let mut payload = json!({"id":id});
+    let transport = crate::asset_schedules::place_repository_job(
+        &crate::database::read::Connection::Sqlite(tx),
+        &plan.asset,
+        &mut payload,
+        false,
+    )?;
+    queue::enqueue(tx, &transport, "prepare-dependency", &payload, now()?)?;
     event(
         tx,
         &id,
@@ -249,11 +256,11 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
         return Ok("failed");
     };
     let start = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, String, String)> = start.query_row(
-        "SELECT finding_id,status,data FROM changes WHERE id=?1 AND json_extract(data,'$.native_preparation') = 1",
-        [id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    let row: Option<(String, String, String, String)> = start.query_row(
+        "SELECT finding_id,status,data,asset_id FROM changes WHERE id=?1 AND json_extract(data,'$.native_preparation') = 1",
+        [id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
     ).optional()?;
-    let Some((finding, status, stored)) = row else {
+    let Some((finding, status, stored, asset)) = row else {
         job.complete(&start, now()?)?;
         start.commit()?;
         return Ok("superseded");
@@ -265,6 +272,12 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
     }
     let data: Value = serde_json::from_str(&stored)?;
     let current = plan(&start, &finding)?;
+    let placed = crate::asset_schedules::repository_job_matches(
+        &crate::database::read::Connection::Sqlite(&start),
+        &asset,
+        &job.payload,
+        job.transport(),
+    )?;
     transition(
         &start,
         id,
@@ -274,7 +287,9 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
     start.commit()?;
 
     let mut checks = Vec::new();
-    let result = if let Some(plan) = current.filter(|plan| {
+    let result = if !placed {
+        Err("The repository connection or inventory worker changed after preparation was queued. Retry from the current settings.".into())
+    } else if let Some(plan) = current.filter(|plan| {
         data["revision"] == plan.revision
             && data["plan"]["fixed"] == plan.fixed
             && data["finding"] == plan.finding
@@ -581,8 +596,7 @@ pub(crate) fn checkout(
         repo,
         &["--no-replace-objects", "archive", "--format=tar", revision],
         128 * 1024 * 1024,
-    )
-    .map_err(|_| "Could not archive the scanned repository revision.")?;
+    )?;
     let work = scratch.join("checkout");
     fs::create_dir(&work)?;
     let archive_file = scratch.join("archive.tar");
@@ -677,8 +691,12 @@ fn verify_checks(
     let report = if plan.demo {
         scanner::fixture_report(&revised_lock)?
     } else {
-        scanner::scan_project(&files, timeout)
-            .map_err(|_| "Trivy did not complete the dependency rescan.")?
+        scanner::scan_project(&files, timeout).map_err(|error| {
+            scanner::execution_issue(
+                error.as_ref(),
+                "Trivy did not complete the dependency rescan.",
+            )
+        })?
     };
     let passed = !report.contains_advisory(
         plan.finding["advisory"].as_str().unwrap_or_default(),
@@ -800,7 +818,12 @@ fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>, Failure> {
             .args(args),
         LIMIT,
     )
-    .map_err(|_| "Could not build the dependency patch diff.".into())
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+            crate::remote_git::git_execution_issue(error.kind()).into()
+        }
+        _ => "Could not build the dependency patch diff.".into(),
+    })
 }
 
 fn locked_version(plan: &Plan, bytes: &[u8]) -> Result<Option<String>, Failure> {
@@ -1114,6 +1137,14 @@ mod tests {
             [json!({"path":"/tmp/test","revision":revision}).to_string()],
         )
         .unwrap();
+        let worker = "a".repeat(32);
+        db.execute(
+            "INSERT INTO inventory_connections VALUES ('repository','repository','Fixture',?1)",
+            [json!({"target":"/tmp/test","inventory_worker":worker,
+              "last_discovery":{"asset_id":"a"}})
+            .to_string()],
+        )
+        .unwrap();
         let finding = json!({"type":"npm","package":"@scope/package","version":"1.0.0",
             "fixed":"2.0.0, 0.9.9, 1.0.1, 1.0.2-beta","advisory":"FIXTURE"});
         db.execute(
@@ -1130,6 +1161,10 @@ mod tests {
             .query_row("SELECT count(*) FROM rust_jobs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+        let transport: String = tx
+            .query_row("SELECT queue_name FROM rust_jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(transport, queue::installation_queue(&worker));
         tx.execute("UPDATE findings SET active=0", []).unwrap();
         assert!(enqueue(&tx, "f", "operator").unwrap().is_none());
         tx.commit().unwrap();

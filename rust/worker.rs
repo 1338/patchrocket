@@ -15,12 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{queue, scanner};
+use crate::{database, queue, scanner};
 
 pub(crate) const LEASE_SECONDS: i64 = 3600;
 const QUEUE: &str = "jobs";
 const IDLE_WAIT: Duration = Duration::from_millis(250);
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 type WorkerResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Debug, Serialize)]
@@ -112,22 +111,46 @@ struct Scan {
 struct Presence {
     id: String,
     host: String,
+    installation_id: Option<String>,
 }
 
 impl Presence {
     fn record(&self, db: &Connection, stopped: bool) {
-        let _ = queue::record_heartbeat(db, &self.id, &self.host, &[QUEUE], now(), stopped);
+        let _ = queue::record_presence(
+            db,
+            &self.id,
+            &self.host,
+            &[
+                QUEUE,
+                queue::DOCKER_REQUEST_QUEUE,
+                crate::release_poll::QUEUE,
+                crate::worker_pools::CAPABILITY,
+            ],
+            (now(), stopped),
+            self.installation_id.as_deref(),
+        );
     }
 }
 
 fn with_presence<T>(
     db: &mut Connection,
+    identity_file: Option<&Path>,
     process: impl FnOnce(&mut Connection, &Presence) -> WorkerResult<T>,
 ) -> WorkerResult<T> {
     let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_else(|_| "Worker".into());
+    let default_identity = db.path().filter(|path| !path.is_empty()).map(|path| {
+        let mut path = std::ffi::OsString::from(path);
+        path.push(".worker-id");
+        std::path::PathBuf::from(path)
+    });
+    let installation_id = identity_file
+        .or(default_identity.as_deref())
+        .map(queue::installation_id)
+        .transpose()?;
     let presence = Presence {
         id: queue::worker_id().map_err(std::io::Error::other)?,
         host: host.trim().to_owned(),
+        installation_id,
     };
     presence.record(db, false);
     let result = process(db, &presence);
@@ -154,56 +177,99 @@ pub(crate) fn scan_schedules(
 }
 
 pub fn run_once(db: &mut Connection) -> WorkerResult<Option<Outcome>> {
-    with_presence(db, |db, _| {
+    run_once_with_identity(db, None)
+}
+
+pub fn run_once_with_identity(
+    db: &mut Connection,
+    identity_file: Option<&Path>,
+) -> WorkerResult<Option<Outcome>> {
+    with_presence(db, identity_file, |db, presence| {
         scan_schedules(db, None)?;
         poll_release(db)?;
-        poll_rollout(db);
-        process_one(db)
+        poll_rollout(db, presence.installation_id.as_deref());
+        process_one(db, presence.installation_id.as_deref())
     })
 }
 
 pub fn run_forever(db: &mut Connection, stop: &AtomicBool) -> WorkerResult<()> {
-    with_presence(db, |db, presence| {
-        let mut last_heartbeat = Instant::now();
-        let mut next_schedule_poll = Instant::now();
-        while !stop.load(Ordering::Relaxed) {
-            if last_heartbeat.elapsed() >= HEARTBEAT_INTERVAL {
-                presence.record(db, false);
-                last_heartbeat = Instant::now();
-            }
-            if Instant::now() >= next_schedule_poll {
-                match scan_schedules(db, None).and_then(|_| poll_release(db)) {
-                    Ok(_) => {
-                        poll_rollout(db);
-                        next_schedule_poll = Instant::now() + HEARTBEAT_INTERVAL;
-                    }
-                    Err(error) if database_is_busy(error.as_ref()) => {
-                        next_schedule_poll = Instant::now() + IDLE_WAIT
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            match process_one(db) {
-                Ok(Some(_)) => {}
-                Ok(None) => thread::sleep(IDLE_WAIT),
-                Err(error) if database_is_busy(error.as_ref()) => thread::sleep(IDLE_WAIT),
-                Err(error) => return Err(error),
-            }
+    run_forever_with_identity(db, stop, None)
+}
+
+pub fn run_forever_with_identity(
+    db: &mut Connection,
+    stop: &AtomicBool,
+    identity_file: Option<&Path>,
+) -> WorkerResult<()> {
+    let heartbeat = db
+        .path()
+        .filter(|path| !path.is_empty())
+        .map(Path::new)
+        .map(database::open)
+        .transpose()?;
+    with_presence(db, identity_file, |db, presence| {
+        let installation_id = presence.installation_id.as_deref();
+        if let Some(heartbeat) = heartbeat {
+            queue::while_heartbeating(
+                move || presence.record(&heartbeat, false),
+                || work_until_stopped(db, stop, None, installation_id),
+            )
+        } else {
+            // An in-memory connection cannot be reopened by the heartbeat thread.
+            work_until_stopped(db, stop, Some(presence), installation_id)
         }
-        Ok(())
     })
 }
 
-fn poll_release(db: &mut Connection) -> WorkerResult<()> {
-    if let Some(id) = crate::release_poll::scheduled_ids(db, now(), 1, true)?.first() {
-        crate::release_poll::check(db, id, true)?;
+fn work_until_stopped(
+    db: &mut Connection,
+    stop: &AtomicBool,
+    presence: Option<&Presence>,
+    installation_id: Option<&str>,
+) -> WorkerResult<()> {
+    let mut last_heartbeat = Instant::now();
+    let mut next_schedule_poll = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(presence) = presence
+            && last_heartbeat.elapsed() >= queue::HEARTBEAT_INTERVAL
+        {
+            presence.record(db, false);
+            last_heartbeat = Instant::now();
+        }
+        if Instant::now() >= next_schedule_poll {
+            match scan_schedules(db, None).and_then(|_| poll_release(db)) {
+                Ok(_) => {
+                    poll_rollout(db, installation_id);
+                    next_schedule_poll = Instant::now() + queue::HEARTBEAT_INTERVAL;
+                }
+                Err(error) if database_is_busy(error.as_ref()) => {
+                    next_schedule_poll = Instant::now() + IDLE_WAIT
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        match process_one(db, installation_id) {
+            Ok(Some(_)) => {}
+            Ok(None) => thread::sleep(IDLE_WAIT),
+            Err(error) if database_is_busy(error.as_ref()) => thread::sleep(IDLE_WAIT),
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
 
-fn poll_rollout(db: &mut Connection) {
-    if let Err(error) = crate::rollout_schedule::run_due_batch(db, 1)
-        && !database_is_busy(error.as_ref())
+fn poll_release(db: &mut Connection) -> WorkerResult<()> {
+    queue::scheduler::run_sqlite(db, "release-poller", |db| {
+        crate::release_poll::enqueue_due(db, now())
+    })?;
+    crate::release_poll::process_next(db)?;
+    Ok(())
+}
+
+fn poll_rollout(db: &mut Connection, installation: Option<&str>) {
+    if let Err(error) = queue::scheduler::run_sqlite(db, "rollout-scheduler", |db| {
+        crate::rollout_schedule::run_worker(db, installation)
+    }) && !database_is_busy(error.as_ref())
     {
         eprintln!("Could not process scheduled Docker rollouts: {error}");
     }
@@ -217,8 +283,20 @@ fn database_is_busy(error: &(dyn Error + 'static)) -> bool {
     )
 }
 
-fn process_one(db: &mut Connection) -> WorkerResult<Option<Outcome>> {
-    let Some(job) = queue::claim(db, QUEUE, now(), LEASE_SECONDS)? else {
+fn process_one(
+    db: &mut Connection,
+    installation_id: Option<&str>,
+) -> WorkerResult<Option<Outcome>> {
+    let job = match installation_id {
+        Some(id) => queue::claim_worker(db, id, now(), LEASE_SECONDS)?,
+        None => queue::claim_transports(
+            db,
+            &[QUEUE, queue::DOCKER_REQUEST_QUEUE],
+            now(),
+            LEASE_SECONDS,
+        )?,
+    };
+    let Some(job) = job else {
         return Ok(None);
     };
     let action = match job.kind.as_str() {
@@ -236,6 +314,14 @@ fn process_one(db: &mut Connection) -> WorkerResult<Option<Outcome>> {
         "scan-registry-image" => Some(RepositoryAction::RegistryScan),
         _ => None,
     };
+    if job.kind == crate::ansible_inventory::placed::KIND {
+        let status = crate::ansible_inventory::placed::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::release_poll::KIND {
+        let status = crate::release_poll::process(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
     if job.kind == crate::docker_base::KIND {
         let status = crate::docker_base::sqlite::process(db, &job)?;
         return Ok(Some(Outcome { id: job.id, status }));
@@ -244,16 +330,70 @@ fn process_one(db: &mut Connection) -> WorkerResult<Option<Outcome>> {
         let status = crate::registry_cleanup::sqlite::process(db, &job)?;
         return Ok(Some(Outcome { id: job.id, status }));
     }
-    if job.kind == crate::kubernetes::discovery::check::KIND {
-        let status = crate::kubernetes::discovery::check::process_sqlite(db, &job)?;
+    if matches!(
+        job.kind.as_str(),
+        crate::kubernetes::discovery::check::KIND
+            | crate::kubernetes::discovery::check::POOL_KIND
+            | crate::kubernetes::discovery::check::POOL_CLUSTER_KIND
+    ) {
+        let status =
+            crate::kubernetes::discovery::check::process_sqlite(db, &job, installation_id)?;
         return Ok(Some(Outcome { id: job.id, status }));
     }
     if job.kind == crate::executables::workflow::KIND {
         let status = crate::executables::workflow::sqlite::process(db, &job)?;
         return Ok(Some(Outcome { id: job.id, status }));
     }
+    if job.kind == crate::publication::scheduled::KIND {
+        let status = crate::publication::scheduled::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::rollout_schedule::placed::KIND {
+        let status = crate::rollout_schedule::placed::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::deployment::placed_rollback::KIND {
+        let status = crate::deployment::placed_rollback::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::deployment::placed_staging::KIND {
+        let status = crate::deployment::placed_staging::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::deployment::placed_observation::KIND {
+        let status = crate::deployment::placed_observation::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::console_changes::inventory::archive::staging::KIND {
+        let status = crate::console_changes::inventory::archive::staging::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::console_changes::inventory::archive::activate::KIND {
+        let status = crate::console_changes::inventory::archive::activate::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::console_changes::inventory::archive::observe::KIND {
+        let status = crate::console_changes::inventory::archive::observe::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::console_changes::inventory::dnf::execution::KIND {
+        let status = crate::console_changes::inventory::dnf::execution::jobs::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
     if job.kind == crate::vm_packages::KIND {
         let status = crate::vm_packages::process_sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::publication::placed::CHECK_KIND {
+        let status = crate::publication::placed::check_sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::publication::placed::KIND {
+        let status = crate::publication::placed::sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::kubernetes::ROLLOUT_JOB {
+        let status = crate::kubernetes::process_rollout(db, &job)?;
         return Ok(Some(Outcome { id: job.id, status }));
     }
     if job.kind == "scan-asset" {
@@ -270,11 +410,25 @@ fn process_one(db: &mut Connection) -> WorkerResult<Option<Outcome>> {
     }
     if job.kind == "verify-dependency" {
         use crate::independent::Outcome::*;
+        let audit = crate::independent::VerificationAudit {
+            actor: job.payload["actor"].as_str().unwrap_or_default(),
+            job: Some(job.id),
+        };
         let result = match (
             job.payload["id"].as_str(),
             job.payload["patch_sha256"].as_str(),
         ) {
-            (Some(id), Some(digest)) => crate::independent::verify(db, id, digest)?,
+            (Some(id), Some(digest))
+                if crate::independent::verification_matches(
+                    &crate::database::read::Connection::Sqlite(db),
+                    id,
+                    &job.payload,
+                    job.transport(),
+                )? =>
+            {
+                crate::independent::verify(db, id, digest, audit)?
+            }
+            (Some(_), Some(_)) => Unavailable(crate::independent::WORKER_CHANGED),
             _ => Missing,
         };
         let status = match result {
@@ -286,10 +440,15 @@ fn process_one(db: &mut Connection) -> WorkerResult<Option<Outcome>> {
                 }
             }
             Failed => fail_job(db, &job, "Independent verification failed.")?,
-            Unavailable(note) | Rejected(note) => fail_job(db, &job, note)?,
-            Missing | StructuralPassed => {
-                fail_job(db, &job, "Verification candidate unavailable.")?
+            Unavailable(note) | Rejected(note) => {
+                crate::independent::finish_without_proof(db, &job, audit, note)?
             }
+            Missing | StructuralPassed => crate::independent::finish_without_proof(
+                db,
+                &job,
+                audit,
+                "Verification candidate unavailable.",
+            )?,
         };
         return Ok(Some(Outcome { id: job.id, status }));
     }
@@ -304,7 +463,7 @@ fn process_one(db: &mut Connection) -> WorkerResult<Option<Outcome>> {
     Ok(Some(Outcome { id: job.id, status }))
 }
 
-fn fail_job(
+pub(crate) fn fail_job(
     db: &Connection,
     job: &queue::ClaimedJob,
     failure: &str,
@@ -331,7 +490,19 @@ fn process_repository(
         )
         .optional()?;
     let Some(raw) = raw else {
-        let saved = job.complete(&start, now())?;
+        let at = now();
+        let saved = job.complete(&start, at)?;
+        if saved {
+            audit_connection_outcome(
+                &start,
+                action,
+                job.id,
+                &request.connection_id,
+                at,
+                "superseded",
+                "",
+            )?;
+        }
         start.commit()?;
         return Ok(if saved { "superseded" } else { "lease_lost" });
     };
@@ -346,9 +517,23 @@ fn process_repository(
     if request.token.is_empty()
         || data["token"] != request.token
         || data["operation"] != action.operation()
+        || matches!(action, RepositoryAction::Docker)
+            && queue::repository_queue(data["inventory_worker"].as_str()) != job.transport()
         || !matches!(data["status"].as_str(), Some("queued" | "running"))
     {
-        let saved = job.complete(&start, now())?;
+        let at = now();
+        let saved = job.complete(&start, at)?;
+        if saved {
+            audit_connection_outcome(
+                &start,
+                action,
+                job.id,
+                &request.connection_id,
+                at,
+                "superseded",
+                "",
+            )?;
+        }
         start.commit()?;
         return Ok(if saved { "superseded" } else { "lease_lost" });
     }
@@ -368,6 +553,7 @@ fn process_repository(
     )?;
     start.commit()?;
 
+    let evidence_started_at = now_millis();
     let mut outcome = match action {
         RepositoryAction::Discover => {
             if data["target"]
@@ -435,6 +621,17 @@ fn process_repository(
         |row| row.get::<_, bool>(0),
     )? {
         let saved = job.complete(&write, finished)?;
+        if saved {
+            audit_connection_outcome(
+                &write,
+                action,
+                job.id,
+                &request.connection_id,
+                finished,
+                "superseded",
+                "",
+            )?;
+        }
         write.commit()?;
         return Ok(if saved { "superseded" } else { "lease_lost" });
     }
@@ -450,6 +647,7 @@ fn process_repository(
                         &write,
                         &discovery.scopes,
                         &data,
+                        (&request.connection_id, job.id),
                     )?);
                 }
                 Ok(discovery)
@@ -478,6 +676,18 @@ fn process_repository(
             })();
             if result.is_ok() {
                 write.execute_batch("RELEASE linux_inventory")?;
+                if matches!(action, RepositoryAction::Linux) {
+                    data["boot_observation"] = crate::linux_hosts::boot_observation(
+                        &host,
+                        evidence_started_at,
+                        &finished_at,
+                    );
+                    crate::vm_packages::record_reboot_sqlite(
+                        &write,
+                        &host.id,
+                        &data["boot_observation"],
+                    )?;
+                }
                 Ok(RepositoryResult::LinuxRecorded {
                     asset_id: host.id,
                     findings: report.as_ref().map(scanner::ScanReport::finding_count),
@@ -572,7 +782,7 @@ fn process_repository(
         Ok(RepositoryResult::LinuxRecorded { findings, .. }) => (
             "complete",
             match findings {
-                Some(count) => format!("{count} findings from the APT package scan."),
+                Some(count) => format!("{count} findings from the Linux package scan."),
                 None => "Linux package inventory collected.".to_owned(),
             },
         ),
@@ -628,9 +838,15 @@ fn process_repository(
         | RepositoryAction::RegistryScan
         | RepositoryAction::ClusterScan
         | RepositoryAction::LinuxScan => {
-            if let Ok(RepositoryResult::ClusterDiscovery(discovery)) = &outcome {
+            if matches!(action, RepositoryAction::Scan) {
+                record["job_id"] = json!(job.id);
+            }
+            if let Ok(RepositoryResult::Scan(scan)) = &outcome {
+                record["asset_id"] = json!(scan.asset_id);
+            } else if let Ok(RepositoryResult::ClusterDiscovery(discovery)) = &outcome {
                 record["asset_id"] = json!(discovery.asset_id);
                 record["queued_images"] = json!(queued_images);
+                record["job_id"] = json!(job.id);
             } else if let Ok(RepositoryResult::RegistryRecorded { asset_id, .. }) = &outcome {
                 record["asset_id"] = json!(asset_id);
             } else if let Ok(RepositoryResult::LinuxRecorded { asset_id, .. }) = &outcome {
@@ -640,13 +856,33 @@ fn process_repository(
             } else if let Some(asset_id) = data["last_scan"]["asset_id"].as_str() {
                 record["asset_id"] = json!(asset_id);
             }
+            if matches!(action, RepositoryAction::LinuxScan)
+                && !followup
+                && crate::connections::discovered_asset(&data).is_some()
+            {
+                record["job_id"] = json!(job.id);
+            }
             if outcome.is_err() {
                 record["failure_reason"] = json!(result);
+                if matches!(action, RepositoryAction::LinuxScan)
+                    && let Some(id) = data["last_discovery"]["asset_id"].as_str()
+                {
+                    write.execute(
+                        "UPDATE assets SET data=json_set(data,'$.scan_attempted_at',?2,'$.scan_outcome','failed')
+                         WHERE id=?1 AND kind='linux' AND json_extract(data,'$.ssh_alias')=?3
+                         AND coalesce(json_extract(data,'$.scan_attempted_at'),'')<=?2",
+                        params![id, finished_at, data["target"].as_str()],
+                    )?;
+                    record["asset_id"] = json!(id);
+                }
             }
             if followup {
                 for field in ["status", "finished_at", "failure_reason"] {
                     data["package_scan"][field] = record[field].clone();
                 }
+            }
+            if job.payload["worker_pool"].is_string() {
+                record["worker_pool"] = job.payload["worker_pool"].clone();
             }
             data["last_scan"] = record;
             let interval = data["interval"]
@@ -668,6 +904,17 @@ fn process_repository(
     )?;
     if changed == 0 {
         let saved = job.complete(&write, finished)?;
+        if saved {
+            audit_connection_outcome(
+                &write,
+                action,
+                job.id,
+                &request.connection_id,
+                finished,
+                "superseded",
+                "",
+            )?;
+        }
         write.commit()?;
         return Ok(if saved { "superseded" } else { "lease_lost" });
     }
@@ -715,8 +962,73 @@ fn process_repository(
     if !saved {
         return Ok("lease_lost");
     }
+    audit_connection_outcome(
+        &write,
+        action,
+        job.id,
+        &request.connection_id,
+        finished,
+        status,
+        &result,
+    )?;
     write.commit()?;
     Ok(status)
+}
+
+fn audit_connection_outcome(
+    tx: &rusqlite::Transaction<'_>,
+    action: RepositoryAction,
+    job: i64,
+    connection: &str,
+    at: i64,
+    status: &str,
+    note: &str,
+) -> WorkerResult<()> {
+    if matches!(action, RepositoryAction::CloudDelivery) {
+        return crate::delivery_discovery::cloud::audit_sqlite(
+            tx, connection, job, "worker", at, status, note,
+        );
+    }
+    if matches!(action, RepositoryAction::Linux) {
+        return crate::linux_hosts::audit_inventory_sqlite(
+            tx,
+            "worker",
+            at,
+            &crate::linux_hosts::inventory_audit_data(connection, job, status, note),
+        );
+    }
+    if action.connection_kind() == "cluster" {
+        return crate::worker_pools::audit_inventory_sqlite(
+            tx,
+            crate::cluster_settings::POOL_AUDIT,
+            connection,
+            job,
+            "worker",
+            at,
+            status,
+        );
+    }
+    if matches!(action, RepositoryAction::RegistryScan) {
+        return crate::worker_pools::audit_inventory_sqlite(
+            tx,
+            crate::registry_settings::POOL_SCAN_AUDIT,
+            connection,
+            job,
+            "worker",
+            at,
+            status,
+        );
+    }
+    if matches!(action, RepositoryAction::Scan | RepositoryAction::LinuxScan)
+        && let Some((asset, kind)) = tx.query_row(
+            "SELECT json_extract(data,'$.asset'),kind FROM operational_audit WHERE kind IN ('on_demand_asset_scan','scheduled_asset_scan')
+             AND json_extract(data,'$.job')=?1 AND json_extract(data,'$.outcome')='queued'",
+            [job], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ).optional()?
+    {
+        crate::asset_schedules::audit_scan_sqlite(tx, &asset, job, "worker", at, status, kind == "on_demand_asset_scan")?;
+    }
+    Ok(())
 }
 
 fn scan_checkout(db: &Connection, connection: &Value) -> WorkerResult<Result<Scan, &'static str>> {
@@ -800,10 +1112,14 @@ fn scan_checkout(db: &Connection, connection: &Value) -> WorkerResult<Result<Sca
             "The repository scan timeout is invalid. Check Scanning Settings.",
         ));
     };
-    let Ok(report) = scanner::scan_project(&files, timeout) else {
-        return Ok(Err(
-            "The scanner could not complete this repository scan. Check Trivy, its vulnerability database and the configured timeout.",
-        ));
+    let report = match scanner::scan_project(&files, timeout) {
+        Ok(report) => report,
+        Err(error) => {
+            return Ok(Err(scanner::execution_issue(
+                error.as_ref(),
+                scanner::REPOSITORY_SCAN_FAILURE,
+            )));
+        }
     };
     Ok(Ok(Scan {
         asset_id: discovery.id,
@@ -816,21 +1132,23 @@ pub(crate) fn scan_scheduled_repository(
     db: &Connection,
     id: &str,
     asset: &Value,
+    payload: &Value,
+    transport: &str,
 ) -> WorkerResult<Result<crate::asset_schedules::Evidence, &'static str>> {
     if asset["demo"] == true {
         return Ok(Err(
             "This repository requires a scan profile unavailable in the Rust worker.",
         ));
     }
-    let raw:Option<String>=db.query_row("SELECT data FROM inventory_connections WHERE kind='repository'
-        AND json_extract(data,'$.last_discovery.asset_id')=?1 AND json_extract(data,'$.target')=json_extract(?2,'$.source_url')
-        AND coalesce(json_extract(data,'$.subdirectory'),'')=coalesce(json_extract(?2,'$.subdirectory'),'') ORDER BY id LIMIT 1",
-        params![id,asset.to_string()],|row|row.get(0)).optional()?;
-    let connection = match raw {
-        Some(raw) => serde_json::from_str(&raw)?,
-        None => {
-            json!({"target":asset["path"],"subdirectory":asset["subdirectory"],"last_discovery":{"status":"complete","asset_id":id}})
-        }
+    let connection = match crate::asset_schedules::repository_scan_settings(
+        &crate::database::read::Connection::Sqlite(db),
+        id,
+        asset,
+        payload,
+        transport,
+    )? {
+        Ok(settings) => settings,
+        Err(reason) => return Ok(Err(reason)),
     };
     Ok(scan_checkout(db, &connection)?.map(|scan| scan.evidence))
 }
@@ -973,6 +1291,9 @@ pub(crate) fn inspect_checkout(data: &Value) -> Result<Discovery, &'static str> 
             return Err("Choose an application or GitOps/infrastructure repository role.");
         }
         asset_data["role"] = json!(role);
+        asset_data["helm_pin"] = data["helm_pin"].clone();
+        asset_data["argo_kustomize_pin"] = data["argo_kustomize_pin"].clone();
+        asset_data["argo_helm_pin"] = data["argo_helm_pin"].clone();
         asset_data["infra_context"] = json!(
             data["infra_context"]
                 .as_str()
@@ -1011,10 +1332,13 @@ fn remote_discovery(
     let url = checkout.origin();
     let known: Vec<String> = {
         let mut query=db.prepare("SELECT id FROM assets WHERE kind='repository' AND json_extract(data,'$.source_url')=?1
-            AND coalesce(json_extract(data,'$.subdirectory'),'')=coalesce(?2,'') ORDER BY id LIMIT 2")
+            AND coalesce(json_extract(data,'$.subdirectory'),'')=coalesce(?2,'') AND coalesce(json_extract(data,'$.branch'),'')=coalesce(?3,'') ORDER BY id LIMIT 2")
             .map_err(|_|"Could not read the recorded repository identity.")?;
         query
-            .query_map(params![url, scope], |row| row.get(0))
+            .query_map(
+                params![url, scope, crate::remote_git::configured_branch(connection)],
+                |row| row.get(0),
+            )
             .and_then(|rows| rows.collect::<rusqlite::Result<_>>())
             .map_err(|_| "Could not read the recorded repository identity.")?
     };
@@ -1028,14 +1352,18 @@ pub(crate) fn remote_identity(
 ) -> Result<Discovery, &'static str> {
     let url = checkout.origin();
     let scope = checkout.scope();
+    let branch = crate::remote_git::configured_branch(connection);
     if known.len() > 1 {
         return Err("Multiple recorded assets match this repository and scope.");
     }
-    let id = known.into_iter().next().unwrap_or_else(|| {
-        let key = scope.map_or_else(|| url.to_owned(), |scope| format!("{url}#{scope}"));
-        format!("{:x}", Sha256::digest(format!("repository/{key}")))
-    });
+    let id = known
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| remote_repository_id(url, scope, branch));
     let mut data = json!({"source_url":url,"canonical_url":url,"subdirectory":scope,"demo":false,"discovered_revision":checkout.revision()});
+    if let Some(branch) = branch {
+        data["branch"] = json!(branch);
+    }
     if let Some(role) = connection["role"]
         .as_str()
         .filter(|role| matches!(*role, "application" | "infrastructure"))
@@ -1045,11 +1373,23 @@ pub(crate) fn remote_identity(
     if let Some(context) = connection["infra_context"].as_str() {
         data["infra_context"] = json!(context);
     }
+    data["helm_pin"] = connection["helm_pin"].clone();
+    data["argo_kustomize_pin"] = connection["argo_kustomize_pin"].clone();
+    data["argo_helm_pin"] = connection["argo_helm_pin"].clone();
     Ok(Discovery {
         id,
         name: checkout.name().to_owned(),
         data,
     })
+}
+
+fn remote_repository_id(url: &str, scope: Option<&str>, branch: Option<&str>) -> String {
+    let mut key = scope.map_or_else(|| url.to_owned(), |scope| format!("{url}#{scope}"));
+    if let Some(branch) = branch {
+        key.push_str("#branch=");
+        key.push_str(branch);
+    }
+    format!("{:x}", Sha256::digest(format!("repository/{key}")))
 }
 
 fn valid_segment(segment: &str, dots: bool) -> bool {
@@ -1108,15 +1448,17 @@ pub(crate) fn git_bytes(
     let mut child = command
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
+        .env("LC_ALL", "C")
         .args(["--no-pager", "-C"])
         .arg(path)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "Git could not start on the worker host.")?;
+        .map_err(|error| crate::remote_git::git_execution_issue(error.kind()))?;
     let stdout = child.stdout.take().expect("Git stdout is piped");
+    let stderr = child.stderr.take().expect("Git stderr is piped");
     thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut output = Vec::new();
@@ -1124,6 +1466,11 @@ pub(crate) fn git_bytes(
                 .take((max_output + 1) as u64)
                 .read_to_end(&mut output)
                 .map(|_| output)
+        });
+        let diagnostic = scope.spawn(|| {
+            let mut prefix = Vec::new();
+            let _ = stderr.take(4096).read_to_end(&mut prefix);
+            prefix
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         let status = loop {
@@ -1145,6 +1492,12 @@ pub(crate) fn git_bytes(
             return Err("Git output exceeded the repository scan size limit.");
         }
         if !status.success() {
+            let prefix = diagnostic.join().unwrap_or_default();
+            if prefix.starts_with(b"fatal: detected dubious ownership ") {
+                return Err(
+                    "Git refused this checkout because it is owned by a different user. Check the worker's checkout permissions and Git safe directories.",
+                );
+            }
             return Err("Git could not read the requested checkout evidence.");
         }
         Ok(output)
@@ -1158,9 +1511,36 @@ pub(crate) fn now() -> i64 {
         .as_secs() as i64
 }
 
+pub(crate) fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_repository_identity_separates_explicit_branches() {
+        let url = "https://git.example.test/team/app.git";
+        assert_eq!(
+            remote_repository_id(url, Some("manifests"), None),
+            format!(
+                "{:x}",
+                Sha256::digest(format!("repository/{url}#manifests"))
+            )
+        );
+        assert_ne!(
+            remote_repository_id(url, Some("manifests"), Some("deploy/east")),
+            remote_repository_id(url, Some("manifests"), Some("deploy/west"))
+        );
+        assert_ne!(
+            remote_repository_id(url, Some("manifests"), None),
+            remote_repository_id(url, Some("manifests"), Some("main"))
+        );
+    }
 
     struct Checkout(std::path::PathBuf);
 

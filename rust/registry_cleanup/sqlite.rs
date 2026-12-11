@@ -2,8 +2,20 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::*;
 
-pub(crate) fn configure(db: &Transaction<'_>, form: &Form, remove: bool) -> Result<(), Error> {
+pub(crate) fn configure(
+    db: &Transaction<'_>,
+    form: &Form,
+    remove: bool,
+    actor: &str,
+) -> Result<(), Error> {
     let (key, settings) = configuration(form, remove)?;
+    let previous = raw_record(db, &key)?;
+    let (settings, event) = configure_worker(
+        &Read::Sqlite(db),
+        previous.as_deref(),
+        settings,
+        form.worker_installation.as_deref(),
+    )?;
     if let Some(data) = settings {
         db.execute(
             "INSERT INTO operator_settings(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
@@ -11,6 +23,10 @@ pub(crate) fn configure(db: &Transaction<'_>, form: &Form, remove: bool) -> Resu
         )?;
     } else {
         db.execute("DELETE FROM operator_settings WHERE id=?1", [key])?;
+    }
+    if let Some(event) = event {
+        db.execute("INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES (?1,'registry_cleanup_worker',?2,?3,?4)",
+            params![crate::connections::random_id()?, actor, crate::worker::now(), event.to_string()])?;
     }
     Ok(())
 }
@@ -172,7 +188,7 @@ pub(crate) fn process(
     transition(&tx, &key, &job, "worker")?;
     tx.commit()?;
 
-    let prepared = preflight(db, &job);
+    let prepared = preflight(db, &job, &queue.payload, queue.transport());
     let tx = db.transaction_with_behavior(Immediate)?;
     if !queue.renew(&tx, crate::worker::now(), crate::worker::LEASE_SECONDS)? {
         return Ok("lease_lost");
@@ -197,7 +213,7 @@ pub(crate) fn process(
     finish(tx, queue, &key, job, outcome)
 }
 
-fn clusters(db: &Connection) -> Result<Vec<Value>, Error> {
+pub(super) fn clusters(db: &Connection) -> Result<Vec<Value>, Error> {
     let mut query =
         db.prepare("SELECT data FROM inventory_connections WHERE kind='cluster' ORDER BY id")?;
     let rows = query.query_map([], |row| row.get::<_, String>(0))?;
@@ -207,6 +223,8 @@ fn clusters(db: &Connection) -> Result<Vec<Value>, Error> {
 fn preflight(
     db: &Connection,
     job: &Value,
+    payload: &Value,
+    transport: &str,
 ) -> Result<(manifest::Registry, Vec<Value>), &'static str> {
     use super::worker::{CHANGED, check_registry, valid_approval};
 
@@ -223,10 +241,13 @@ fn preflight(
         .filter(|raw| configuration_matches(raw, job))
         .ok_or(CHANGED)?;
     let settings: Value = serde_json::from_str(&raw).map_err(|_| CHANGED)?;
+    let clusters = clusters(db).map_err(|_| "Could not load saved Kubernetes clusters.")?;
+    if !route_matches(&settings, &clusters, job, payload, transport) {
+        return Err("The cleanup worker or Kubernetes assignments changed after approval.");
+    }
     let credential = settings["credential"].as_str().ok_or(CHANGED)?;
     let secret = crate::secrets::bundle(db, credential)
         .map_err(|_| "Could not load the managed registry cleanup credential.")?;
-    let clusters = clusters(db).map_err(|_| "Could not load saved Kubernetes clusters.")?;
     let registry = check_registry(job, &settings, &secret, &clusters, |settings| {
         crate::kubernetes::discovery::cleanup::references_with(settings, |reference| {
             crate::secrets::bundle(db, reference)

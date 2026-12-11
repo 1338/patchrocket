@@ -26,3 +26,5 @@
 !resources/
 !resources/vm-packages/
 !resources/vm-packages/apt.sh
+!resources/monitoring/
+!resources/monitoring/grafana-operations.json

@@ -1,0 +1,65 @@
+name: Rust and dashboard checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+      - name: Install Rust and browser prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsqlite3-dev libssl-dev pkg-config
+          rustup toolchain install 1.93.1 --profile minimal --component rustfmt,clippy
+          rustup override set 1.93.1
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium --only-shell
+          docker pull postgres:16-alpine
+      - name: Run Rust and Chromium checks
+        run: sh bin/check all
+      - name: Check PostgreSQL runtime evidence and committed Kustomize and Helm pins
+        run: |
+          set -euo pipefail
+          fixture_dir=$(mktemp -d)
+          postgres_fixture=
+          kubectl_fixture=
+          kustomize_fixture=
+          helm_fixture=
+          cleanup() {
+            if [[ -n "$postgres_fixture" ]]; then docker stop "$postgres_fixture" >/dev/null; fi
+            if [[ -n "$kubectl_fixture" ]]; then docker rm "$kubectl_fixture" >/dev/null; fi
+            if [[ -n "$kustomize_fixture" ]]; then docker rm "$kustomize_fixture" >/dev/null; fi
+            if [[ -n "$helm_fixture" ]]; then docker rm "$helm_fixture" >/dev/null; fi
+          }
+          trap cleanup EXIT
+
+          kubectl_image=$(awk '$1 == "FROM" && $NF == "kustomize" { print $2 }' Dockerfile)
+          kubectl_fixture=$(docker create "$kubectl_image")
+          docker cp "$kubectl_fixture:/bin/kubectl" "$fixture_dir/kubectl"
+          docker build --target kustomize-cli --tag patchrocket-test-kustomize .
+          kustomize_fixture=$(docker create patchrocket-test-kustomize)
+          docker cp "$kustomize_fixture:/usr/local/bin/kustomize" "$fixture_dir/kustomize"
+          docker build --target helm --tag patchrocket-test-helm .
+          helm_fixture=$(docker create patchrocket-test-helm)
+          docker cp "$helm_fixture:/usr/local/bin/helm" "$fixture_dir/helm"
+          chmod +x "$fixture_dir/kubectl" "$fixture_dir/kustomize" "$fixture_dir/helm"
+
+          postgres_fixture=$(docker run --rm -d -e POSTGRES_PASSWORD=fixture -p 127.0.0.1::5432 postgres:16-alpine)
+          timeout 30 bash -c 'until docker exec "$1" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do sleep 1; done' _ "$postgres_fixture"
+          postgres_address=$(docker port "$postgres_fixture" 5432/tcp)
+          printf 'postgresql://postgres:fixture@%s/postgres?sslmode=disable\n' "$postgres_address" > "$fixture_dir/dsn"
+          PATH="$fixture_dir:$PATH" PATCHROCKET_TEST_POSTGRES_DSN_FILE="$fixture_dir/dsn" cargo test --lib -- --ignored

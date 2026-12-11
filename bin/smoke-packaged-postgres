@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+image=${1:?Supply the local PatchRocket image reference.}
+initial_image=${2:-$image}
+port=${PATCHROCKET_PORT:-18090}
+restore_port=${PATCHROCKET_RESTORE_PORT:-18091}
+scratch=$(mktemp -d)
+suffix=$$
+volume="patchrocket-pg-smoke-state-$suffix"
+worker_volume="$volume-worker"
+dashboard="patchrocket-pg-smoke-dashboard-$suffix"
+worker="patchrocket-pg-smoke-worker-$suffix"
+restore_volume="$volume-restore"
+restore_dashboard="$dashboard-restore"
+restore_worker="$worker-restore"
+database=
+vault_pid=
+cleanup() {
+  if [[ -n "$vault_pid" ]]; then kill "$vault_pid" >/dev/null 2>&1 || true; wait "$vault_pid" 2>/dev/null || true; fi
+  docker rm -f "$dashboard" "$worker" "$restore_dashboard" "$restore_worker" >/dev/null 2>&1 || true
+  if [[ -n "$database" ]]; then docker stop "$database" >/dev/null 2>&1 || true; fi
+  docker volume rm "$volume" "$worker_volume" "$restore_volume" >/dev/null 2>&1 || true
+  for file in "$scratch/dsn" "$scratch/restore.dsn" "$scratch/operator.json" "$scratch/operator.json.vault" "$scratch/database.dump" "$scratch/app-secret"; do
+    if [[ -f "$file" ]]; then unlink "$file"; fi
+  done
+  rmdir "$scratch"
+}
+trap cleanup EXIT
+password=$(openssl rand -hex 24)
+database=$(docker run --rm -d -e POSTGRES_PASSWORD="$password" -p 127.0.0.1::5432 postgres:16-alpine)
+timeout 30 bash -c 'until docker exec "$1" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do sleep 0.3; done' _ "$database"
+address=$(docker port "$database" 5432/tcp)
+printf 'postgresql://postgres:%s@%s/postgres?sslmode=disable\n' "$password" "$address" > "$scratch/dsn"
+printf 'postgresql://postgres:%s@%s/restored?sslmode=disable\n' "$password" "$address" > "$scratch/restore.dsn"
+unset password
+docker volume create "$volume" >/dev/null
+docker volume create "$worker_volume" >/dev/null
+shared=(--network host --mount "type=volume,src=$volume,dst=/app/var")
+worker_state=(--network host --mount "type=volume,src=$worker_volume,dst=/app/var")
+docker run --rm -i "${shared[@]}" --entrypoint sh "$initial_image" -ec 'umask 077; cat > /app/var/db.dsn' < "$scratch/dsn"
+code=$(docker run --rm "${shared[@]}" "$initial_image" bootstrap --postgres /app/var/db.dsn)
+[[ "$code" =~ ^[a-f0-9]{40}$ ]]
+docker run --rm "${shared[@]}" --entrypoint cat "$initial_image" /app/var/app-secret > "$scratch/app-secret"
+docker run --rm -i "${worker_state[@]}" --entrypoint sh "$initial_image" -ec 'umask 077; cat > /app/var/db.dsn' < "$scratch/dsn"
+docker run --rm -i "${worker_state[@]}" --entrypoint sh "$initial_image" -ec 'umask 077; cat > /app/var/app-secret' < "$scratch/app-secret"
+docker run -d --name "$dashboard" "${shared[@]}" "$initial_image" serve --postgres /app/var/db.dsn "127.0.0.1:$port" >/dev/null
+docker run -d --name "$worker" "${worker_state[@]}" "$initial_image" worker --postgres /app/var/db.dsn --watch >/dev/null
+origin=http://127.0.0.1:$port
+curl --retry 10 --retry-connrefused --retry-delay 1 -fsS "$origin/healthz" >/dev/null
+printf '%s\n' "$code" | timeout 120 node bin/smoke-quickstart.mjs "$origin" claim-postgres "$scratch/operator.json"
+unset code
+worker_identity=$(docker exec "$worker" cat /app/var/worker-id)
+[[ "$worker_identity" =~ ^[a-f0-9]{32}$ ]]
+original_worker=$(docker inspect --format '{{.Id}}' "$worker")
+docker stop "$worker" >/dev/null
+docker run --rm "${worker_state[@]}" --entrypoint sh "$initial_image" -ec '
+    checkout=/app/var/upgrade-smoke-repository
+    git init -q "$checkout"
+    printf "%s\n" "Packaged PostgreSQL repository validation" > "$checkout/README.md"
+    printf "%s\n" "{\"resource\":{\"terraform_data\":{\"smoke\":{\"input\":\"PostgreSQL fixture\"}}}}" > "$checkout/main.tf.json"
+    git -C "$checkout" add README.md main.tf.json
+    git -C "$checkout" -c user.name="PostgreSQL smoke" -c user.email=smoke@example.invalid commit -qm "Initial fixture"
+'
+timeout 60 node bin/smoke-quickstart.mjs "$origin" queue-upgrade-work "$scratch/operator.json" '' '' "$worker_identity"
+discovery_lease() {
+    docker exec "$database" psql -U postgres --dbname=postgres -XAt -v ON_ERROR_STOP=1 \
+        -c "SELECT id, attempts, finished_at IS NOT NULL, failure IS NULL FROM rust_jobs
+            WHERE kind='discover-repository' AND queue_name='worker-installation:$worker_identity'"
+}
+pending=$(discovery_lease)
+[[ "$pending" =~ ^[0-9]+\|0\|f\|t$ ]]
+docker run --rm "${shared[@]}" "$initial_image" worker --postgres /app/var/db.dsn >/dev/null
+test "$(discovery_lease)" = "$pending"
+echo 'The worker on the dashboard volume made zero claims on the assigned job.'
+if [[ "$initial_image" != "$image" ]]; then
+    original_image=$(docker inspect --format '{{.Image}}' "$dashboard")
+    docker stop "$dashboard" >/dev/null
+    test "$(docker inspect --format '{{.State.Running}}' "$dashboard" "$worker")" = $'false\nfalse'
+    docker rm "$dashboard" >/dev/null
+    docker run --rm "${shared[@]}" "$image" migrate --postgres /app/var/db.dsn >/dev/null
+    docker run -d --name "$dashboard" "${shared[@]}" "$image" serve --postgres /app/var/db.dsn "127.0.0.1:$port" >/dev/null
+    test "$(docker inspect --format '{{.Image}}' "$dashboard")" != "$original_image"
+    echo 'The PostgreSQL upgrade stopped both old services before migration and replaced the dashboard image.'
+else
+    docker restart "$dashboard" >/dev/null
+fi
+docker rm "$worker" >/dev/null
+docker run -d --name "$worker" "${worker_state[@]}" "$image" worker --postgres /app/var/db.dsn --watch >/dev/null
+test "$(docker inspect --format '{{.Image}}' "$worker")" = "$(docker inspect --format '{{.Image}}' "$dashboard")"
+test "$(docker inspect --format '{{.Id}}' "$worker")" != "$original_worker"
+curl --retry 10 --retry-connrefused --retry-delay 1 -fsS "$origin/healthz" >/dev/null
+worker_host=$(docker inspect --format '{{.Config.Hostname}}' "$worker")
+timeout 60 node bin/smoke-quickstart.mjs "$origin" verify "$scratch/operator.json" running "$worker_host"
+test "$(docker exec "$worker" cat /app/var/worker-id)" = "$worker_identity"
+test "$(discovery_lease)" = "${pending%%|*}|1|t|t"
+echo 'The replacement worker retained its installation identity and completed the same discovery job in one attempt.'
+timeout 60 node bin/smoke-quickstart.mjs "$origin" scan-upgrade-work "$scratch/operator.json"
+node --input-type=module - "$scratch/operator.json.vault" <<'NODE' &
+import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+
+const token = randomBytes(32).toString('hex');
+const server = createServer((request, response) => {
+    if (request.method !== 'GET' || request.url !== '/v1/secret/data/repository'
+        || request.headers['x-vault-token'] !== token) {
+        response.writeHead(403).end();
+        return;
+    }
+    const value = JSON.stringify({ token: 'restore-smoke-fixture' });
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ data: { data: { value } } }));
+});
+server.listen(0, '127.0.0.1', () => {
+    const address = 'http://127.0.0.1:' + server.address().port;
+    writeFileSync(process.argv[2], JSON.stringify({ address, token }), { mode: 0o600 });
+});
+NODE
+vault_pid=$!
+timeout 10 bash -c 'until [ -s "$1" ]; do kill -0 "$2"; sleep 0.1; done' _ "$scratch/operator.json.vault" "$vault_pid"
+timeout 60 node bin/smoke-quickstart.mjs "$origin" save-restore-credential "$scratch/operator.json"
+docker exec "$dashboard" cat /app/var/app-secret | cmp -s "$scratch/app-secret" -
+docker exec "$worker" cat /app/var/app-secret | cmp -s "$scratch/app-secret" -
+echo 'Packaged PostgreSQL services retained the original key, administrator, and queued discovery across replacement.'
+docker stop "$worker" "$dashboard" >/dev/null
+
+
+docker exec "$database" pg_dump -U postgres --dbname=postgres --format=custom > "$scratch/database.dump"
+docker exec "$database" createdb -U postgres restored
+docker exec -i "$database" pg_restore -U postgres --dbname=restored --exit-on-error < "$scratch/database.dump"
+docker run --rm "${shared[@]}" --entrypoint cat "$image" /app/var/app-secret > "$scratch/app-secret"
+test -s "$scratch/app-secret"
+
+docker volume create "$restore_volume" >/dev/null
+restore=(--network host --mount "type=volume,src=$restore_volume,dst=/app/var")
+docker run --rm -i "${restore[@]}" --entrypoint sh "$image" -ec '
+    umask 077
+    test ! -e /app/var/db.dsn
+    cat > /app/var/db.dsn
+' < "$scratch/restore.dsn"
+docker run --rm -i "${restore[@]}" --entrypoint sh "$image" -ec '
+    umask 077
+    test ! -e /app/var/app-secret
+    cat > /app/var/app-secret
+' < "$scratch/app-secret"
+original_key=$(docker run --rm "${shared[@]}" --entrypoint sha256sum "$image" /app/var/app-secret)
+restored_key=$(docker run --rm "${restore[@]}" --entrypoint sha256sum "$image" /app/var/app-secret)
+test "$original_key" = "$restored_key"
+
+restore_origin="http://127.0.0.1:$restore_port"
+docker run -d --name "$restore_dashboard" "${restore[@]}" "$image" serve --postgres /app/var/db.dsn "127.0.0.1:$restore_port" >/dev/null
+curl --retry 10 --retry-connrefused --retry-delay 1 -fsS "$restore_origin/healthz" >/dev/null
+timeout 60 node bin/smoke-quickstart.mjs "$restore_origin" verify "$scratch/operator.json" stopped
+docker run -d --name "$restore_worker" "${restore[@]}" "$image" worker --postgres /app/var/db.dsn --watch >/dev/null
+restored_worker_host=$(docker inspect --format '{{.Config.Hostname}}' "$restore_worker")
+timeout 60 node bin/smoke-quickstart.mjs "$restore_origin" verify-restored-credential "$scratch/operator.json" running "$restored_worker_host"
+restored_worker_id=$(docker exec "$restore_worker" cat /app/var/worker-id)
+[[ "$restored_worker_id" =~ ^[a-f0-9]{32}$ ]]
+test "$restored_worker_id" != "$worker_identity"
+echo 'The PostgreSQL backup restored the database and application key in a fresh installation.'

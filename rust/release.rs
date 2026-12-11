@@ -132,8 +132,11 @@ const CHECKS: &[&str] = &[
 
 /// Read an existing release snapshot without collecting any new external evidence.
 pub fn get(db: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
-    let candidate = db.query_row(&format!("SELECT r.data, {TRACKER_STATUS}, r.next_at, r.lease_until, unixepoch(),
-        CASE WHEN r.next_at > 0 THEN strftime('%Y-%m-%dT%H:%M:%S+00:00', r.next_at, 'unixepoch') END,
+    use crate::release_poll::{NATIVE, POLLABLE};
+    let active = format!("({POLLABLE} AND {NATIVE})");
+    let candidate = db.query_row(&format!("SELECT r.data, {TRACKER_STATUS},
+        CASE WHEN {active} THEN r.next_at ELSE 0 END, CASE WHEN {active} THEN r.lease_until ELSE 0 END, unixepoch(),
+        CASE WHEN {active} AND r.next_at > 0 THEN strftime('%Y-%m-%dT%H:%M:%S+00:00', r.next_at, 'unixepoch') END,
         json_extract(c.data, '$.source_url'),
         (SELECT json_extract(a.data, '$.url') FROM audit a WHERE a.change_id = c.id AND a.kind = 'export' ORDER BY a.id DESC LIMIT 1)
         FROM release_tracking r JOIN changes c ON c.id = r.id WHERE r.id = ?1"), [id], |row| {
@@ -188,6 +191,12 @@ fn snapshot(candidate: Option<Snapshot>) -> rusqlite::Result<Option<Value>> {
             if let Some(passed) = passed {
                 item["passed"] = json!(passed);
             }
+            if let Some(revisions) = evidence
+                .get("argo_source_revisions")
+                .and_then(Value::as_array)
+            {
+                item["argo_source_revisions"] = json!(revisions);
+            }
             Some(item)
         })
         .collect::<Vec<_>>();
@@ -198,7 +207,8 @@ fn snapshot(candidate: Option<Snapshot>) -> rusqlite::Result<Option<Value>> {
     };
     let tracking = json!({
         "status":status,"note":note,"stage":result["stage"].as_str(),"checked_at":result["checked_at"].as_str(),
-        "next_at":next_date,"due":next > 0 && next <= now,"checking":lease > now,"checks":checks,"invalid_terminal":mismatched
+        "next_at":next_date,"due":next > 0 && next <= now,"checking":lease > now,"checks":checks,"invalid_terminal":mismatched,
+        "poll_hold": data["poll_hold"].as_str()
     });
     let publication = source
         .as_deref()

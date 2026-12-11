@@ -102,8 +102,11 @@ pub fn initialize(path: &Path) -> Result<Connection, Box<dyn std::error::Error +
         return Err(error.into());
     }
     let mut db = open(path)?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
-    let transaction = db.transaction()?;
+    let journal_mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if journal_mode != "wal" {
+        db.pragma_update(None, "journal_mode", "WAL")?;
+    }
+    let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     install_sqlite(&transaction)?;
     transaction.commit()?;
     Ok(db)
@@ -111,8 +114,19 @@ pub fn initialize(path: &Path) -> Result<Connection, Box<dyn std::error::Error +
 
 fn install_sqlite(db: &Connection) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     db.execute_batch(include_str!("schema.sql"))?;
+    let has_revision: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('provisioning_link_files') WHERE name='revision')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_revision {
+        db.execute_batch(
+            "ALTER TABLE provisioning_link_files ADD COLUMN revision TEXT NOT NULL DEFAULT ''",
+        )?;
+    }
     crate::auth::install(db)?;
     db.execute_batch(crate::queue::SCHEMA)?;
+    db.execute_batch(crate::console_changes::inventory::archive::staging::SCHEMA)?;
     db.execute_batch(crate::executables::workflow::sqlite::ARTIFACT_SCHEMA)?;
     Ok(())
 }
@@ -120,6 +134,26 @@ fn install_sqlite(db: &Connection) -> Result<(), Box<dyn std::error::Error + Sen
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
+
+    #[test]
+    fn initialization_waits_for_an_active_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("concurrent.db");
+        let mut writer = super::initialize(&path).unwrap();
+        let lock = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let initializer = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            super::initialize(&path).map(|_| ())
+        });
+        waiting.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!initializer.is_finished());
+        lock.commit().unwrap();
+        initializer.join().unwrap().unwrap();
+    }
 
     #[test]
     fn schema_preserves_existing_data_when_reapplied() {

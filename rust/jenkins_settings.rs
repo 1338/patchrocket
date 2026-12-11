@@ -44,32 +44,42 @@ pub(crate) fn editor(data: &mut Value, server: Option<&str>) {
     }
 }
 
-pub(crate) fn save(db: &rusqlite::Connection, form: &Form) -> Result<()> {
+pub(crate) fn save(db: &rusqlite::Transaction<'_>, form: &Form, actor: &str) -> Result<()> {
     update_sqlite(
         db,
         form.endpoint.trim(),
         form.reference.trim(),
         form.action == "remove-jenkins",
+        actor,
     )
     .map(drop)
 }
 
 pub(crate) fn update_sqlite(
-    db: &rusqlite::Connection,
+    db: &rusqlite::Transaction<'_>,
     endpoint: &str,
     reference: &str,
     remove: bool,
+    actor: &str,
 ) -> Result<String> {
     let (server, id, record) = settings(endpoint, reference, remove)?;
-    if let Some(record) = record {
+    let changed = if let Some(record) = record {
         db.execute(
-            "INSERT INTO operator_settings(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+            "INSERT INTO operator_settings(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE operator_settings.data <> excluded.data",
             rusqlite::params![id, record],
-        )?;
+        )?
     } else {
         db.execute(
             "DELETE FROM operator_settings WHERE id=?1 OR (id LIKE 'jenkins:%' AND json_extract(data,'$.server')=?2)",
             rusqlite::params![id, server],
+        )?
+    };
+    if changed > 0 {
+        let (id, now, data) = credential_event(&server, remove)?;
+        db.execute(
+            "INSERT INTO operational_audit (id,kind,actor,created_at,data)
+             VALUES (?1,'jenkins_credential_changed',?2,?3,?4)",
+            rusqlite::params![id, actor, now, data],
         )?;
     }
     Ok(server)
@@ -80,20 +90,37 @@ pub(crate) fn update_postgres(
     endpoint: &str,
     reference: &str,
     remove: bool,
+    actor: &str,
 ) -> Result<String> {
     let (server, id, record) = settings(endpoint, reference, remove)?;
-    if let Some(record) = record {
+    let changed = if let Some(record) = record {
         tx.execute(
-            "INSERT INTO operator_settings(id,data) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+            "INSERT INTO operator_settings(id,data) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE operator_settings.data <> excluded.data",
             &[&id,&record],
-        )?;
+        )?
     } else {
         tx.execute(
             "DELETE FROM operator_settings WHERE id=$1 OR (id LIKE 'jenkins:%' AND data::jsonb->>'server'=$2)",
             &[&id,&server],
+        )?
+    };
+    if changed > 0 {
+        let (id, now, data) = credential_event(&server, remove)?;
+        tx.execute(
+            "INSERT INTO operational_audit (id,kind,actor,created_at,data)
+             VALUES ($1,'jenkins_credential_changed',$2,$3,$4)",
+            &[&id, &actor, &now, &data],
         )?;
     }
     Ok(server)
+}
+
+fn credential_event(server: &str, remove: bool) -> Result<(String, i64, String)> {
+    Ok((
+        crate::auth::random_hex::<16>()?,
+        crate::worker::now(),
+        json!({"server":server,"action":if remove {"removed"} else {"saved"}}).to_string(),
+    ))
 }
 
 fn settings(

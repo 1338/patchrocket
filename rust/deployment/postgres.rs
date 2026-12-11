@@ -9,7 +9,7 @@ fn approval(db: &mut impl GenericClient, id: &str) -> Result<Option<String>, Err
        ORDER BY id DESC LIMIT 1",&[&id])?.map(|row|row.try_get(0)).transpose()?)
 }
 
-fn approved(
+pub(super) fn approved(
     db: &mut impl GenericClient,
     id: &str,
 ) -> Result<Result<ApprovedCandidate, StageOutcome>, Error> {
@@ -43,7 +43,7 @@ fn approved(
     )
 }
 
-pub(super) fn load_stage_at(
+pub(crate) fn load_stage_at(
     db: &mut impl GenericClient,
     id: &str,
     status: &str,
@@ -78,6 +78,15 @@ pub(crate) fn stage(db: &mut Client, id: &str, reference: &str) -> Result<StageO
             reason: "Supply a local Docker image reference.",
         });
     }
+    if placed_observation::busy_kind(
+        &crate::database::read::Connection::borrowed_postgres(db),
+        id,
+        placed_staging::KIND,
+    )? {
+        return Ok(StageOutcome::Held {
+            reason: placed_staging::BUSY,
+        });
+    }
     let approved_candidate = match approved(db, id)? {
         Ok(candidate) => candidate,
         Err(outcome) => return Ok(outcome),
@@ -105,7 +114,31 @@ pub(crate) fn stage(db: &mut Client, id: &str, reference: &str) -> Result<StageO
             reason: "The approved change advanced while scanning the rebuilt image.",
         });
     }
-    let at = timestamp(&mut tx)?;
+    if placed_observation::busy_kind(
+        &crate::database::read::Connection::borrowed_generic(&mut tx),
+        id,
+        placed_staging::KIND,
+    )? {
+        return Ok(StageOutcome::Held {
+            reason: placed_staging::BUSY,
+        });
+    }
+    let outcome = record_stage_in(&mut tx, id, reference, &approved_candidate, assessed, None)?;
+    if matches!(outcome, StageOutcome::Staged { .. }) {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+pub(super) fn record_stage_in(
+    tx: &mut ::postgres::Transaction<'_>,
+    id: &str,
+    reference: &str,
+    approved_candidate: &ApprovedCandidate,
+    assessed: AssessedImage,
+    placement: Option<&placed_observation::Evidence<'_>>,
+) -> Result<StageOutcome, Error> {
+    let at = timestamp(tx)?;
     let source = assessed.report.source();
     let image = assessed.image;
     let asset = sha256(format!("image/{}", image.digest).as_bytes());
@@ -124,17 +157,19 @@ pub(crate) fn stage(db: &mut Client, id: &str, reference: &str) -> Result<StageO
         }
         None => json!({}),
     };
-    let Some((data, repo_digests)) = staged_asset(previous, &image, reference, &approved_candidate)
+    let Some((mut data, repo_digests)) =
+        staged_asset(previous, &image, reference, approved_candidate)
     else {
         return Ok(StageOutcome::Held {
             reason: "Existing image inventory data is invalid.",
         });
     };
+    placed_staging::stage_image_scope(&mut data, placement);
     let data = data.to_string();
     tx.execute("INSERT INTO assets(id,kind,name,observed_at,data) VALUES ($1,'image',$2,$3,$4)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name,observed_at=excluded.observed_at,data=excluded.data",
         &[&asset,&reference,&at,&data])?;
-    scanner::record_asset_postgres(&mut tx, &asset, &data, None, &assessed.report, &at)?;
+    scanner::record_asset_postgres(tx, &asset, &data, None, &assessed.report, &at)?;
     tx.execute("INSERT INTO asset_links(source_id,target_id,kind,observed_at,discovery)
         VALUES ($1,$2,'BUILT_FROM',$3,'Operator build attestation')
         ON CONFLICT(source_id,target_id,kind) DO UPDATE SET observed_at=excluded.observed_at,discovery=excluded.discovery",
@@ -142,25 +177,24 @@ pub(crate) fn stage(db: &mut Client, id: &str, reference: &str) -> Result<StageO
     let mut change: Value = serde_json::from_str(&approved_candidate.raw)?;
     change["candidate_image"] = json!(image.digest);
     change["candidate_registry_digests"] = json!(repo_digests);
+    placed_staging::stage_change_scope(&mut change, placement);
     tx.execute(
         "UPDATE changes SET status='monitoring',data=$2 WHERE id=$1",
         &[&id, &change.to_string()],
     )?;
     event(
-        &mut tx,
+        tx,
         id,
         "transition",
         json!({"to":"monitoring","note":"Rebuilt image scanned. Waiting to observe the replacement running."}),
     )?;
-    event(
-        &mut tx,
-        id,
-        "check",
-        json!({"label":"Rebuilt image scan","passed":true,"round":0,"source":source,
+    let mut evidence = json!({"label":"Rebuilt image scan","passed":true,"round":0,"source":source,
         "log":format!("{source} · {}",image.digest),"image":image.digest,"package":approved_candidate.package,
-        "advisories":approved_candidate.advisories}),
-    )?;
-    tx.commit()?;
+        "advisories":approved_candidate.advisories});
+    if let Some(placement) = placement {
+        placed_observation::decorate_evidence(&mut evidence, placement);
+    }
+    event(tx, id, "check", evidence)?;
     Ok(StageOutcome::Staged {
         image: image.digest,
     })
@@ -176,6 +210,14 @@ pub(crate) fn observe(db: &mut Client, id: &str, container: &str) -> Result<Outc
         Ok(stage) => stage,
         Err(outcome) => return Ok(outcome),
     };
+    if placed_observation::busy(
+        &crate::database::read::Connection::borrowed_postgres(db),
+        id,
+    )? {
+        return Ok(Outcome::Held {
+            reason: "A Docker runtime verification is already queued for this remediation.",
+        });
+    }
     let observation = inspect(container);
     let mut tx = db
         .build_transaction()
@@ -187,20 +229,43 @@ pub(crate) fn observe(db: &mut Client, id: &str, container: &str) -> Result<Outc
             reason: "The staged change advanced while inspecting Docker. Refresh before retrying.",
         });
     }
-    let (verified, evidence) = runtime_evidence(&stage, &observation);
-    event(&mut tx, id, "check", evidence)?;
+    if placed_observation::busy(
+        &crate::database::read::Connection::borrowed_generic(&mut tx),
+        id,
+    )? {
+        return Ok(Outcome::Held {
+            reason: "A Docker runtime verification is already queued for this remediation.",
+        });
+    }
+    let outcome = record_observation_in(&mut tx, id, &stage, observation, None)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+pub(super) fn record_observation_in(
+    tx: &mut ::postgres::Transaction<'_>,
+    id: &str,
+    stage: &Stage,
+    observation: Result<Runtime, &'static str>,
+    placement: Option<&placed_observation::Evidence<'_>>,
+) -> Result<Outcome, Error> {
+    let (verified, mut evidence) = runtime_evidence(stage, &observation);
+    if let Some(placement) = placement {
+        placed_observation::decorate_evidence(&mut evidence, placement);
+    }
+    event(tx, id, "check", evidence)?;
     let outcome = match observation {
         Err(reason) => Outcome::InspectionFailed { reason },
         Ok(_) if !verified => Outcome::Unmatched,
         Ok(_) => {
             let mut data: Value = serde_json::from_str(&stage.raw)?;
-            data["deployed_at"] = json!(timestamp(&mut tx)?);
+            data["deployed_at"] = json!(timestamp(tx)?);
             tx.execute(
                 "UPDATE changes SET status='deployed',data=$2 WHERE id=$1",
                 &[&id, &data.to_string()],
             )?;
             event(
-                &mut tx,
+                tx,
                 id,
                 "transition",
                 json!({"to":"deployed","note":"Observed the verified image digest in a running container."}),
@@ -208,7 +273,6 @@ pub(crate) fn observe(db: &mut Client, id: &str, container: &str) -> Result<Outc
             Outcome::Verified
         }
     };
-    tx.commit()?;
     Ok(outcome)
 }
 

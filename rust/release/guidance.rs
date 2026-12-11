@@ -50,7 +50,6 @@ pub(crate) fn decorate(
     if admin && release["url"].is_string() {
         release["polling_settings_url"] = json!(polling);
     }
-    let postgres = !matches!(db, Connection::Sqlite(_));
     if eligible
         && change["source_url"]
             .as_str()
@@ -63,7 +62,7 @@ pub(crate) fn decorate(
     if raw.is_none() {
         return Ok(());
     }
-    release["jenkins"] = jenkins(db, settings, admin, postgres)?;
+    release["jenkins"] = jenkins(db, settings, admin)?;
     match result["stage"].as_str() {
         Some("Harbor") => {
             if let Some(host) = registry_host(change) {
@@ -186,7 +185,7 @@ fn editor(
     Ok(())
 }
 
-fn jenkins(db: &Connection<'_>, settings: &Value, admin: bool, postgres: bool) -> Result<Value> {
+fn jenkins(db: &Connection<'_>, settings: &Value, admin: bool) -> Result<Value> {
     let Some(job) = settings["jenkins_job"]
         .as_str()
         .and_then(release_poll::jenkins_job)
@@ -212,11 +211,7 @@ fn jenkins(db: &Connection<'_>, settings: &Value, admin: bool, postgres: bool) -
     };
     let url = admin.then(|| {
         settings_url(
-            if postgres {
-                "/settings/delivery-discovery"
-            } else {
-                "/settings/release-polling"
-            },
+            crate::delivery_discovery::PATH,
             "jenkins",
             &server,
             "#jenkins-credentials",

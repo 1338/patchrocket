@@ -105,22 +105,38 @@ fn app(context: &str, namespace: &str, value: &Value) -> Result<Application, &'s
             repositories.insert(key);
         }
         let helm = &source["helm"];
-        let image_tag = helm["parameters"]
+        let tag_parameter = helm["parameters"]
             .as_array()
             .into_iter()
             .flatten()
             .rev()
-            .find(|parameter| parameter["name"] == "image.tag")
-            .map(|parameter| text(parameter, "value"))
-            .unwrap_or_else(|| text(&helm["valuesObject"]["image"], "tag"));
+            .find(|parameter| parameter["name"] == "image.tag");
+        let (image_tag, image_tag_origin) = match tag_parameter {
+            Some(parameter) => (text(parameter, "value"), "parameter"),
+            None => (text(&helm["valuesObject"]["image"], "tag"), "values_object"),
+        };
+        let source_strings = |values: &Value| {
+            values
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|value| {
+                    !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
         let synced = status["sync"]["revisions"][index]
             .as_str()
             .filter(|value| committed::revision_id(value))
             .or_else(|| (index == 0).then(|| text(&status["sync"], "revision")));
         sources.push(json!({"repository":repository,"path":text(source,"path"),"chart":text(source,"chart"),
             "ref":text(source,"ref"),"revision":text(source,"targetRevision"),"synced_revision":synced,
-            "release":text(helm,"releaseName"),"image_tag":image_tag,"values_files":helm["valueFiles"].as_array()
-                .into_iter().flatten().filter_map(Value::as_str).filter(|value| value.len() <= 512 && !value.chars().any(char::is_control)).collect::<Vec<_>>()}));
+            "release":text(helm,"releaseName"),"image_tag":image_tag,
+            "image_tag_origin":(!image_tag.is_empty()).then_some(image_tag_origin),
+            "values_files":source_strings(&helm["valueFiles"]),
+            "kustomize_images":source_strings(&source["kustomize"]["images"])}));
     }
     let resources = status["resources"]
         .as_array()
@@ -145,17 +161,98 @@ fn app(context: &str, namespace: &str, value: &Value) -> Result<Application, &'s
         .iter()
         .map(|(namespace, kind, name)| json!({"namespace":namespace,"kind":kind,"name":name}))
         .collect::<Vec<_>>();
-    let observation = json!({"namespace":namespace,"name":name,"file":null,"sources":sources,
+    let mut observation = json!({"namespace":namespace,"name":name,"file":null,"sources":sources,
         "resources":resource_data,"destination":destination,"cluster":if server.is_empty() { cluster } else { &server },
         "in_cluster":in_cluster,"sync":text(&status["sync"],"status"),"health":text(&status["health"],"status")});
+    let operation = &status["operationState"];
+    let result = &operation["syncResult"];
+    let phase = text(operation, "phase");
+    if !phase.is_empty() {
+        let initiator = &operation["operation"]["initiatedBy"];
+        let revisions = result["revisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(result["revision"].as_str())
+            .filter(|revision| committed::revision_id(revision))
+            .collect::<BTreeSet<_>>();
+        observation["sync_operation"] = json!({
+            "phase":phase,"actor":text(initiator,"username"),
+            "automated":initiator["automated"] == true,"finished_at":text(operation,"finishedAt"),
+            "revisions":revisions
+        });
+    }
     Ok(Application {
-        id: asset_id("argo-application", &format!("{context}/{namespace}/{name}")),
+        id: application_id(context, namespace, name),
         name: name.into(),
         data: observation,
         repositories,
         resources,
         declared: false,
     })
+}
+
+pub(crate) fn application_id(context: &str, namespace: &str, name: &str) -> String {
+    asset_id("argo-application", &format!("{context}/{namespace}/{name}"))
+}
+
+#[cfg(test)]
+#[test]
+fn latest_sync_operation_keeps_its_own_revision_and_actor() {
+    let revision = "a".repeat(40);
+    let value = json!({
+        "kind":"Application","apiVersion":"argoproj.io/v1alpha1",
+        "metadata":{"namespace":"argocd","name":"production"},
+        "status":{
+            "sync":{"status":"OutOfSync","revision":"b".repeat(40)},
+            "operationState":{
+                "phase":"Succeeded","finishedAt":"2026-12-09T10:00:00Z",
+                "operation":{"initiatedBy":{"username":"release-operator"}},
+                "syncResult":{"revision":revision}
+            }
+        }
+    });
+    let application = app("prod", "argocd", &value).unwrap();
+    let observation = &application.data;
+    assert_eq!(observation["sync"], "OutOfSync");
+    assert_eq!(
+        observation["sync_operation"],
+        json!({
+            "phase":"Succeeded","finished_at":"2026-12-09T10:00:00Z",
+            "actor":"release-operator","automated":false,"revisions":[revision]
+        })
+    );
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../../schema.sql")).unwrap();
+    let mut store = Store::Sqlite(&db);
+    for _ in 0..2 {
+        record_sync_operation(&mut store, &application, "prod", "argocd").unwrap();
+    }
+    let (count, actor, evidence): (i64, String, String) = db
+        .query_row(
+            "SELECT count(*), max(actor), max(data) FROM operational_audit WHERE kind=?",
+            [crate::operational_audit::ARGO_SYNC],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((count, actor.as_str()), (1, "release-operator"));
+    let evidence: Value = serde_json::from_str(&evidence).unwrap();
+    assert_eq!(evidence["asset"], application.id);
+    assert_eq!(evidence["operation"]["revisions"], json!([revision]));
+    let report = crate::operational_audit::report(
+        &crate::database::read::Connection::Sqlite(&db),
+        &std::collections::HashMap::from([
+            ("kind".into(), crate::operational_audit::ARGO_SYNC.into()),
+            ("target".into(), application.id),
+        ]),
+    )
+    .unwrap();
+    let events = report["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["actor"], "release-operator");
+    assert_eq!(events[0]["argo_application"], "production");
+    assert!(events[0]["outcome"].as_str().unwrap().contains(&revision));
 }
 
 pub(super) enum TraceDb<'a> {
@@ -168,6 +265,7 @@ pub(super) fn collect(
     inventory: &Inventory,
     argo_namespace: Option<&str>,
     entries: Vec<Value>,
+    build_trace: bool,
 ) -> Result<Trace, &'static str> {
     let mut trace = Trace {
         argo_namespace: argo_namespace.map(str::to_owned),
@@ -246,8 +344,13 @@ pub(super) fn collect(
     if resources.is_empty() && releases.is_empty() {
         return Ok(trace);
     }
-    let repositories = registered(&mut db)
-        .map_err(|_| "Could not read the registered application repositories for build tracing.")?;
+    let repositories = if build_trace {
+        registered(&mut db).map_err(
+            |_| "Could not read the registered application repositories for build tracing.",
+        )?
+    } else {
+        BTreeMap::new()
+    };
     let mut cache = BTreeMap::new();
     let mut budget = 32;
     for (namespace, data) in &inventory.namespaces {
@@ -634,6 +737,7 @@ impl Trace {
             clear_app_observations(store, context, namespace, &ids)?;
             for mut app in self.apps.into_iter().filter(|app| !app.declared) {
                 app.data["observed_at"] = json!(at);
+                record_sync_operation(store, &app, context, namespace)?;
                 store.store(
                     &app.id,
                     "argo-application",
@@ -700,6 +804,47 @@ impl Trace {
         }
         Ok(traces.values().map(BTreeMap::len).sum())
     }
+}
+
+fn record_sync_operation(
+    store: &mut Store<'_, '_>,
+    app: &Application,
+    context: &str,
+    namespace: &str,
+) -> Result<(), Error> {
+    let operation = &app.data["sync_operation"];
+    let Ok(finished) = chrono::DateTime::parse_from_rfc3339(text(operation, "finished_at")) else {
+        return Ok(());
+    };
+    let id = asset_id(
+        "argo-sync-operation",
+        &format!("{}/{}", app.id, finished.to_utc().to_rfc3339()),
+    );
+    let actor = match text(operation, "actor") {
+        "" if operation["automated"] == true => "Automated",
+        "" => "Unknown",
+        actor => actor,
+    };
+    let data = json!({
+        "asset":app.id,"application":app.name,"context":context,"namespace":namespace,
+        "operation":operation
+    })
+    .to_string();
+    let observed = crate::worker::now();
+    let kind = crate::operational_audit::ARGO_SYNC;
+    match store {
+        Store::Sqlite(db) => db.execute(
+            "INSERT INTO operational_audit (id,kind,actor,created_at,data)
+             VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
+            params![id, kind, actor, observed, data],
+        )?,
+        Store::Postgres(db) => db.execute(
+            "INSERT INTO operational_audit (id,kind,actor,created_at,data)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING",
+            &[&id, &kind, &actor, &observed, &data],
+        )? as usize,
+    };
+    Ok(())
 }
 
 fn unchanged(store: &mut Store<'_, '_>, source: &Source) -> Result<bool, Error> {
@@ -942,6 +1087,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn records_application_image_overrides_on_the_source_that_defines_them() {
+        let value = json!({
+            "kind":"Application","apiVersion":"argoproj.io/v1alpha1",
+            "metadata":{"namespace":"argocd","name":"shop"},
+            "spec":{"sources":[
+                {"repoURL":"https://charts.example.test","chart":"shop","helm":{
+                    "parameters":[{"name":"image.tag","value":"old"},{"name":"image.tag","value":"candidate"}],
+                    "valuesObject":{"image":{"tag":"inline"}}
+                }},
+                {"repoURL":"https://git.example.test/team/gitops","path":"overlays/demo",
+                    "kustomize":{"images":["shop=example.test/team/shop:next","invalid\nentry",42]}},
+                {"repoURL":"https://git.example.test/team/other","helm":{
+                    "valuesObject":{"image":{"tag":"inline"}}
+                }}
+            ]}
+        });
+        let live = app("demo", "argocd", &value).unwrap().data;
+        let committed = static_application(&value, "apps/shop.yaml").unwrap();
+        assert_eq!(live["sources"], committed["sources"]);
+        assert_eq!(live["sources"][0]["image_tag"], "candidate");
+        assert_eq!(live["sources"][0]["image_tag_origin"], "parameter");
+        assert_eq!(live["sources"][0]["kustomize_images"], json!([]));
+        assert_eq!(
+            live["sources"][1]["kustomize_images"],
+            json!(["shop=example.test/team/shop:next"])
+        );
+        assert_eq!(live["sources"][2]["image_tag"], "inline");
+        assert_eq!(live["sources"][2]["image_tag_origin"], "values_object");
+    }
+
+    #[test]
     fn sqlite_traces_a_running_image_to_committed_source_and_reconciles_its_scope() {
         let scratch = tempfile::tempdir().unwrap();
         let checkout = scratch.path();
@@ -1025,6 +1201,7 @@ mod tests {
                                 name: "app".into(),
                                 image: digest.clone(),
                                 reference: format!("{image}:{revision}"),
+                                declared_image: None,
                                 running,
                                 ready: running,
                             }],
@@ -1036,7 +1213,7 @@ mod tests {
             .into(),
         };
         let mut observed = inventory(true);
-        observed.trace = collect(TraceDb::Sqlite(&db), &observed, None, Vec::new()).unwrap();
+        observed.trace = collect(TraceDb::Sqlite(&db), &observed, None, Vec::new(), true).unwrap();
         let tx = db.transaction().unwrap();
         let result = super::record(&tx, observed, "now").unwrap();
         assert_eq!(result.build_traces, 1);
@@ -1054,7 +1231,7 @@ mod tests {
         tx.commit().unwrap();
 
         let mut observed = inventory(false);
-        observed.trace = collect(TraceDb::Sqlite(&db), &observed, None, Vec::new()).unwrap();
+        observed.trace = collect(TraceDb::Sqlite(&db), &observed, None, Vec::new(), true).unwrap();
         let tx = db.transaction().unwrap();
         let result = super::record(&tx, observed, "later").unwrap();
         assert_eq!(result.build_traces, 0);

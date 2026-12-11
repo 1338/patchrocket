@@ -1,3 +1,4 @@
+import { MaintenanceWindow } from './maintenance-window.jsx';
 import { useEffect, useLayoutEffect, useState } from 'preact/hooks';
 import { useResource } from './api.js';
 import { Pager, Table } from './inventory.jsx';
@@ -24,7 +25,7 @@ export function vmPackageStatus(status) {
 }
 
 function active(snapshot) {
-    return busy.includes(snapshot?.job?.status) || snapshot?.followup_scan?.busy === true;
+    return busy.includes(snapshot?.job?.status) || snapshot?.followup_scan?.busy === true || snapshot?.inventory_pending === true;
 }
 
 function isSnapshot(snapshot) {
@@ -52,15 +53,44 @@ function RecordedTime({ value }) {
     return <time dateTime={time.toISOString()}>{time.toLocaleString(undefined, { timeZone: 'UTC' })} UTC</time>;
 }
 
-function PackageEvidence({ job }) {
-    const { plan, observed } = job;
-    if (!plan) return null;
+function CanaryEvidence({ evidence, label }) {
+    if (!evidence) return null;
+    const url = '/assets/' + encodeURIComponent(evidence.asset) + '/package-updates?attempt='
+        + encodeURIComponent(evidence.attempt) + '#' + eventsSection;
+    return <div><dt>{label}</dt><dd>
+        <a href={url}>Canary attempt</a> · <code>{evidence.version}</code>
+        <br/>Health observed · <RecordedTime value={evidence.observed_at}/>
+        {evidence.reboot_observed && <> · Reboot observed</>}
+        {evidence.service?.unit && <><br/><code>{evidence.service.unit}</code> · {evidence.service.state}</>}
+        {evidence.health?.url && <><br/><code>{evidence.health.url}</code> · HTTP {evidence.health.status}</>}
+    </dd></div>;
+}
+
+function PackageEvidence({ job, historyUrl }) {
+    const { plan, observed, health_clearance: clearance } = job;
+    if (!plan && !clearance) return null;
     return <dl class="facts">
-        <div><dt>Package</dt><dd><code>{plan.name}:{plan.architecture}</code></dd></div>
-        <div><dt>Installed when planned</dt><dd><code>{plan.previous}</code></dd></div>
-        <div><dt>Target version</dt><dd><code>{plan.version}</code></dd></div>
+        {plan && <>
+            <div><dt>Package</dt><dd><code>{plan.name}:{plan.architecture}</code></dd></div>
+            <div><dt>Installed when planned</dt><dd><code>{plan.previous}</code></dd></div>
+            <div><dt>Target version</dt><dd><code>{plan.version}</code></dd></div>
+        </>}
         {observed && <div><dt>Observed after update</dt>
             <dd><code>{observed.version}</code> · <RecordedTime value={observed.at}/></dd></div>}
+        {typeof observed?.reboot_marker === 'boolean' && <div><dt>Reboot marker</dt>
+            <dd>{observed.reboot_marker ? 'Host reports a reboot is required' : 'No reboot marker observed'}</dd>
+        </div>}
+        {clearance && <div><dt>Health checks cleared before planning</dt>
+            <dd><RecordedTime value={clearance.observed_at}/>
+                {historyUrl && clearance.attempt && <> · <a href={historyUrl.split('#')[0]
+                    + '?attempt=' + encodeURIComponent(clearance.attempt) + '#' + eventsSection}>Previous attempt</a></>}
+                {clearance.reboot_observed && <> · Reboot observed</>}
+                {clearance.service?.unit && <><br/><code>{clearance.service.unit}</code> · {clearance.service.state}</>}
+                {clearance.health?.url && <><br/><code>{clearance.health.url}</code> · HTTP {clearance.health.status}</>}
+            </dd>
+        </div>}
+        <CanaryEvidence label="Canary evidence at approval" evidence={job.approval_canary}/>
+        <CanaryEvidence label="Canary evidence before APT ran" evidence={job.execution_canary}/>
     </dl>;
 }
 
@@ -112,23 +142,35 @@ export function VmPackageHistory({ data }) {
         {evidence && <>
             <section class="panel" id={attemptSection} tabIndex={-1} aria-label="Recorded package update">
                 <header><div><h2 class="mono anywhere">{evidence.job.package}</h2>
-                    <p>{vmPackageStatus(evidence.job.status)}</p><small>Attempt <code>{evidence.job.id.slice(0, 8)}</code></small></div></header>
+                    <p>{evidence.job.rollback_of && "Rollback · "}{vmPackageStatus(evidence.job.status)}</p><small>Attempt <code>{evidence.job.id.slice(0, 8)}</code></small></div></header>
                 <div class="settings-content actions">
                     <a href={history_url}>← Update history</a>
                     <a href={asset_url}>Open current package panel</a>
                     <CopyLink href={location.pathname + '?attempt=' + evidence.job.id + '#' + attemptSection} label="Copy attempt link"/>
                 </div>
-                <PackageEvidence job={evidence.job}/>
+                {evidence.job.batch && <p class="settings-content actions">
+                    <a href={'/settings/linux-hosts?batch=' + encodeURIComponent(evidence.job.batch)}>View package batch</a><a href={'/settings/audit?' + new URLSearchParams({
+                    kind: 'linux_package_batch_plan', target: evidence.job.batch,
+                })}>View batch preparation audit</a></p>}
+                {evidence.job.rollback_of && <p class="settings-content"><a href={history_url.split('#')[0] + '?attempt='
+                    + encodeURIComponent(evidence.job.rollback_of) + '#' + attemptSection}>Original update</a></p>}
+                <PackageEvidence job={evidence.job} historyUrl={history_url}/>
             </section>
             <Table id={eventsSection} tabIndex={-1} aria-labelledby={eventsSection + '-title'} class="panel package-history"
                 header={<header><h2 id={eventsSection + '-title'}>Recorded package events</h2></header>}
                 columns={['State', 'Recorded']}
                 empty="No package events on this page.">
                 {evidence.events.map(event => <tr key={event.id}>
-                    <td class="anywhere">{event.status === 'apply_queued' ? 'Approved and queued' : vmPackageStatus(event.status)}
-                        {event.result && <small class="anywhere">{event.result}</small>}
+                    <td class="anywhere">{event.kind === 'vm_package.reboot_observed' ? 'Reboot observed in host inventory'
+                        : event.kind === 'vm_package.reboot_recovered' ? 'Health checks passed after reboot'
+                        : event.status === 'apply_queued' ? 'Approved and queued' : vmPackageStatus(event.status)}
+                        {event.kind !== 'vm_package.reboot_observed' && event.result && <small class="anywhere">{event.result}</small>}
                         {event.observed?.version && <small>Observed <code>{event.observed.version}</code>
                             {' · '}<RecordedTime value={event.observed.at}/></small>}
+                        {event.observed?.reboot_marker === true && <small>Host reports a reboot is required</small>}
+                        {event.service?.unit && <small><code>{event.service.unit}</code> · {event.service.state}</small>}
+                        {event.health?.url && <small><code>{event.health.url}</code> · {event.health.status
+                            ? `HTTP ${event.health.status}` : 'No HTTP response'}</small>}
                     </td>
                     <td class="anywhere">{event.actor ?? 'Unknown'}<small><RecordedTime value={event.created_at}/></small></td>
                 </tr>)}
@@ -141,9 +183,12 @@ export function VmPackageHistory({ data }) {
 
 const actionProgress = {
     plan: 'Queuing package planning…',
+    refresh_plan: 'Queuing a fresh package simulation…',
+    rollback: 'Queuing rollback simulation…',
     approve: 'Queuing the approved package update…',
     verify: 'Queuing read-only verification…',
     scan: 'Queuing the host vulnerability scan…',
+    inventory: 'Queuing the host health check…',
     cancel: 'Closing the package update…',
 };
 
@@ -183,20 +228,22 @@ function FollowUpScan({ scan, formProps }) {
 
 export function VmPackageUpdates({ data: initial, token, notices }) {
     const updates = useResource(active(initial) ? initial.status_url : null, {
-        initialData: initial, refreshInterval: 5000, validate: isSnapshot, refreshWhile: active, preserveDraftOnRefresh: true,
+        initialData: initial, refreshInterval: 5000, validate: isSnapshot, refreshWhile: active,
+        preserveDraftOnRefresh: true, refreshOnReconnect: true,
     });
     const data = updates.data ?? initial;
-    const { job, ready, enabled, settings, queue_url, history_url, followup_scan, package: selectedPackage } = data;
+    const { job, ready, enabled, settings, queue_url, history_url, followup_scan, reboot_observed_at, health_hold, canary_hold, batch_hold, inventory_available, inventory_busy, inventory_pending, inventory_result, can_prepare_rollback, package: selectedPackage } = data;
     const { submit, pending, problem, alert, errorId } = useRemediationAction(data.action, 'package-updates');
     const formProps = { data, token: data.csrf ?? token, submit, pending };
     const status = job?.status;
     const expired = usePlanExpired(status === 'awaiting_approval' ? job.expires_at : null);
-    const canPrepare = enabled && (!job || prepare.includes(status));
+    const canPrepare = enabled && !health_hold && (!job || prepare.includes(status));
 
     return <section id="package-updates" class="panel" aria-labelledby="package-updates-title" tabIndex={-1}>
         <header><h2 id="package-updates-title">Package updates</h2><div class="actions">
             <a href={settings}>{ready ? 'Edit VM connection' : 'Set up managed SSH'}</a>
             {history_url && <a href={history_url}>Update history</a>}
+            {job?.batch && <a href={'/settings/linux-hosts?batch=' + encodeURIComponent(job.batch)}>View package batch</a>}
             {queue_url && <a href={queue_url}>View VM package queue</a>}
         </div></header>
         <div class="settings-content">
@@ -215,28 +262,60 @@ export function VmPackageUpdates({ data: initial, token, notices }) {
             {enabled && <p>Plan one installed package upgrade using the VM’s current APT indexes.</p>}
             {job && <>
                 <p role="status"><strong>{vmPackageStatus(status)}</strong> · <code>{job.package}</code> on <code>{job.target}</code></p>
-                {job.result && <p>{['verify_queued', 'verifying'].includes(status) && 'Previous result · '}{job.result}</p>}
-                {selectedPackage && selectedPackage !== job.package && !canPrepare &&
+                {job.worker_installation && <p><a href={'/app/queue?worker_installation='
+                    + encodeURIComponent(job.worker_installation) + '#workers'}>Assigned package worker</a></p>}
+                {job.result && job.result !== health_hold && job.result !== batch_hold && <p>{['verify_queued', 'verifying'].includes(status) && 'Previous result · '}{job.result}</p>}
+                {selectedPackage && selectedPackage !== job.package && !canPrepare && !health_hold &&
                     <p>Resolve the current update before preparing <code>{selectedPackage}</code>.</p>}
-                <PackageEvidence job={job}/>
+                {job.rollback_of && <p>Package rollback · <a href={history_url.split('#')[0] + '?attempt='
+                    + encodeURIComponent(job.rollback_of) + '#' + attemptSection}>Original update</a></p>}
+                <PackageEvidence job={job} historyUrl={history_url}/>
+                {reboot_observed_at && <p>Reboot observed in host inventory · <RecordedTime value={reboot_observed_at}/></p>}
                 {active(data) && <button type="button" class="button secondary" aria-disabled={updates.pending}
                     onClick={() => { if (!updates.pending) updates.reload(); }}>Refresh status</button>}
             </>}
+            {(health_hold || (status === 'awaiting_approval' && job.health_clearance)) && <div class={health_hold ? 'notice warning' : 'actions'}>
+                {health_hold && <p>{health_hold}</p>}
+                {inventory_pending && <p role="status">Host inventory queued or running.</p>}
+                {!inventory_pending && inventory_result && <p role="status">{inventory_result}</p>}
+                {inventory_available && !inventory_busy && <PackageForm {...formProps} action="inventory">
+                    <button class="button secondary">Collect inventory and check health</button>
+                </PackageForm>}
+            </div>}
+            {job?.batch_wave && <p>Batch wave {job.batch_wave}</p>}
+            <MaintenanceWindow schedule={job?.batch_window} occurrence={job?.window_occurrence}
+                dispatched={['applying', 'verified', 'unverified', 'verifying', 'verify_queued'].includes(status)}/>
+            {batch_hold && <p class="notice warning">{batch_hold}</p>}
+            {job?.batch_canary?.asset && <div class={canary_hold ? 'notice warning' : 'actions'}>
+                {canary_hold && <p>{canary_hold}</p>}
+                {job.batch_canary.asset === job.asset ? <span>Canary host for this batch</span> : <>
+                    <a href={'/assets/' + encodeURIComponent(job.batch_canary.asset) + '#package-updates'}>View canary host</a>
+                    {canary_hold && <a href={location.href}>Refresh canary status</a>}
+                </>}
+            </div>}
             {canPrepare && <PackageForm key="plan" {...formProps} action="plan">
                 <label>Installed package<input name="package" required maxLength={161} placeholder="openssl"
                     defaultValue={selectedPackage ?? ''} autoCapitalize="none" spellcheck={false}/></label>
                 <div class="actions"><button class="button">Prepare update</button></div>
             </PackageForm>}
-            {status === 'awaiting_approval' && expired && <p>This plan expired. Cancel it and prepare a new plan.</p>}
-            {enabled && status === 'awaiting_approval' && !expired && <PackageForm key="approve" {...formProps} action="approve">
+            {status === 'awaiting_approval' && expired && (enabled && job.can_refresh_scheduled_plan
+                ? <PackageForm key="refresh_plan" {...formProps} action="refresh_plan">
+                    <p>This plan expired. Run a fresh simulation before approving this change in the maintenance window.</p>
+                    <button class="button secondary">Refresh package plan</button>
+                </PackageForm>
+                : <p>This plan expired. Cancel it and prepare a new plan.</p>)}
+            {enabled && status === 'awaiting_approval' && !expired && !health_hold && !canary_hold && !batch_hold && <PackageForm key="approve" {...formProps} action="approve">
                 <p>Package scripts can restart services. Use a maintenance window with a recovery plan.
                     Approval expires <RecordedTime value={job.expires_at * 1000}/>.</p>
                 <label>Confirm target version<input name="version" required maxLength={200} autoComplete="off"/></label>
                 <label class="check-filter"><input name="reviewed" type="checkbox" value="1" required/>
                     I reviewed the package change, maintenance window and recovery plan.</label>
-                <div class="actions"><button class="button">Approve and update</button></div>
+                <div class="actions"><button class="button">{job.rollback_of ? 'Approve rollback' : 'Approve and update'}</button></div>
             </PackageForm>}
             <div class="actions">
+                {enabled && can_prepare_rollback && <PackageForm key="rollback" {...formProps} action="rollback">
+                    <button class="button secondary">Prepare rollback</button>
+                </PackageForm>}
                 {enabled && status === 'unverified' && <PackageForm key="verify" {...formProps} action="verify">
                     <button class="button">Verify installed version</button>
                 </PackageForm>}

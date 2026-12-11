@@ -84,10 +84,29 @@ pub(crate) fn enqueue(
         ON CONFLICT(id) DO NOTHING",&[&id,&attempt.asset,&attempt.finding,&attempt.strategy,&data.to_string(),&at])?!=1 {
         return Ok(None);
     }
-    tx.execute(
-        "INSERT INTO rust_jobs(queue_name,kind,payload,available_at) VALUES ('jobs',$1,$2,$3)",
-        &[&job, &json!({"id":id}).to_string(), &at],
-    )?;
+    let mut payload = json!({"id":id});
+    let transport = if job == "prepare-iac-image" {
+        iac_preparation::place_job(
+            &crate::database::read::Connection::borrowed_generic(tx),
+            &attempt.asset,
+            &data,
+            &mut payload,
+            true,
+        )?
+    } else if matches!(
+        job,
+        "prepare-dependency" | crate::docker_base::KIND | crate::executables::workflow::KIND
+    ) {
+        crate::asset_schedules::place_repository_job(
+            &crate::database::read::Connection::borrowed_generic(tx),
+            &attempt.asset,
+            &mut payload,
+            true,
+        )?
+    } else {
+        "jobs".to_owned()
+    };
+    crate::queue::enqueue_postgres(tx, &transport, job, &payload.to_string(), at)?;
     event(
         tx,
         &id,

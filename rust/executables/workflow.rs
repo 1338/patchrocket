@@ -15,6 +15,8 @@ use super::*;
 pub(crate) mod sqlite;
 
 pub(crate) const KIND: &str = "prepare-executable";
+const WORKER_CHANGED: &str =
+    "The source repository or inventory worker changed after the executable build was queued.";
 const STRATEGY: &str = "standalone-binary";
 const SOURCE_CHECK: &str = "Executable source and recipe";
 const BUILD_CHECK: &str = "Build standalone executable";
@@ -252,8 +254,12 @@ pub(crate) fn enqueue(
         tx.execute("INSERT INTO changes(id,asset_id,finding_id,status,created_at,strategy,data)
             VALUES ($1,$2,'','queued',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00',$3,$4)",
             &[&attempt,&text(&registration.profile,"repository"),&STRATEGY,&record.to_string()])?;
-        tx.execute("INSERT INTO rust_jobs(queue_name,kind,payload,available_at) VALUES ('jobs',$1,$2,$3)",
-            &[&KIND,&json!({"id":attempt}).to_string(),&now()])?;
+        let mut payload = json!({"id":attempt});
+        let transport = crate::asset_schedules::place_repository_job(
+            &crate::database::read::Connection::borrowed_generic(tx),
+            text(&registration.profile, "repository"), &mut payload, true,
+        )?;
+        crate::queue::enqueue_postgres(tx, &transport, KIND, &payload.to_string(), now())?;
         event(tx,&attempt,"transition",json!({"to":"queued","note":"Standalone executable build queued.","actor":actor}))?;
         attempt
     };
@@ -806,6 +812,12 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
     let raw: &str = row.try_get(1)?;
     let mut data: Value = serde_json::from_str(raw)?;
     let inputs = registration(&mut tx, asset, &data)?;
+    let placed = crate::asset_schedules::repository_job_matches(
+        &crate::database::read::Connection::borrowed_generic(&mut tx),
+        asset,
+        &job.payload,
+        job.transport(),
+    )?;
     transition(
         &mut tx,
         id,
@@ -814,8 +826,13 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
     )?;
     tx.commit()?;
     let candidate = text(&data["plan"], "candidate");
-    let output = inputs.as_ref().map_or_else(
-        || Err((SOURCE_CHECK.into(), CHANGED)),
+    let output = inputs.as_ref().filter(|_| placed).map_or_else(
+        || {
+            Err((
+                SOURCE_CHECK.into(),
+                if placed { CHANGED } else { WORKER_CHANGED },
+            ))
+        },
         |registered| {
             let hash = registered
                 .observe(db)
@@ -1008,7 +1025,11 @@ pub(crate) enum Installation {
     Recorded,
 }
 
-pub(crate) fn verify_installation(db: &mut Client, id: &str) -> Result<Installation, Error> {
+pub(crate) fn verify_installation(
+    db: &mut Client,
+    id: &str,
+    actor: &str,
+) -> Result<Installation, Error> {
     let row = db.query_opt(
         "SELECT asset_id,status,data FROM changes WHERE id=$1 AND strategy='standalone-binary'
         AND data::jsonb->>'native_executable'='true'",
@@ -1056,7 +1077,7 @@ pub(crate) fn verify_installation(db: &mut Client, id: &str) -> Result<Installat
                 &mut tx,
                 id,
                 "binary_installation_unavailable",
-                json!({"note":problem.message}),
+                json!({"note":problem.message,"actor":actor}),
             )?;
             tx.commit()?;
             return Ok(Installation::Held(problem.message));
@@ -1067,7 +1088,8 @@ pub(crate) fn verify_installation(db: &mut Client, id: &str) -> Result<Installat
         &mut tx,
         id,
         "check",
-        json!({"label":HOST_CHECK,"passed":matches,"round":0,"log":actual}),
+        json!({"label":HOST_CHECK,"passed":matches,"round":0,"log":actual,
+            "phase":"binary_installation","actor":actor}),
     )?;
     if !matches {
         tx.commit()?;

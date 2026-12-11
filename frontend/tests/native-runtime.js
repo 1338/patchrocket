@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 export const checkout = fileURLToPath(new URL('../../', import.meta.url));
-const binary = join(checkout, 'target', 'debug', 'patchrocket');
+const binary = process.env.PATCHROCKET_NATIVE_BROWSER_BINARY ?? join(checkout, 'target', 'debug', 'patchrocket');
 
 async function availablePort() {
     const listener = createServer();
@@ -91,25 +91,33 @@ export async function startDashboard({ database, scratch, cleanup, env, publicDi
         setupCode: password ? null : setupCode,
         password,
         closed: server.closed,
-        startWorker() {
-            return watchProcess(['worker', ...store, '--watch'], env, cleanup, onDiagnostic, 'Rust worker', 'SIGINT');
+        async inventory(...args) {
+            const flags = database === 'postgres' ? store : ['--sqlite', ...store];
+            const { stdout } = await exec(binary, ['inventory', ...flags, ...args], { cwd: checkout, env, timeout: 15_000 });
+            return JSON.parse(stdout);
+        },
+        startWorker(overrides = {}, directory = checkout, options = []) {
+            return watchProcess(['worker', ...store, '--watch', ...options], { ...env, ...overrides }, cleanup, onDiagnostic, 'Rust worker', 'SIGINT', directory);
         },
     };
 }
 
-function watchProcess(args, env, cleanup, onDiagnostic, description, stopSignal = 'SIGTERM') {
-    const child = spawn(binary, args, { cwd: checkout, env, stdio: ['ignore', 'ignore', 'pipe'] });
+function watchProcess(args, env, cleanup, onDiagnostic, description, stopSignal = 'SIGTERM', directory = checkout) {
+    const child = spawn(binary, args, { cwd: directory, env, stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     let launchError;
     child.stderr.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-4000); });
     child.on('error', error => { launchError = error; });
     const closed = new Promise(resolve => child.once('close', resolve));
-    cleanup.push(async () => {
+    const stop = async () => {
         if (child.exitCode === null && child.signalCode === null && !launchError) child.kill(stopSignal);
         await closed;
+    };
+    cleanup.push(async () => {
+        await stop();
         if (stderr) await onDiagnostic?.(description, stderr);
     });
-    return { closed, error: () => launchError, exited: () => child.exitCode !== null || child.signalCode !== null };
+    return { closed, stop, pid: child.pid, error: () => launchError, exited: () => child.exitCode !== null || child.signalCode !== null };
 }
 
 export async function releaseFixture(cleanup) {

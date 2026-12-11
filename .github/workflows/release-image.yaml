@@ -1,0 +1,268 @@
+name: Package release image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: release-image-${{ github.event.release.id || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/check.yaml
+    permissions:
+      contents: read
+
+  arm64:
+    needs: check
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.quickstart.outputs.digest }}
+    steps:
+      - name: Confirm native ARM64 runner
+        run: |
+          test "$(uname -m)" = aarch64
+          case "$(docker info --format '{{.Architecture}}')" in
+            aarch64|arm64) ;;
+            *) echo "::error::The Docker daemon must also run on ARM64."; exit 1 ;;
+          esac
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+      - name: Install browser smoke test dependencies
+        run: |
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium --only-shell
+      - name: Verify the ARM64 quickstart without publishing
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          export PATCHROCKET_EXPECTED_WORKER_REVISION="$GITHUB_SHA"
+          docker buildx build --build-arg "PATCHROCKET_BUILD_REVISION=$GITHUB_SHA" --platform linux/arm64 --load --tag patchrocket-quickstart:local .
+          test "$(docker image inspect --format '{{.Architecture}}' patchrocket-quickstart:local)" = arm64
+          bin/smoke-compose-quickstart compose.quickstart.yaml
+      - name: Build and verify the published ARM64 candidate
+        if: github.event_name == 'release'
+        id: quickstart
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          export PATCHROCKET_EXPECTED_WORKER_REVISION="$GITHUB_SHA"
+          docker buildx build --build-arg "PATCHROCKET_BUILD_REVISION=$GITHUB_SHA" --platform linux/arm64 --push --tag "$image:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-arm64" --metadata-file image.json .
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' image.json)
+          sed "s|image: patchrocket-quickstart:local|image: $image@$digest|" compose.quickstart.yaml > patchrocket-compose.yaml
+          docker compose -f patchrocket-compose.yaml config -q
+          time docker compose -f patchrocket-compose.yaml pull
+          test "$(docker image inspect --format '{{.Architecture}}' "$image@$digest")" = arm64
+          bin/smoke-compose-quickstart patchrocket-compose.yaml
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+  amd64-preflight:
+    if: github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Confirm native amd64 runner
+        run: |
+          test "$(uname -m)" = x86_64
+          case "$(docker info --format '{{.Architecture}}')" in
+            x86_64|amd64) ;;
+            *) echo "::error::The Docker daemon must also run on amd64."; exit 1 ;;
+          esac
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+      - name: Install browser smoke test dependencies
+        run: |
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium --only-shell
+      - name: Verify amd64 quickstart, PostgreSQL, and Composer demo
+        run: |
+          set -euo pipefail
+          export PATCHROCKET_EXPECTED_WORKER_REVISION="$GITHUB_SHA"
+          docker buildx build --build-arg "PATCHROCKET_BUILD_REVISION=$GITHUB_SHA" --platform linux/amd64 --load --tag patchrocket-quickstart:local .
+          test "$(docker image inspect --format '{{.Architecture}}' patchrocket-quickstart:local)" = amd64
+          bin/smoke-compose-quickstart compose.quickstart.yaml
+          bin/smoke-packaged-postgres patchrocket-quickstart:local
+          docker build -f tools/worker.Dockerfile -t patchrocket-worker:local .
+          node bin/smoke-compose-demo.mjs compose.quickstart.yaml
+
+  package:
+    if: github.event_name == 'release'
+    needs: arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+    outputs:
+      quickstart_sha256: ${{ steps.package.outputs.quickstart_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+      - name: Install browser smoke test dependencies
+        run: |
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium --only-shell
+      - name: Build, push, and attach the quickstart
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          ARM64_DIGEST: ${{ needs.arm64.outputs.digest }}
+          PUBLIC_REPOSITORY: ${{ !github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          export PATCHROCKET_EXPECTED_WORKER_REVISION="$GITHUB_SHA"
+          docker buildx build --build-arg "PATCHROCKET_BUILD_REVISION=$GITHUB_SHA" --platform linux/amd64 --push --tag "$image:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-amd64" --metadata-file image.json .
+          amd64_digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' image.json)
+          [[ "$ARM64_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          platform_digest() {
+            local candidate=$1 architecture=$2
+            docker buildx imagetools inspect "$image@$candidate" --raw |
+              jq -er --arg candidate "$candidate" --arg architecture "$architecture" '
+                if has("manifests") then
+                  [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $architecture)]
+                  | select(length == 1) | .[0].digest
+                else $candidate end
+                | select(test("^sha256:[a-f0-9]{64}$"))
+              '
+          }
+          amd64_manifest=$(platform_digest "$amd64_digest" amd64)
+          arm64_manifest=$(platform_digest "$ARM64_DIGEST" arm64)
+          docker buildx imagetools create --tag "$image:git-$GITHUB_SHA" --metadata-file index.json \
+            "$image@$amd64_digest" "$image@$ARM64_DIGEST"
+          digest=$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[a-f0-9]{64}$"))' index.json)
+          docker buildx imagetools inspect "$image@$digest" --raw |
+            jq -e --arg amd64 "$amd64_manifest" --arg arm64 "$arm64_manifest" '
+              [.manifests[] | select(.platform.os == "linux") | [.platform.architecture, .digest]]
+              | sort == [["amd64", $amd64], ["arm64", $arm64]]
+            ' >/dev/null
+          sed "s|image: patchrocket-quickstart:local|image: $image@$digest|" compose.quickstart.yaml > patchrocket-compose.yaml
+          grep -Fq "image: $image@$digest" patchrocket-compose.yaml
+          docker compose -f patchrocket-compose.yaml config -q
+          export PATCHROCKET_PORT=18089
+          if [[ "$PUBLIC_REPOSITORY" == true ]]; then
+            anonymous_config=$(mktemp -d)
+            printf '%s\n' '{"auths":{"ghcr.io":{}}}' > "$anonymous_config/config.json"
+            # A digest already in the daemon cache may bypass a registry request during pull.
+            if ! docker --config "$anonymous_config" buildx imagetools inspect "$image@$digest" --raw >/dev/null ||
+               ! time docker --config "$anonymous_config" pull "$image@$digest"; then
+              echo "::error::The quickstart image could not be pulled anonymously. Check that the GHCR package is public and rerun packaging."
+              exit 1
+            fi
+          else
+            time docker compose -f patchrocket-compose.yaml pull
+          fi
+          test "$(docker image inspect --format '{{.Architecture}}' "$image@$digest")" = amd64
+          bin/smoke-compose-quickstart patchrocket-compose.yaml
+          bin/smoke-packaged-postgres "$image@$digest"
+          upgrade_result='No earlier release with a quickstart'
+          previous_tag=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -sr --arg tag "$RELEASE_TAG" '
+              add as $releases |
+              ($releases | map(select(.tag_name == $tag)) | first | .published_at) as $published |
+              $releases | map(select(
+                .tag_name != $tag and (.draft | not) and .published_at <= $published and
+                any(.assets[]; .name == "patchrocket-compose.yaml")
+              )) | max_by(.published_at) | .tag_name // empty
+            ')
+          if [[ -n "$previous_tag" ]]; then
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern patchrocket-compose.yaml \
+              --output previous-compose.yaml -- "$previous_tag"
+            docker compose -f previous-compose.yaml pull
+            previous_image=$(docker compose -f previous-compose.yaml config --images | sort -u)
+            if [[ -z "$previous_image" || "$previous_image" == *$'\n'* ]]; then
+              echo '::error::The previous quickstart must use one image for all PatchRocket services.'
+              exit 1
+            fi
+            if [[ "$(docker image inspect --format '{{.Id}}' "$previous_image")" != "$(docker image inspect --format '{{.Id}}' "$image@$digest")" ]]; then
+              bin/smoke-compose-quickstart patchrocket-compose.yaml previous-compose.yaml
+              bin/smoke-packaged-postgres "$image@$digest" "$previous_image"
+              upgrade_result='SQLite Compose and standalone PostgreSQL passed from the previous quickstart'
+            else
+              echo 'The previous quickstart uses the same amd64 image.'
+              upgrade_result='Previous quickstart uses the same amd64 image'
+            fi
+          else
+            echo "No earlier published quickstart is available for the upgrade check."
+          fi
+          docker build -f tools/worker.Dockerfile -t patchrocket-worker:local .
+          node bin/smoke-compose-demo.mjs patchrocket-compose.yaml
+          checksum=$(sha256sum patchrocket-compose.yaml)
+          printf 'quickstart_sha256=%s\n' "${checksum%% *}" >> "$GITHUB_OUTPUT"
+          {
+            printf '### Quickstart release\n\n'
+            printf -- '- Verified image index: `%s@%s`\n' "$image" "$digest"
+            printf -- '- Platform manifests: amd64 `%s`, ARM64 `%s`\n' "$amd64_manifest" "$arm64_manifest"
+            printf -- '- Fresh installation: passed on amd64 and ARM64\n'
+            printf -- '- Upgrade: %s\n' "$upgrade_result"
+            printf -- '- Standalone PostgreSQL 16 smoke: passed on amd64\n'
+            printf -- '- Composer demo: passed on amd64\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if ! gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" patchrocket-compose.yaml; then
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern patchrocket-compose.yaml \
+              --output existing-compose.yaml -- "$RELEASE_TAG"
+            if ! cmp -s patchrocket-compose.yaml existing-compose.yaml; then
+              echo "::error::The release already has a different quickstart manifest. The existing attachment was preserved."
+              exit 1
+            fi
+          fi
+
+  verify-attachment:
+    if: github.event_name == 'release'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify the release attachment matches the tested manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_ID: ${{ github.event.release.id }}
+          PUBLIC_REPOSITORY: ${{ !github.event.repository.private }}
+          QUICKSTART_SHA256: ${{ needs.package.outputs.quickstart_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$QUICKSTART_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern patchrocket-compose.yaml \
+            --output downloaded-compose.yaml -- "$RELEASE_TAG"
+          printf '%s  downloaded-compose.yaml\n' "$QUICKSTART_SHA256" | sha256sum --check
+          attachment_result='Authenticated release attachment matches the tested manifest'
+          if [[ "$PUBLIC_REPOSITORY" == true ]]; then
+            download_url=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" |
+              jq -er '.assets[] | select(.name == "patchrocket-compose.yaml") | .browser_download_url')
+            curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --retry 3 --max-time 60 --output public-compose.yaml "$download_url"
+            printf '%s  public-compose.yaml\n' "$QUICKSTART_SHA256" | sha256sum --check
+            attachment_result='Anonymous release attachment matches the tested manifest'
+          fi
+          {
+            printf -- '- %s\n' "$attachment_result"
+            printf -- '- Verified SHA-256 for `patchrocket-compose.yaml`: `%s`\n' "$QUICKSTART_SHA256"
+          } >> "$GITHUB_STEP_SUMMARY"

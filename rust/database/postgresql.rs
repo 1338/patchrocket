@@ -6,11 +6,16 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 
-#[derive(Debug)]
 pub(crate) enum ConnectError {
     Configuration,
     TlsRequired,
     Connection,
+}
+
+impl fmt::Debug for ConnectError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, out)
+    }
 }
 
 impl fmt::Display for ConnectError {
@@ -18,7 +23,7 @@ impl fmt::Display for ConnectError {
         out.write_str(match self {
             Self::Configuration => "Invalid PostgreSQL connection configuration.",
             Self::TlsRequired => {
-                "PostgreSQL requires TLS for network connections outside loopback."
+                "PostgreSQL requires TLS for network connections outside loopback. Use sslmode=require and trust the database certificate in this environment."
             }
             Self::Connection => {
                 "Could not connect to PostgreSQL. Check the connection settings and certificate."
@@ -84,6 +89,9 @@ fn prepare_schema(transaction: &mut Transaction<'_>) -> Result<(), Error> {
     // Installations sharing a database serialize schema setup before issuing codes.
     transaction.query_one("SELECT pg_advisory_xact_lock(473031056310437125)", &[])?;
     transaction.batch_execute(&include_str!("../schema.sql").replace(" INTEGER ", " BIGINT "))?;
+    transaction.batch_execute(
+        "ALTER TABLE provisioning_link_files ADD COLUMN IF NOT EXISTS revision TEXT NOT NULL DEFAULT ''",
+    )?;
     transaction.batch_execute(&crate::auth::postgres_schema())?;
     crate::executables::workflow::install_schema(transaction)?;
     transaction.batch_execute(
@@ -94,6 +102,11 @@ fn prepare_schema(transaction: &mut Transaction<'_>) -> Result<(), Error> {
             )
             .replace(" INTEGER", " BIGINT")
             .replace("json_valid(payload)", "(CAST(payload AS json) IS NOT NULL)"),
+    )?;
+    transaction.batch_execute(
+        &crate::console_changes::inventory::archive::staging::SCHEMA
+            .replace("INTEGER", "BIGINT")
+            .replace("BLOB", "BYTEA"),
     )?;
     // Doctrine created these shared columns as integer. Native workers use i64
     // for timestamps, lease updates, and findings returned by MCP.

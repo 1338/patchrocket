@@ -42,7 +42,7 @@ impl Exposure {
     }
 }
 
-fn table(db: &ReadConnection<'_>) -> ReadResult<(BTreeMap<String, Value>, Vec<Exposure>, Shared)> {
+fn exposure(db: &ReadConnection<'_>) -> ReadResult<(BTreeMap<String, Value>, Vec<Exposure>)> {
     let assets = read_rows(db,"SELECT id,kind,name,data,CAST(json_extract(data, '$.digest') AS TEXT) AS digest FROM assets",&[])?
         .into_iter().map(|asset|(string(&asset,"id").to_owned(),asset)).collect::<BTreeMap<_,_>>();
     let mut hosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -110,7 +110,9 @@ fn table(db: &ReadConnection<'_>) -> ReadResult<(BTreeMap<String, Value>, Vec<Ex
             "LOW" => 1,
             _ => 0,
         });
-        group.fixed |= details["fixed"] != "";
+        group.fixed |= details["fixed"]
+            .as_str()
+            .is_some_and(|version| !version.trim().is_empty());
         let asset = assets.get(id);
         let matching_digest = asset
             .filter(|asset| asset["kind"] == "image")
@@ -167,8 +169,12 @@ fn table(db: &ReadConnection<'_>) -> ReadResult<(BTreeMap<String, Value>, Vec<Ex
             .cmp(&a.priority())
             .then_with(|| a.advisory.cmp(&b.advisory))
     });
+    Ok((assets, groups))
+}
+
+fn shared_packages(assets: &BTreeMap<String, Value>) -> ReadResult<Shared> {
     let mut shared: Shared = BTreeMap::new();
-    for (id, asset) in &assets {
+    for (id, asset) in assets {
         let data = super::asset_detail::decode(&asset["data"])?;
         for component in data["sbom"]["components"].as_array().into_iter().flatten() {
             let purl = match component["purl"].as_str() {
@@ -204,7 +210,7 @@ fn table(db: &ReadConnection<'_>) -> ReadResult<(BTreeMap<String, Value>, Vec<Ex
         }
     }
     shared.retain(|_, observations| observations.len() > 1);
-    Ok((assets, groups, shared))
+    Ok(shared)
 }
 
 fn string<'a>(item: &'a Value, key: &str) -> &'a str {
@@ -219,25 +225,12 @@ fn page_for(query: &Query, key: &str, size: i64) -> (i64, usize) {
     (page, ((page - 1) * size) as usize)
 }
 
-fn timestamp(value: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|time| time.timestamp())
-        .ok()
-        .or_else(|| {
-            ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
-                .iter()
-                .find_map(|format| chrono::NaiveDateTime::parse_from_str(value, format).ok())
-                .map(|time| time.and_utc().timestamp())
-        })
-}
-
 fn history(db: &ReadConnection<'_>, offset: usize) -> ReadResult<(Value, usize)> {
+    let runtime_observations = verified_runtime_observations(db)?;
     let rows = read_rows(
         db,
-        "SELECT SUBSTR(created_at,1,7) AS month,status,
-        json_extract(data, '$.patch_sha256') IS NOT NULL AS verified,
-        json_extract(data, '$.deployed_at') IS NOT NULL AS deployed,
-        CAST(json_extract(data, '$.deployed_at') AS TEXT) AS deployed_at,created_at FROM changes",
+        "SELECT id,SUBSTR(created_at,1,7) AS month,status,
+        json_extract(data, '$.patch_sha256') IS NOT NULL AS verified FROM changes",
         &[],
     )?;
     let mut months = BTreeMap::<String, [i64; 5]>::new();
@@ -255,19 +248,12 @@ fn history(db: &ReadConnection<'_>, offset: usize) -> ReadResult<(Value, usize)>
             verified += 1;
             period[1] += 1;
         }
-        if row["deployed"] == 1 || matches!(string(&row, "status"), "deployed" | "rolled_back") {
+        if let Some(duration) = runtime_observations.get(string(&row, "id")) {
+            deployed += 1;
             period[2] += 1;
+            durations.extend(*duration);
         }
         match string(&row, "status") {
-            "deployed" => {
-                deployed += 1;
-                if let Some(duration) = timestamp(string(&row, "deployed_at"))
-                    .zip(timestamp(string(&row, "created_at")))
-                    .map(|(deployed, created)| deployed - created)
-                {
-                    durations.push(duration.max(0));
-                }
-            }
             "failed" => {
                 failed += 1;
                 period[3] += 1;
@@ -289,7 +275,7 @@ fn history(db: &ReadConnection<'_>, offset: usize) -> ReadResult<(Value, usize)>
         (month,json!({"attempts":attempts,"verified":verified,"deployed":deployed,"failed":failed,"rollbacks":rollbacks}))).collect::<BTreeMap<_,_>>();
     Ok((
         json!({"attempts":attempts,"verified_patches":verified,"deployed":deployed,"failed":failed,"rollbacks":rollbacks,
-        "median_seconds_to_running":median,"months":months}),
+        "median_seconds_to_running":median,"runtime_duration_samples":durations.len(),"months":months}),
         count,
     ))
 }
@@ -402,27 +388,61 @@ fn dependency_view(
     )
 }
 
-pub(super) fn data(db: &ReadConnection<'_>, query: &Query) -> ReadResult<Output> {
-    let (assets, groups, shared) = table(db)?;
+fn exposure_filters(query: &Query) -> (&str, bool) {
     let impact_search = param(query, "impact_q").trim();
     let impact_running = matches!(
         param(query, "impact_running").to_ascii_lowercase().as_str(),
         "1" | "true" | "on" | "yes"
     );
-    let (impact_page, impact_offset) = page_for(query, "impact_page", LIMIT);
+    (impact_search, impact_running)
+}
+
+fn matching_exposure<'a>(
+    groups: &'a [Exposure],
+    impact_search: &str,
+    impact_running: bool,
+) -> impl Iterator<Item = &'a Exposure> {
     let terms = impact_search
         .split_whitespace()
         .map(str::to_ascii_lowercase)
         .collect::<Vec<_>>();
-    let exposure = groups
-        .iter()
-        .filter(|group| {
-            let text = format!("{} {} {}", group.advisory, group.package, group.ecosystem)
-                .to_ascii_lowercase();
-            (!impact_running || !group.running.is_empty())
-                && terms.iter().all(|term| text.contains(term))
-        })
-        .collect::<Vec<_>>();
+    groups.iter().filter(move |group| {
+        let text = format!("{} {} {}", group.advisory, group.package, group.ecosystem)
+            .to_ascii_lowercase();
+        (!impact_running || !group.running.is_empty())
+            && terms.iter().all(|term| text.contains(term))
+    })
+}
+
+pub(super) fn exposure_csv(db: &ReadConnection<'_>, query: &Query) -> ReadResult<String> {
+    let (_, groups) = exposure(db)?;
+    let (search, running) = exposure_filters(query);
+    let mut body = String::from(
+        "advisory,package,ecosystem,severity,running_containers,workloads,repositories,fix_available\r\n",
+    );
+    for group in matching_exposure(&groups, search, running) {
+        let fields: [&str; 8] = [
+            &group.advisory,
+            &group.package,
+            &group.ecosystem,
+            ["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"][usize::from(group.rank)],
+            &group.running.len().to_string(),
+            &group.workloads.len().to_string(),
+            &group.repositories.len().to_string(),
+            if group.fixed { "yes" } else { "no" },
+        ];
+        body.push_str(&fields.map(crate::operational_audit::csv_cell).join(","));
+        body.push_str("\r\n");
+    }
+    Ok(body)
+}
+
+pub(super) fn data(db: &ReadConnection<'_>, query: &Query) -> ReadResult<Output> {
+    let (assets, groups) = exposure(db)?;
+    let shared = shared_packages(&assets)?;
+    let (impact_search, impact_running) = exposure_filters(query);
+    let (impact_page, impact_offset) = page_for(query, "impact_page", LIMIT);
+    let exposure = matching_exposure(&groups, impact_search, impact_running).collect::<Vec<_>>();
     let exposure_count = exposure.len();
     let exposure = exposure
         .into_iter()

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use super::*;
 
 pub(crate) const KIND: &str = "discover-cloud-delivery";
+pub(crate) const AUDIT: &str = "cloud_delivery_discovery";
 const MAX_RESPONSE: u64 = 4_194_304;
 const BAD_REPLY: &str = "The cloud provider returned an unusable response.";
 const PROBES: [&str; 3] = ["registries", "clusters", "machines"];
@@ -121,7 +122,7 @@ fn busy(previous: &Value, at: i64) -> bool {
             .is_some_and(|queued| at.saturating_sub(queued) < 3600)
 }
 
-pub(crate) fn save(tx: &mut Transaction<'_>, form: &Form) -> Result<(), Error> {
+pub(crate) fn save(tx: &mut Transaction<'_>, form: &Form, actor: &str) -> Result<(), Error> {
     let (id, label, mut settings) = cloud_settings(form)?;
     tx.execute("INSERT INTO inventory_connections(id,kind,name,data) VALUES ($1,'cloud',$2,$3) ON CONFLICT(id) DO NOTHING",
         &[&id,&label,&settings.to_string()])?;
@@ -135,10 +136,15 @@ pub(crate) fn save(tx: &mut Transaction<'_>, form: &Form) -> Result<(), Error> {
         return Ok(());
     }
     settings["last_delivery"] = previous["last_delivery"].clone();
-    crate::postgres_worker::enqueue(tx, &id, KIND, &mut settings, at)
+    let job = crate::postgres_worker::enqueue(tx, &id, KIND, &mut settings, at)?;
+    audit_postgres(tx, &id, job, actor, at, "queued", "")
 }
 
-pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result<(), Error> {
+pub(crate) fn save_sqlite(
+    tx: &rusqlite::Transaction<'_>,
+    form: &Form,
+    actor: &str,
+) -> Result<(), Error> {
     let (id, label, mut settings) = cloud_settings(form)?;
     let previous: Option<String> = tx
         .query_row(
@@ -163,15 +169,54 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
     if changed != 1 {
         return Err("Cloud connection identity conflicts with an existing connection.".into());
     }
-    crate::connections::enqueue_connection_job(tx, &id, KIND, "delivery", at, None)
+    let job = crate::connections::enqueue_connection_job(tx, &id, KIND, "delivery", at, None)?;
+    audit_sqlite(tx, &id, job, actor, at, "queued", "")
+}
+
+pub(crate) fn audit_postgres(
+    tx: &mut Transaction<'_>,
+    connection: &str,
+    job: i64,
+    actor: &str,
+    at: i64,
+    outcome: &str,
+    note: &str,
+) -> Result<(), Error> {
+    let id = crate::auth::random_hex::<16>()?;
+    let evidence = json!({"connection":connection,"job":job,"outcome":outcome,"note":note});
+    tx.execute(
+        "INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES ($1,$2,$3,$4,$5)",
+        &[&id, &AUDIT, &actor, &at, &evidence.to_string()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn audit_sqlite(
+    tx: &rusqlite::Transaction<'_>,
+    connection: &str,
+    job: i64,
+    actor: &str,
+    at: i64,
+    outcome: &str,
+    note: &str,
+) -> Result<(), Error> {
+    let id = crate::auth::random_hex::<16>()?;
+    let evidence = json!({"connection":connection,"job":job,"outcome":outcome,"note":note});
+    tx.execute(
+        "INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES (?1,?2,?3,?4,?5)",
+        params![id, AUDIT, actor, at, evidence.to_string()],
+    )?;
+    Ok(())
 }
 
 pub(super) fn settings(db: &Connection<'_>) -> Result<Vec<Value>, Error> {
-    db.query("SELECT name,data FROM inventory_connections WHERE kind='cloud' ORDER BY name,id", &[], |row| {
+    let now = crate::worker::now();
+    db.query("SELECT name,data,id FROM inventory_connections WHERE kind='cloud' ORDER BY name,id", &[], |row| {
         let label: String = row.get(0)?;
         let settings: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        Ok(json!({"label":label,"provider":settings["provider"],"scope":settings["scope"],"region":settings["region"],
-            "credential":settings["credential"],"status":settings["status"],"result":settings["result"]}))
+        let overdue = matches!(settings["status"].as_str(), Some("queued" | "running")) && !busy(&settings, now);
+        Ok(json!({"id":row.get::<_, String>(2)?,"label":label,"provider":settings["provider"],"scope":settings["scope"],"region":settings["region"],
+            "credential":settings["credential"],"status":settings["status"],"result":settings["result"],"overdue":overdue}))
     })
 }
 

@@ -1,6 +1,8 @@
 use sha2::{Digest, Sha256};
 
-use super::asset_detail::{asset_link, build_sources, decode, fields, link};
+use super::asset_detail::{
+    asset_link, build_sources, decode, fields, link, provisioning_file_issue,
+};
 use super::*;
 
 const RUNTIME_OBSERVATIONS: &str = "SELECT container.id, image.id AS image_id,
@@ -156,14 +158,38 @@ pub(super) fn read_data(
     let (back, back_label) = from.unwrap_or(("/findings", "Vulnerabilities"));
     let mut repositories = Vec::new();
     let mut source_findings = std::collections::BTreeMap::new();
-    let linked = read_rows(db,"SELECT l.*, a.id, a.name, a.kind AS asset_kind FROM asset_links l
+    let linked = read_rows(db,"SELECT l.*, a.id, a.name, a.kind AS asset_kind,
+            NULL AS workload, NULL AS workload_scope, p.path AS provisioning_file, NULLIF(p.revision, '') AS provisioning_revision,
+            CASE WHEN p.path IS NOT NULL THEN a.data END AS provisioning_repository FROM asset_links l
         JOIN assets a ON a.id = CASE WHEN l.source_id = ?1 THEN l.target_id ELSE l.source_id END
-        WHERE (l.source_id = ?1 OR l.target_id = ?1) AND a.kind = 'repository' ORDER BY l.kind,a.name,a.id,l.source_id",&[asset_id.to_owned()])?;
+        LEFT JOIN provisioning_link_files p ON l.kind='PROVISIONED_FROM' AND p.asset_id=l.source_id AND p.repository_id=l.target_id
+        WHERE (l.source_id = ?1 OR l.target_id = ?1) AND a.kind = 'repository'
+        UNION
+        SELECT l.*, a.id, a.name, a.kind AS asset_kind, workload.name AS workload,
+            json_extract(workload.data, '$.scope') AS workload_scope, NULL, NULL, NULL
+        FROM asset_links running
+        JOIN assets image ON image.id = running.target_id AND image.kind = 'image'
+        JOIN assets container ON container.id = running.source_id AND container.kind = 'container'
+        JOIN asset_links pod_host ON pod_host.target_id = container.id AND pod_host.kind = 'HOSTS'
+        JOIN assets pod ON pod.id = pod_host.source_id AND pod.kind = 'pod'
+        JOIN asset_links workload_host ON workload_host.target_id = pod.id AND workload_host.kind = 'HOSTS'
+        JOIN assets workload ON workload.id = workload_host.source_id AND workload.kind = 'workload'
+        JOIN asset_links l ON l.source_id = workload.id AND l.kind = 'DEPLOYED_FROM'
+        JOIN assets a ON a.id = l.target_id AND a.kind = 'repository'
+        WHERE image.id = ?1 AND running.kind = 'RUNS'
+            AND CAST(json_extract(container.data, '$.running') AS TEXT) IN ('1', 'true')
+        ORDER BY kind,name,id,source_id",&[asset_id.to_owned()])?;
     for item in linked {
         let repository = item["id"].as_str().expect("asset ID is text");
         if matches!(
             item["kind"].as_str(),
-            Some("BUILT_FROM" | "ASSOCIATED_SOURCE")
+            Some(
+                "BUILT_FROM"
+                    | "BUILD_SOURCE"
+                    | "ASSOCIATED_SOURCE"
+                    | "DEPLOYED_FROM"
+                    | "PROVISIONED_FROM"
+            )
         ) {
             let hash = format!(
                 "{:x}",
@@ -176,10 +202,37 @@ pub(super) fn read_data(
             let origin = link(&base, &params, &format!("#{anchor}"));
             let mut repository_item = fields(
                 &item,
-                &["name", "asset_kind", "kind", "discovery", "observed_at"],
+                &[
+                    "name",
+                    "asset_kind",
+                    "kind",
+                    "discovery",
+                    "observed_at",
+                    "workload",
+                    "workload_scope",
+                ],
             );
-            repository_item["url"] =
-                json!(asset_link(&item["id"]).map(|url| link(&url, &[("from", &origin)], "")));
+            let file_issue = provisioning_file_issue(&item)?;
+            repository_item["provisioning_file"] = item["provisioning_file"].clone();
+            repository_item["provisioning_revision"] = item["provisioning_revision"].clone();
+            repository_item["provisioning_file_issue"] = json!(file_issue);
+            repository_item["url"] = json!(asset_link(&item["id"]).map(|url| {
+                if file_issue.is_none()
+                    && let Some(file) = item["provisioning_file"].as_str()
+                {
+                    link(
+                        &url,
+                        &[
+                            ("from", &origin),
+                            ("infra_path", file),
+                            ("infra_exact", "1"),
+                        ],
+                        "#infrastructure-declarations",
+                    )
+                } else {
+                    link(&url, &[("from", &origin)], "")
+                }
+            }));
             repository_item["anchor"] = json!(anchor);
             repositories.push(repository_item);
         }

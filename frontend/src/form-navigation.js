@@ -5,7 +5,7 @@ export function showFormNavigationProgress() {
     document.body.append(status);
 
     window.addEventListener('submit', event => {
-        if (event.defaultPrevented || event.target.method !== 'post') return;
+        if (event.defaultPrevented || event.target.method !== 'post' || event.target.target.toLowerCase() === '_blank') return;
         if (status.textContent) {
             event.preventDefault();
             return;

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fmt::Write,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -18,6 +19,81 @@ use crate::{queue, worker::git_bytes};
 pub(crate) mod postgres;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+const WORKER_CHANGED: &str = "The deployment repositories do not share an eligible worker, or their assignment changed. Review repository Settings and retry.";
+
+pub(crate) fn place_job(
+    db: &crate::database::read::Connection<'_>,
+    repository: &str,
+    data: &Value,
+    payload: &mut Value,
+    lock: bool,
+) -> Result<String, Error> {
+    let main = crate::asset_schedules::place_repository_job(db, repository, payload, lock)?;
+    let mut transport = main;
+    for (field, connection) in [
+        (
+            "argo_source_connection_id",
+            &data["plan"]["argo_kustomize_pin"]["source_connection"],
+        ),
+        (
+            "argo_chart_connection_id",
+            &data["plan"]["argo_helm_pin"]["chart_connection"],
+        ),
+        (
+            "argo_values_connection_id",
+            &data["plan"]["argo_helm_pin"]["values_connection"],
+        ),
+    ] {
+        let Some(id) = connection.as_str() else {
+            continue;
+        };
+        let query = format!(
+            "SELECT json_extract(data, '$.inventory_worker') FROM inventory_connections WHERE id=?1 AND kind='repository'{}",
+            if lock { " FOR SHARE" } else { "" },
+        );
+        let Some(worker) = db.one(&query, &[&id], |row| row.get::<_, Option<String>>(0))? else {
+            payload["placement_conflict"] = json!(true);
+            continue;
+        };
+        payload[field] = json!(id);
+        if let Some(worker) = worker {
+            let required = queue::installation_queue(&worker);
+            if transport == "jobs" {
+                transport = required;
+                payload["worker_installation"] = json!(worker);
+            } else if transport != required {
+                payload["placement_conflict"] = json!(true);
+            }
+        }
+    }
+    if payload["placement_conflict"] == true {
+        payload["worker_installation"] = Value::Null;
+        return Ok("jobs".to_owned());
+    }
+    Ok(transport)
+}
+
+pub(crate) fn job_placement_matches(
+    db: &crate::database::read::Connection<'_>,
+    repository: &str,
+    data: &Value,
+    payload: &Value,
+    transport: &str,
+) -> Result<bool, Error> {
+    let mut current = json!({});
+    let expected = place_job(db, repository, data, &mut current, false)?;
+    Ok(payload["placement_conflict"] != true
+        && current["placement_conflict"] != true
+        && expected == transport
+        && [
+            "connection_id",
+            "argo_source_connection_id",
+            "argo_chart_connection_id",
+            "argo_values_connection_id",
+        ]
+        .iter()
+        .all(|field| payload[*field].is_null() || payload[*field] == current[*field]))
+}
 const MAX_MANIFEST: usize = 1_048_576;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -31,8 +107,26 @@ pub struct Target {
     pub file: String,
     pub current: String,
     pub platform: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kustomize_image: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    helm_pin: Option<HelmMapping>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    argo_kustomize_pin: Option<ArgoKustomizeMapping>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    argo_helm_pin: Value,
+    #[serde(skip)]
+    argo_helm_chart: Value,
+    #[serde(skip)]
+    argo_helm_values: Value,
+    #[serde(skip)]
+    argo_source: Value,
     #[serde(skip)]
     repository: String,
+    #[serde(skip)]
+    scope: Option<String>,
+    #[serde(skip)]
+    branch: Option<String>,
     #[serde(skip)]
     revision: String,
     #[serde(skip)]
@@ -43,6 +137,154 @@ pub struct Target {
     observed_image: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HelmMapping {
+    chart: String,
+    digest: String,
+    release: String,
+    namespace: String,
+    deployment: String,
+    container: String,
+    values: String,
+    file: String,
+    key: String,
+}
+
+pub(crate) fn helm_mapping_change(
+    connection: &str,
+    previous: &Value,
+    mapping: &Value,
+    context: &Value,
+) -> Option<Value> {
+    pin_mapping_change("helm_pin", connection, previous, mapping, context)
+}
+
+pub(crate) fn pin_mapping_change(
+    key: &str,
+    connection: &str,
+    previous: &Value,
+    mapping: &Value,
+    context: &Value,
+) -> Option<Value> {
+    let before = &previous[key];
+    if before.is_null() && mapping.is_null()
+        || before == mapping && &previous["infra_context"] == context
+    {
+        return None;
+    }
+    let evidence = |mapping: &Value, context: &Value| {
+        let mut item = mapping.clone();
+        if item.is_object() {
+            item["context"] = context.clone();
+        }
+        item
+    };
+    Some(
+        json!({"connection":connection,"before":evidence(before,&previous["infra_context"]),
+        "after":evidence(mapping, context)}),
+    )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ArgoKustomizeMapping {
+    source_connection: String,
+    file: String,
+    namespace: String,
+    deployment: String,
+    container: String,
+}
+
+pub(crate) fn argo_kustomize_mapping(
+    submitted: Option<&str>,
+    saved: &Value,
+    enabled: bool,
+    scope: &str,
+    context: &str,
+    connection: &str,
+) -> Result<Value, &'static str> {
+    const INVALID: &str = "invalid-argo-kustomize-pin";
+    if !enabled || submitted == Some("") {
+        return Ok(Value::Null);
+    }
+    let raw = match submitted {
+        Some(raw) => serde_json::from_str(raw).map_err(|_| INVALID)?,
+        None => saved.clone(),
+    };
+    if raw.is_null() {
+        return Ok(raw);
+    }
+    let mapping: ArgoKustomizeMapping = serde_json::from_value(raw.clone()).map_err(|_| INVALID)?;
+    if context.is_empty()
+        || mapping.source_connection == connection
+        || mapping.source_connection.len() != 32
+        || !mapping
+            .source_connection
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || !crate::committed::relative_path(&mapping.file)
+        || (!scope.is_empty()
+            && !mapping
+                .file
+                .strip_prefix(scope)
+                .is_some_and(|rest| rest.starts_with('/')))
+        || ![&mapping.namespace, &mapping.deployment, &mapping.container]
+            .into_iter()
+            .all(|name| crate::release_infrastructure::valid_name(name))
+    {
+        return Err(INVALID);
+    }
+    Ok(raw)
+}
+
+pub(crate) fn helm_mapping(
+    submitted: Option<&str>,
+    saved: &Value,
+    enabled: bool,
+    scope: &str,
+) -> Result<Value, &'static str> {
+    if !enabled || submitted == Some("") {
+        return Ok(Value::Null);
+    }
+    let raw = match submitted {
+        Some(raw) => serde_json::from_str(raw).map_err(|_| "invalid-helm-pin")?,
+        None => saved.clone(),
+    };
+    if raw.is_null() {
+        return Ok(raw);
+    }
+    let mapping: HelmMapping =
+        serde_json::from_value(raw.clone()).map_err(|_| "invalid-helm-pin")?;
+    let path_in_scope = |file: &str| {
+        crate::committed::relative_path(file)
+            && (scope.is_empty()
+                || file
+                    .strip_prefix(scope)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    };
+    if !mapping.chart.ends_with(".tgz")
+        || ![&mapping.chart, &mapping.values, &mapping.file]
+            .into_iter()
+            .all(|file| path_in_scope(file))
+        || mapping.values == mapping.file
+        || !crate::committed::relative_path(&mapping.key)
+        || !mapping
+            .digest
+            .strip_prefix("sha256:")
+            .is_some_and(|digest| hex_id(digest, 64))
+        || ![&mapping.release, &mapping.namespace, &mapping.container]
+            .into_iter()
+            .all(|value| dns_label(value))
+        || mapping.deployment.len() > 253
+        || !mapping.deployment.split('.').all(dns_label)
+    {
+        return Err("invalid-helm-pin");
+    }
+    Ok(raw)
+}
+
+#[derive(PartialEq, Eq)]
 struct ImageRef {
     repository: String,
     digest: String,
@@ -165,6 +407,14 @@ pub(crate) fn valid_path(path: &str) -> bool {
         })
 }
 
+fn valid_kustomization_path(path: &str) -> bool {
+    match path.rsplit('/').next() {
+        Some("kustomization.yaml" | "kustomization.yml") => valid_path(path),
+        Some("Kustomization") => valid_path(&format!("{path}.yaml")),
+        _ => false,
+    }
+}
+
 fn hex_id(id: &str, length: usize) -> bool {
     id.len() == length
         && id
@@ -177,6 +427,47 @@ fn text<'a>(data: &'a Value, key: &str) -> &'a str {
 }
 
 pub fn plan(db: &Connection, finding: &str) -> Result<Option<Target>, Error> {
+    Ok(assess_target(db, finding)?.target)
+}
+
+#[derive(Default)]
+pub(crate) struct TargetAssessment {
+    pub(crate) target: Option<Target>,
+    pub(crate) conflicts: Vec<Value>,
+    pub(crate) transformed: Vec<Value>,
+    unavailable_argo: Vec<Value>,
+    mapped_argo_helm: Vec<Value>,
+}
+
+pub(crate) const AMBIGUOUS_TARGET: &str = "More than one deployment target matches this image. Review the linked repositories and workloads before preparing an image-pin patch.";
+pub(crate) const TRANSFORMED_TARGET: &str = "Kustomize transforms a matching deployment declaration. Review the overlay paths in the infrastructure repository before changing the image pin.";
+
+impl TargetAssessment {
+    pub(crate) fn blocker(&self) -> Option<Value> {
+        if !self.mapped_argo_helm.is_empty() {
+            Some(json!({
+                "error":"The mapped Argo Helm Application owns this image pin. Check the saved chart and values repositories, rediscover the deployment repository, and confirm the workload declares a full commit tag.",
+                "mapped_argo_helm":self.mapped_argo_helm,"unavailable_argo":self.unavailable_argo,
+                "transformed":self.transformed,"conflicts":self.conflicts
+            }))
+        } else if !self.unavailable_argo.is_empty() {
+            Some(json!({
+                "error":"The Argo Kustomize source mapping is unavailable. Check the source connection and rediscover the deployment repository before preparing a patch.",
+                "unavailable_argo":self.unavailable_argo,"transformed":self.transformed,"conflicts":self.conflicts
+            }))
+        } else if !self.transformed.is_empty() {
+            Some(
+                json!({"error":TRANSFORMED_TARGET,"transformed":self.transformed,"conflicts":self.conflicts}),
+            )
+        } else if !self.conflicts.is_empty() {
+            Some(json!({"error":AMBIGUOUS_TARGET,"conflicts":self.conflicts}))
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn assess_target(db: &Connection, finding: &str) -> Result<TargetAssessment, Error> {
     let Some((image_id, image, finding)) = db
         .query_row(
             "SELECT a.id,a.data,f.data FROM findings f
@@ -192,7 +483,7 @@ pub fn plan(db: &Connection, finding: &str) -> Result<Option<Target>, Error> {
         )
         .optional()?
     else {
-        return Ok(None);
+        return Ok(TargetAssessment::default());
     };
     let mut statement = db.prepare(&trace_sql("?1"))?;
     let records = statement
@@ -205,6 +496,10 @@ pub fn plan(db: &Connection, finding: &str) -> Result<Option<Target>, Error> {
                 row.get(4)?,
                 row.get(5)?,
                 row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
             ))
         })?
         .map(|row| row.map_err(Into::into));
@@ -212,8 +507,39 @@ pub fn plan(db: &Connection, finding: &str) -> Result<Option<Target>, Error> {
 }
 
 fn trace_sql(parameter: &str) -> String {
+    let active_mapping = if parameter == "$1" {
+        "ic.data::jsonb#>>'{last_discovery,asset_id}'=r.id
+         AND ic.data::jsonb->'helm_pin'=r.data::jsonb->'helm_pin'"
+    } else {
+        "json_extract(ic.data,'$.last_discovery.asset_id')=r.id
+         AND json_extract(ic.data,'$.helm_pin')=json_extract(r.data,'$.helm_pin')"
+    };
+    let (active_argo, source_id) = if parameter == "$1" {
+        (
+            "ic.data::jsonb#>>'{last_discovery,asset_id}'=r.id AND ic.data::jsonb->'argo_kustomize_pin'=r.data::jsonb->'argo_kustomize_pin'",
+            "r.data::jsonb#>>'{argo_kustomize_pin,source_connection}'",
+        )
+    } else {
+        (
+            "json_extract(ic.data,'$.last_discovery.asset_id')=r.id AND json_extract(ic.data,'$.argo_kustomize_pin')=json_extract(r.data,'$.argo_kustomize_pin')",
+            "json_extract(r.data,'$.argo_kustomize_pin.source_connection')",
+        )
+    };
+    let active_helm_argo = active_argo.replace("argo_kustomize_pin", "argo_helm_pin");
+    let chart_id = source_id
+        .replace("argo_kustomize_pin", "argo_helm_pin")
+        .replace("source_connection", "chart_connection");
+    let values_id = chart_id.replace("chart_connection", "values_connection");
     format!(
-        "SELECT r.id,r.name,r.data,w.id,w.name,c.name,c.data FROM asset_links runs
+        "SELECT r.id,r.name,r.data,w.id,w.name,c.name,c.data,
+         EXISTS(SELECT 1 FROM inventory_connections ic WHERE ic.kind='repository' AND {active_mapping}),
+         (SELECT src.data FROM inventory_connections src WHERE src.kind='repository' AND src.id={source_id}
+           AND EXISTS(SELECT 1 FROM inventory_connections ic WHERE ic.kind='repository' AND {active_argo})),
+         (SELECT src.data FROM inventory_connections src WHERE src.kind='repository' AND src.id={chart_id}
+           AND EXISTS(SELECT 1 FROM inventory_connections ic WHERE ic.kind='repository' AND {active_helm_argo})),
+         (SELECT src.data FROM inventory_connections src WHERE src.kind='repository' AND src.id={values_id}
+           AND EXISTS(SELECT 1 FROM inventory_connections ic WHERE ic.kind='repository' AND {active_helm_argo}))
+         FROM asset_links runs
         JOIN assets c ON c.id=runs.source_id AND c.kind='container'
         JOIN asset_links child ON child.target_id=c.id AND child.kind='HOSTS'
         JOIN assets p ON p.id=child.source_id AND p.kind='pod'
@@ -221,22 +547,34 @@ fn trace_sql(parameter: &str) -> String {
         JOIN assets w ON w.id=parent.source_id AND w.kind='workload'
         JOIN asset_links source ON source.source_id=w.id AND source.kind='DEPLOYED_FROM'
         JOIN assets r ON r.id=source.target_id AND r.kind='repository'
-        WHERE runs.target_id={parameter} AND runs.kind='RUNS'"
+        WHERE runs.target_id={parameter} AND runs.kind='RUNS' ORDER BY r.id,w.id,c.id"
     )
 }
 
-type Trace = (String, String, String, String, String, String, String);
+type Trace = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn target_from_records(
     image: &str,
     finding: &str,
     records: impl IntoIterator<Item = Result<Trace, Error>>,
-) -> Result<Option<Target>, Error> {
+) -> Result<TargetAssessment, Error> {
     let image: Value = serde_json::from_str(image)?;
     let finding: Value = serde_json::from_str(finding)?;
     let observed_image = text(&image, "digest");
     let Some(observed) = image_ref(observed_image, false) else {
-        return Ok(None);
+        return Ok(TargetAssessment::default());
     };
     let platform = text(&image, "platform");
     if !valid_platform(platform)
@@ -244,9 +582,13 @@ fn target_from_records(
             .iter()
             .any(|key| text(&finding, key).is_empty())
     {
-        return Ok(None);
+        return Ok(TargetAssessment::default());
     }
-    let mut target = None;
+    let mut targets = Vec::new();
+    let mut transformed = Vec::new();
+    let mut conflicting_mappings = Vec::new();
+    let mut unavailable_argo = Vec::new();
+    let mut mapped_argo_helm = Vec::new();
     for row in records {
         let (
             repository_id,
@@ -256,19 +598,31 @@ fn target_from_records(
             deployment,
             container,
             runtime,
+            active_mapping,
+            argo_source,
+            argo_helm_chart,
+            argo_helm_values,
         ) = row?;
         let repository: Value = serde_json::from_str(&repository)?;
         let runtime: Value = serde_json::from_str(&runtime)?;
         let context = text(&repository, "infra_context");
         let revision = text(&repository, "revision");
         let path = text(&repository, "path");
-        let current = text(&runtime, "reference");
+        let scope = repository["subdirectory"]
+            .as_str()
+            .filter(|scope| !scope.is_empty());
+        let managed_origin = repository["source_url"]
+            .as_str()
+            .and_then(crate::remote_git::origin);
+        let current = runtime["declared_image"]
+            .as_str()
+            .unwrap_or_else(|| text(&runtime, "reference"));
         let current_matches = image_ref(current, false).is_some_and(|pin| {
             pin.repository == observed.repository && pin.digest == observed.digest
         });
         if repository["role"] != "infrastructure"
-            || !repository["subdirectory"].is_null()
-            || !Path::new(path).is_absolute()
+            || !(repository["subdirectory"].is_null() || repository["subdirectory"].is_string())
+            || !(Path::new(path).is_absolute() || (path.is_empty() && managed_origin.is_some()))
             || !(hex_id(revision, 40) || hex_id(revision, 64))
             || context.is_empty()
             || context.len() > 253
@@ -278,16 +632,154 @@ fn target_from_records(
             || !deployment.split('.').all(dns_label)
             || !dns_label(&container)
             || !(runtime["running"] == true || runtime["running"] == 1)
-            || !current_matches
         {
             continue;
         }
-        let source_url = text(&repository, "canonical_url");
-        let source_url = if source_url.is_empty() {
-            text(&repository, "source_url")
-        } else {
-            source_url
+        let current_tag_matches = commit_tag(current).is_some_and(|(repository, _)| {
+            repository == observed.repository
+                && runtime["discovery_state"] == "observed"
+                && runtime["image"].as_str() == Some(observed_image)
+        });
+        let target = |namespace: &str, file: &str, kustomize_image, helm_pin| Target {
+            repository_id: repository_id.clone(),
+            repository_name: repository_name.clone(),
+            context: context.into(),
+            namespace: namespace.into(),
+            deployment: deployment.clone(),
+            container: container.clone(),
+            file: file.into(),
+            current: current.into(),
+            platform: platform.into(),
+            kustomize_image,
+            helm_pin,
+            argo_kustomize_pin: None,
+            argo_helm_pin: Value::Null,
+            argo_helm_chart: Value::Null,
+            argo_helm_values: Value::Null,
+            argo_source: Value::Null,
+            repository: path.into(),
+            scope: scope.map(str::to_owned),
+            branch: crate::remote_git::configured_branch(&repository).map(str::to_owned),
+            revision: revision.into(),
+            source_url: if path.is_empty() || text(&repository, "canonical_url").is_empty() {
+                text(&repository, "source_url").into()
+            } else {
+                text(&repository, "canonical_url").into()
+            },
+            finding: finding.clone(),
+            observed_image: observed_image.into(),
         };
+        let argo_helm = &repository["argo_helm_pin"];
+        let namespace = text(argo_helm, "namespace");
+        let file = text(argo_helm, "application_file");
+        if argo_helm["deployment"] == deployment
+            && argo_helm["container"] == container
+            && runtime["scope"] == format!("{context}/{namespace}")
+            && (current_matches || current_tag_matches)
+            && dns_label(namespace)
+            && valid_path(file)
+        {
+            let competing = [&repository["helm_pin"], &repository["argo_kustomize_pin"]]
+                .into_iter()
+                .find(|mapping| {
+                    mapping["deployment"] == deployment
+                        && mapping["container"] == container
+                        && mapping["namespace"] == namespace
+                });
+            if let Some(competing) = competing {
+                for file in [file, text(competing, "file")] {
+                    conflicting_mappings.push(json!({"repository":repository_name,"file":file,
+                        "context":context,"namespace":namespace,"deployment":deployment,"container":container}));
+                }
+                continue;
+            }
+            if current_tag_matches
+                && let (Some(chart), Some(values)) = (argo_helm_chart, argo_helm_values)
+            {
+                let mut found = target(namespace, file, None, None);
+                found.argo_helm_pin = argo_helm.clone();
+                found.argo_helm_chart = argo_source_config(&serde_json::from_str(&chart)?);
+                found.argo_helm_values = argo_source_config(&serde_json::from_str(&values)?);
+                if !targets.iter().any(|(target, _, _)| target == &found) {
+                    targets.push((found, workload_id.clone(), file.to_owned()));
+                }
+                continue;
+            }
+            let evidence = json!({
+                "repository":repository_name,"file":file,
+                "url":crate::server::asset_id(&repository_id).then(|| format!("/assets/{repository_id}")),
+                "context":context,"namespace":namespace,"deployment":deployment,"container":container,
+            });
+            if !mapped_argo_helm.contains(&evidence) {
+                mapped_argo_helm.push(evidence);
+            }
+            continue;
+        }
+        if let Ok(mapping) =
+            serde_json::from_value::<ArgoKustomizeMapping>(repository["argo_kustomize_pin"].clone())
+            && mapping.deployment == deployment
+            && mapping.container == container
+            && runtime["scope"] == format!("{context}/{}", mapping.namespace)
+            && (current_matches || current_tag_matches)
+        {
+            if serde_json::from_value::<HelmMapping>(repository["helm_pin"].clone()).is_ok_and(
+                |helm| {
+                    helm.namespace == mapping.namespace
+                        && helm.deployment == mapping.deployment
+                        && helm.container == mapping.container
+                },
+            ) {
+                for file in [mapping.file.as_str(), text(&repository["helm_pin"], "file")] {
+                    conflicting_mappings.push(json!({"repository":repository_name,"file":file,
+                        "context":context,"namespace":mapping.namespace,"deployment":deployment,"container":container}));
+                }
+                continue;
+            }
+            if let Some(raw) = argo_source {
+                let source: Value = serde_json::from_str(&raw)?;
+                let mut found = target(&mapping.namespace, &mapping.file, None, None);
+                found.argo_source = argo_source_config(&source);
+                found.argo_kustomize_pin = Some(mapping);
+                if !targets.iter().any(|(target, _, _)| target == &found) {
+                    let file = found.file.clone();
+                    targets.push((found, workload_id.clone(), file));
+                }
+            } else {
+                let evidence = json!({
+                    "repository":repository_name,"file":mapping.file,
+                    "url":crate::server::asset_id(&repository_id).then(|| format!("/assets/{repository_id}")),
+                    "context":context,"namespace":mapping.namespace,"deployment":deployment,"container":container
+                });
+                if !unavailable_argo.contains(&evidence) {
+                    unavailable_argo.push(evidence);
+                }
+            }
+            // A configured Application owns this scope, even when its source is unavailable.
+            continue;
+        }
+        if !current_matches {
+            continue;
+        }
+        if let Ok(mapping) = serde_json::from_value::<HelmMapping>(repository["helm_pin"].clone())
+            && mapping.deployment == deployment
+            && mapping.container == container
+            && runtime["scope"] == format!("{context}/{}", mapping.namespace)
+        {
+            if !active_mapping {
+                continue;
+            }
+            let found = target(
+                &mapping.namespace,
+                &mapping.file,
+                None,
+                Some(mapping.clone()),
+            );
+            if !targets.iter().any(|(target, _, _)| target == &found) {
+                let file = found.file.clone();
+                targets.push((found, workload_id, file));
+            }
+            continue;
+        }
         for resource in repository["infra_report"]["resources"]
             .as_array()
             .into_iter()
@@ -298,36 +790,124 @@ fn target_from_records(
             if resource["observed"] != workload_id
                 || resource["kind"] != "Deployment"
                 || resource["name"] != deployment
-                || !resource["namespace_from"].is_null()
                 || !dns_label(namespace)
                 || !valid_path(file)
+                || scope.is_some_and(|scope| {
+                    !file
+                        .strip_prefix(scope)
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                })
                 || runtime["scope"] != format!("{context}/{namespace}")
             {
                 continue;
             }
-            let found = Target {
-                repository_id: repository_id.clone(),
-                repository_name: repository_name.clone(),
-                context: context.into(),
-                namespace: namespace.into(),
-                deployment: deployment.clone(),
-                container: container.clone(),
-                file: file.into(),
-                current: current.into(),
-                platform: platform.into(),
-                repository: path.into(),
-                revision: revision.into(),
-                source_url: source_url.into(),
-                finding: finding.clone(),
-                observed_image: observed_image.into(),
-            };
-            if target.as_ref().is_some_and(|previous| previous != &found) {
-                return Ok(None);
+            let mut kustomize = None;
+            if let Some(overlays) = resource["kustomize_overlays"].as_array()
+                && !overlays.is_empty()
+            {
+                if let [overlay] = overlays.as_slice()
+                    && let Some(overlay) = overlay
+                        .as_str()
+                        .filter(|path| valid_kustomization_path(path))
+                    && scope.is_none_or(|scope| {
+                        overlay
+                            .strip_prefix(scope)
+                            .is_some_and(|suffix| suffix.starts_with('/'))
+                    })
+                    && let Some(image) =
+                        matching_override(&repository["infra_report"], overlay, &observed)
+                {
+                    kustomize = Some((overlay, image));
+                }
+                if kustomize.is_none() {
+                    let paths: BTreeSet<_> = overlays
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|path| valid_kustomization_path(path))
+                        .collect();
+                    let evidence = json!({
+                        "repository":repository_name,
+                        "url":crate::server::asset_id(&repository_id).then(|| format!("/assets/{repository_id}")),
+                        "file":file, "context":context, "namespace":namespace,
+                        "deployment":deployment, "container":container, "overlays":paths,
+                        "directory":scope, "revision":revision,
+                        "branch":crate::remote_git::configured_branch(&repository),
+                    });
+                    if !transformed.contains(&evidence) {
+                        transformed.push(evidence);
+                    }
+                    continue;
+                }
             }
-            target = Some(found);
+            if kustomize.is_none() && !resource["namespace_from"].is_null() {
+                continue;
+            }
+            let found = target(
+                namespace,
+                kustomize.map_or(file, |(overlay, _)| overlay),
+                kustomize.map(|(_, image)| image.to_owned()),
+                None,
+            );
+            if !targets.iter().any(|(target, _, _)| target == &found) {
+                targets.push((found, workload_id.clone(), file.to_owned()));
+            }
         }
     }
-    Ok(target)
+    if transformed.is_empty()
+        && conflicting_mappings.is_empty()
+        && unavailable_argo.is_empty()
+        && mapped_argo_helm.is_empty()
+        && targets.len() <= 1
+    {
+        return Ok(TargetAssessment {
+            target: targets.pop().map(|(target, _, _)| target),
+            ..TargetAssessment::default()
+        });
+    }
+    Ok(TargetAssessment {
+        target: None,
+        transformed,
+        unavailable_argo,
+        mapped_argo_helm,
+        conflicts: targets
+            .into_iter()
+            .map(|(target, workload, declaration)| json!({
+                "repository":target.repository_name,
+                "url":crate::server::asset_id(&target.repository_id).then(|| format!("/assets/{}", target.repository_id)),
+                "link_repository":crate::server::asset_id(&target.repository_id).then_some(&target.repository_id),
+                "link_asset":crate::server::asset_id(&workload).then_some(&workload),
+                "file":target.file, "context":target.context, "namespace":target.namespace,
+                "deployment":target.deployment, "container":target.container,
+                "directory":target.scope, "revision":target.revision, "branch":target.branch,
+                "declaration":declaration,
+            }))
+            .chain(conflicting_mappings)
+            .collect(),
+    })
+}
+
+fn matching_override<'a>(report: &'a Value, file: &str, observed: &ImageRef) -> Option<&'a str> {
+    let mut entries = report["kustomize_images"]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| {
+            if entry["path"] != file {
+                return None;
+            }
+            let name = text(entry, "name");
+            let replacement = text(entry, "new_name");
+            let effective = if replacement.is_empty() {
+                name
+            } else {
+                replacement
+            };
+            let reference = format!("{effective}@{}", text(entry, "digest"));
+            let pin = image_ref(&reference, false)?;
+            (pin.repository == observed.repository && !name.is_empty())
+                .then_some((name, pin.digest))
+        });
+    let (name, digest) = entries.next()?;
+    (digest == observed.digest && entries.next().is_none()).then_some(name)
 }
 
 pub(crate) fn yaml_documents(raw: &str) -> Result<Vec<Yaml>, &'static str> {
@@ -461,18 +1041,49 @@ struct Candidate {
 
 struct Assessment {
     patch: String,
+    argo_render: Option<Value>,
     branch: Option<String>,
     artifact: Value,
     prior: Option<Proof>,
 }
 
-fn replacement_reference(target: &Target, fixed: &str) -> Option<String> {
-    let current = image_ref(&target.current, false)?;
+#[derive(Debug)]
+struct ArgoPatch {
+    patch: String,
+    render: Value,
+}
+
+pub(crate) fn replacement_pin(current: &str, fixed: &str) -> Option<String> {
+    let current = image_ref(current, false)?;
     let replacement = image_ref(fixed, true)?;
     if current.repository != replacement.repository || current.digest == replacement.digest {
         return None;
     }
-    let reference = format!("{}@{}", replacement.repository, replacement.digest);
+    Some(format!("{}@{}", replacement.repository, replacement.digest))
+}
+
+pub(crate) fn commit_tag(reference: &str) -> Option<(&str, &str)> {
+    let (repository, tag) = reference.rsplit_once(':')?;
+    if repository.contains('@') || !crate::committed::revision_id(tag) {
+        return None;
+    }
+    let pin = format!("{repository}@sha256:{}", "0".repeat(64));
+    crate::registry_scan::validate(&pin, "linux/amd64").ok()?;
+    Some((repository, tag))
+}
+
+fn replacement_reference(target: &Target, fixed: &str) -> Option<String> {
+    if target.argo_helm_pin.is_object() {
+        let (repository, baseline) = commit_tag(&target.current)?;
+        let (candidate, replacement) = commit_tag(fixed)?;
+        return (repository == candidate && baseline != replacement).then(|| fixed.to_owned());
+    }
+    let baseline = if target.argo_kustomize_pin.is_some() && commit_tag(&target.current).is_some() {
+        &target.observed_image
+    } else {
+        &target.current
+    };
+    let reference = replacement_pin(baseline, fixed)?;
     crate::registry_scan::validate(&reference, &target.platform).ok()?;
     Some(reference)
 }
@@ -480,10 +1091,16 @@ fn replacement_reference(target: &Target, fixed: &str) -> Option<String> {
 fn assess(
     candidate: Candidate,
     fixed: &str,
+    checkout: Option<&crate::remote_git::Checkout>,
+    argo_patch: Option<ArgoPatch>,
     scan: impl FnOnce(&Target, &str, &str) -> Result<Value, &'static str>,
 ) -> Result<Assessment, &'static str> {
     let target = candidate.target;
-    let patch = committed_patch(&target, fixed)?;
+    let path = checkout.map_or_else(|| Path::new(&target.repository), |checkout| checkout.path());
+    let (patch, argo_render) = match argo_patch {
+        Some(ArgoPatch { patch, render }) => (patch, Some(render)),
+        None => (committed_patch_at(&target, fixed, path)?, None),
+    };
     let artifact = if let Some(proof) = &candidate.prior {
         proof.artifact.clone()
     } else {
@@ -491,9 +1108,16 @@ fn assess(
             .ok_or("Choose a different digest from the same upstream image repository.")?;
         scan(&target, &reference, fixed)?
     };
+    if target.argo_kustomize_pin.is_some()
+        && commit_tag(&target.current).is_some()
+        && image_ref(text(&artifact, "image"), false) == image_ref(&target.observed_image, false)
+    {
+        return Err("The replacement resolved to the platform digest already running.");
+    }
     Ok(Assessment {
         patch,
-        branch: committed_branch(&target),
+        argo_render,
+        branch: committed_branch(&target, path),
         artifact,
         prior: candidate.prior,
     })
@@ -502,14 +1126,19 @@ fn assess(
 fn assessment_fields(data: &mut Value, assessment: Assessment) -> Value {
     let Assessment {
         patch,
+        argo_render,
         branch,
         artifact,
         prior,
     } = assessment;
+    data["patch_sha256"] = json!(format!("{:x}", Sha256::digest(patch.as_bytes())));
+    if let Some(render) = argo_render {
+        data["argo_render"] = render;
+        data["argo_render_patch_sha256"] = data["patch_sha256"].clone();
+    }
     if let Some(branch) = branch {
         data["base_branch"] = json!(branch);
     }
-    data["patch_sha256"] = json!(format!("{:x}", Sha256::digest(patch.as_bytes())));
     data["patch"] = json!(patch);
     data["candidate_image"] = artifact["image"].clone();
     data["image_verification"] = artifact;
@@ -523,6 +1152,60 @@ fn assessment_fields(data: &mut Value, assessment: Assessment) -> Value {
         check["log"] = json!(
             "Loaded the matching recorded upstream scan for this immutable digest and platform."
         );
+    }
+    check
+}
+
+pub(crate) fn argo_render_label(data: &Value) -> Option<&'static str> {
+    if data["plan"]["argo_helm_pin"].is_object() {
+        Some("Rendered Argo Helm image pin")
+    } else if data["plan"]["argo_kustomize_pin"].is_object() {
+        Some("Rendered Argo Kustomize image pin")
+    } else {
+        None
+    }
+}
+
+fn pin_check(data: &Value) -> Value {
+    let label = argo_render_label(data).unwrap_or_else(|| {
+        if data["plan"]["helm_pin"].is_object() {
+            "Rendered Helm image pin"
+        } else if data["plan"]["kustomize_image"].is_string() {
+            "Rendered Kustomize image pin"
+        } else {
+            "Committed Deployment image pin"
+        }
+    });
+    let mut check = json!({"label":label,"passed":true,"round":0});
+    let render = &data["argo_render"];
+    if render.is_object() {
+        check["argo_render"] = render.clone();
+        check["patch_sha256"] = data["argo_render_patch_sha256"].clone();
+        check["log"] = if data["plan"]["argo_helm_pin"].is_object() {
+            json!(format!(
+                "Rendered chart {} at {} with values {} and {}. Application {} at {} changed {} to {}.",
+                text(render, "chart_path"),
+                text(render, "chart_revision"),
+                text(render, "values_revision"),
+                text(render, "candidate_values_revision"),
+                text(render, "application_file"),
+                text(render, "deployment_revision"),
+                text(render, "baseline_image"),
+                text(render, "replacement_image"),
+            ))
+        } else {
+            json!(format!(
+                "Rendered {} at {} from {}. Application {} at {} changed {} to {}. Baseline runtime reported {}.",
+                text(render, "source_overlay"),
+                text(render, "source_revision"),
+                text(render, "source_repository"),
+                text(render, "application_file"),
+                text(render, "deployment_revision"),
+                text(render, "baseline_image"),
+                text(render, "replacement_image"),
+                text(render, "observed_image"),
+            ))
+        };
     }
     check
 }
@@ -563,15 +1246,12 @@ fn proof_from_records(
     fixed: &str,
     records: impl IntoIterator<Item = Result<ScanProof, Error>>,
 ) -> Result<Option<Proof>, Error> {
-    let Some(current) = image_ref(&target.current, false) else {
+    if replacement_reference(target, fixed).is_none() {
         return Ok(None);
-    };
+    }
     let Some(replacement) = image_ref(fixed, true) else {
         return Ok(None);
     };
-    if current.repository != replacement.repository || current.digest == replacement.digest {
-        return Ok(None);
-    }
     let advisory = text(&target.finding, "advisory");
     let mut proof: Option<Proof> = None;
     for row in records {
@@ -657,13 +1337,30 @@ pub fn replacements(db: &Connection, target: &Target) -> Result<Vec<String>, Err
 }
 
 fn preparation_data(target: &Target, fixed: &str, proof: Option<&Proof>) -> Value {
-    json!({
+    let mut data = json!({
         "native_iac_preparation":true,"editable":[],"demo":false,"repository":target.repository,"revision":target.revision,
         "source_url":target.source_url,"observed_image":target.observed_image,"finding":target.finding,
         "plan":{"context":target.context,"namespace":target.namespace,"deployment":target.deployment,"container":target.container,
             "file":target.file,"files":[target.file],"current":target.current,"fixed":fixed,"platform":target.platform},
         "upstream_proof":proof.map(|proof|json!({"change":proof.change,"check":proof.check,"artifact":proof.artifact})),
-    })
+    });
+    if let Some(image) = &target.kustomize_image {
+        data["plan"]["kustomize_image"] = json!(image);
+    }
+    if let Some(mapping) = &target.helm_pin {
+        data["plan"]["helm_pin"] = json!(mapping);
+    }
+    if let Some(mapping) = &target.argo_kustomize_pin {
+        data["plan"]["argo_kustomize_pin"] = json!(mapping);
+        data["plan"]["argo_source_sha256"] = json!(argo_source_sha256(&target.argo_source));
+    }
+    if target.argo_helm_pin.is_object() {
+        data["plan"]["argo_helm_pin"] = target.argo_helm_pin.clone();
+        data["plan"]["argo_helm_chart_sha256"] = json!(argo_source_sha256(&target.argo_helm_chart));
+        data["plan"]["argo_helm_values_sha256"] =
+            json!(argo_source_sha256(&target.argo_helm_values));
+    }
+    data
 }
 
 pub fn enqueue(
@@ -695,12 +1392,20 @@ pub fn enqueue(
         VALUES (?1,?2,?3,'queued',strftime('%Y-%m-%dT%H:%M:%S+00:00','now'),'iac-image',?4)",
         params![id, target.repository_id, finding, data.to_string()],
     )?;
-    queue::enqueue(tx, "jobs", "prepare-iac-image", &json!({"id":id}), now()?)?;
+    let mut payload = json!({"id":id});
+    let transport = place_job(
+        &crate::database::read::Connection::Sqlite(tx),
+        &target.repository_id,
+        &data,
+        &mut payload,
+        false,
+    )?;
+    queue::enqueue(tx, &transport, "prepare-iac-image", &payload, now()?)?;
     event(
         tx,
         &id,
         "transition",
-        json!({"to":"queued","note":"Static Deployment image pin queued.","actor":actor}),
+        json!({"to":"queued","note":"Infrastructure image pin queued.","actor":actor}),
     )?;
     Ok(Some(id))
 }
@@ -771,7 +1476,7 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
     let start = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let candidate = start
         .query_row(
-            "SELECT finding_id,status,data FROM changes WHERE id=?1 AND strategy='iac-image'
+            "SELECT finding_id,status,data,asset_id FROM changes WHERE id=?1 AND strategy='iac-image'
         AND json_extract(data,'$.native_iac_preparation')=1",
             [id],
             |row| {
@@ -779,11 +1484,12 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((finding, status, stored)) = candidate else {
+    let Some((finding, status, stored, repository)) = candidate else {
         let completed = job.complete(&start, now()?)?;
         start.commit()?;
         return Ok(if completed {
@@ -815,22 +1521,33 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
     let mut data: Value = serde_json::from_str(&stored)?;
     let fixed = text(&data["plan"], "fixed").to_owned();
     let candidate = snapshot(&start, &finding, &fixed, &data)?;
+    let placed = job_placement_matches(
+        &crate::database::read::Connection::Sqlite(&start),
+        &repository,
+        &data,
+        &job.payload,
+        job.transport(),
+    )?;
     start.commit()?;
-    let output = candidate
+    let output = if !placed {
+        Err(WORKER_CHANGED)
+    } else {
+        candidate
         .ok_or(
             "The deployment trace or upstream scan evidence changed. Refresh inventory and retry.",
         )
         .and_then(|candidate| {
-            assess(candidate, &fixed, |target, reference, pin| {
-                crate::registry_scan::assess_upstream(
-                    db,
-                    reference,
-                    pin,
-                    &target.platform,
-                    &target.finding,
-                )
-            })
-        });
+            let checkout = checkout(db, &candidate.target)?;
+            let argo_patch = argo_patch_sqlite(db, &candidate.target, &fixed, checkout.as_ref())?;
+            assess(
+                candidate,
+                &fixed,
+                checkout.as_ref(),
+                argo_patch,
+                |target, reference, pin| scan_candidate(db, target, reference, pin),
+            )
+        })
+    };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let unchanged: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM changes WHERE id=?1 AND status IN ('patching','verifying') AND data=?2)",
         params![id,stored], |row|row.get(0))?;
@@ -852,19 +1569,14 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
                 &tx,
                 id,
                 "verifying",
-                "The committed Deployment changes only the traced container image pin.",
+                "The candidate changes only the traced container image pin.",
             )?;
             let check = assessment_fields(&mut data, assessment);
             tx.execute(
                 "UPDATE changes SET data=?2 WHERE id=?1",
                 params![id, data.to_string()],
             )?;
-            event(
-                &tx,
-                id,
-                "check",
-                json!({"label":"Committed Deployment image pin","passed":true,"round":0}),
-            )?;
+            event(&tx, id, "check", pin_check(&data))?;
             event(&tx, id, "check", check)?;
             transition(
                 &tx,
@@ -902,6 +1614,26 @@ pub(crate) fn independent_scan(
     data: &Value,
 ) -> Result<(), &'static str> {
     rescan_candidate(target, data, |target, reference, fixed| {
+        scan_candidate(db, target, reference, fixed)
+    })
+}
+
+fn scan_candidate(
+    db: &Connection,
+    target: &Target,
+    reference: &str,
+    fixed: &str,
+) -> Result<Value, &'static str> {
+    if target.argo_helm_pin.is_object() {
+        crate::registry_scan::assess_commit_tags(
+            db,
+            &target.observed_image,
+            &target.current,
+            fixed,
+            &target.platform,
+            &target.finding,
+        )
+    } else {
         crate::registry_scan::assess_upstream(
             db,
             reference,
@@ -909,7 +1641,7 @@ pub(crate) fn independent_scan(
             &target.platform,
             &target.finding,
         )
-    })
+    }
 }
 
 fn matches_independent_trace(target: &Target, asset: &str, data: &Value) -> bool {
@@ -931,9 +1663,36 @@ fn matches_independent_trace(target: &Target, asset: &str, data: &Value) -> bool
     .all(|key| data[key] == expected[key])
 }
 
-pub(crate) fn reconstruct_candidate(target: &Target, data: &Value) -> Result<(), &'static str> {
+pub(crate) fn reconstruct_candidate(
+    db: &Connection,
+    target: &Target,
+    data: &Value,
+) -> Result<(), &'static str> {
+    let checkout = checkout(db, target)?;
+    let argo_patch =
+        argo_patch_sqlite(db, target, text(&data["plan"], "fixed"), checkout.as_ref())?;
+    reconstruct_at(target, data, checkout.as_ref(), argo_patch)
+}
+
+fn reconstruct_at(
+    target: &Target,
+    data: &Value,
+    checkout: Option<&crate::remote_git::Checkout>,
+    argo_patch: Option<ArgoPatch>,
+) -> Result<(), &'static str> {
     let fixed = text(&data["plan"], "fixed");
-    let patch = committed_patch(target, fixed)?;
+    let path = checkout.map_or_else(|| Path::new(&target.repository), |checkout| checkout.path());
+    let patch = match argo_patch {
+        Some(ArgoPatch { patch, render }) => {
+            if !data["argo_render"].is_null() && data["argo_render"] != render {
+                return Err(
+                    "The reconstructed Argo render differs from the recorded source evidence.",
+                );
+            }
+            patch
+        }
+        None => committed_patch_at(target, fixed, path)?,
+    };
     if data["patch"] != patch
         || data["patch_sha256"] != format!("{:x}", Sha256::digest(patch.as_bytes()))
     {
@@ -959,21 +1718,355 @@ fn rescan_candidate(
     Ok(())
 }
 
-fn committed_patch(target: &Target, fixed: &str) -> Result<String, &'static str> {
-    let raw = committed_manifest(
-        Path::new(&target.repository),
-        &target.revision,
-        &target.file,
+fn argo_source_config(source: &Value) -> Value {
+    json!({"target":source["target"], "canonical_url":source["canonical_url"],
+           "subdirectory":source["subdirectory"], "credential":source["credential"]})
+}
+
+pub(crate) fn argo_source_sha256(source: &Value) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(argo_source_config(source).to_string().as_bytes())
+    )
+}
+
+fn argo_patch_sqlite(
+    db: &Connection,
+    target: &Target,
+    fixed: &str,
+    checkout: Option<&crate::remote_git::Checkout>,
+) -> Result<Option<ArgoPatch>, &'static str> {
+    let resolve = |reference: &str| crate::secrets::bundle(db, reference);
+    if target.argo_helm_pin.is_object() {
+        argo_helm_patch(target, fixed, checkout, resolve, |baseline| {
+            crate::kubernetes::observe_argo_chart_baseline(db, baseline)
+        })
+        .map(Some)
+    } else {
+        argo_patch(target, fixed, checkout, resolve)
+    }
+}
+
+fn argo_patch(
+    target: &Target,
+    fixed: &str,
+    checkout: Option<&crate::remote_git::Checkout>,
+    resolve: impl FnOnce(&str) -> Result<Value, crate::secrets::Error>,
+) -> Result<Option<ArgoPatch>, &'static str> {
+    let Some(mapping) = &target.argo_kustomize_pin else {
+        return Ok(None);
+    };
+    let deployment =
+        checkout.map_or_else(|| Path::new(&target.repository), |checkout| checkout.path());
+    let raw = committed_manifest(deployment, &target.revision, &target.file)?;
+    let (repository, revision, overlay) = crate::render_comparison::kustomize::application_source(&raw)
+        .map_err(|_| "The committed Application needs one supported Kustomize source pinned to a full commit.")?;
+    if commit_tag(&target.current).is_some_and(|(_, tag)| tag != revision) {
+        return Err(
+            "The observed image tag differs from the Application's pinned source commit. Refresh the deployment and its inventory before preparing a patch.",
+        );
+    }
+    let source = &target.argo_source;
+    let location = text(source, "target");
+    let identity = crate::kubernetes::discovery::trace::identity;
+    let canonical = if Path::new(location).is_absolute() {
+        text(source, "canonical_url")
+    } else {
+        location
+    };
+    let source_identity = identity(canonical);
+    if source_identity.is_none() || source_identity != identity(&repository) {
+        return Err(
+            "The committed Application points to a different source repository. Review the saved source mapping and canonical URL.",
+        );
+    }
+    let scope = text(source, "subdirectory");
+    if !scope.is_empty()
+        && overlay != scope
+        && !overlay
+            .strip_prefix(scope)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return Err(
+            "The committed Application overlay is outside the configured source directory.",
+        );
+    }
+    let managed = if Path::new(location).is_absolute() {
+        None
+    } else {
+        Some(crate::remote_git::checkout_commit(
+            location,
+            text(source, "credential"),
+            &revision,
+            true,
+            resolve,
+        )?)
+    };
+    let source_path = managed
+        .as_ref()
+        .map_or_else(|| Path::new(location), |checkout| checkout.path());
+    use crate::render_comparison::{ArgoKustomizePin, prepare_application_pin};
+    prepare_application_pin(&ArgoKustomizePin {
+        deployment_repository: deployment, application_file: &mapping.file,
+        deployment_revision: &target.revision, source_repository: source_path,
+        namespace: &target.namespace, deployment: &target.deployment, container: &target.container,
+        before: &target.current, after: fixed,
+    }).map(|patch| Some(ArgoPatch {
+        patch,
+        render: json!({"application_file":mapping.file,"deployment_revision":target.revision,
+            "source_repository":source_identity,"source_revision":revision,"source_overlay":overlay,
+            "baseline_image":target.current,"observed_image":target.observed_image,"replacement_image":fixed}),
+    })).map_err(|_| "Could not verify the Argo Kustomize image patch. Check the pinned source commit, renderer, and exact Deployment container.")
+}
+
+fn argo_helm_patch(
+    target: &Target,
+    fixed: &str,
+    checkout: Option<&crate::remote_git::Checkout>,
+    mut resolve: impl FnMut(&str) -> Result<Value, crate::secrets::Error>,
+    mut observe: impl FnMut(
+        &crate::kubernetes::ArgoChartBaseline<'_>,
+    ) -> Result<crate::kubernetes::ArgoChartEvidence, &'static str>,
+) -> Result<ArgoPatch, &'static str> {
+    use crate::render_comparison::{
+        ArgoHelmManagedSources, ArgoHelmPin, inspect_argo_helm_sources,
+        prepare_argo_helm_pin_with_managed_sources, prepare_argo_helm_pin_with_resolved_chart,
+    };
+    let deployment =
+        checkout.map_or_else(|| Path::new(&target.repository), |checkout| checkout.path());
+    let sources = inspect_argo_helm_sources(deployment, &target.revision, &target.file, &target.namespace)
+        .map_err(|_| "The committed Application needs a supported Git Helm chart and ordered values pinned to a full commit.")?;
+    let application = scoped_argo_application(&sources.application);
+    let baseline_request = crate::kubernetes::ArgoChartBaseline {
+        context: &target.context,
+        namespace: &target.namespace,
+        deployment: &target.deployment,
+        container: &target.container,
+        application: &application,
+        chart_index: sources.chart_index,
+    };
+    let chart_baseline = sources
+        .chart_branch
+        .as_ref()
+        .map(|_| observe(&baseline_request))
+        .transpose()?;
+    let chart_revision = chart_baseline
+        .as_ref()
+        .map_or(sources.chart_revision.as_str(), |baseline| {
+            baseline.chart_revision.as_str()
+        });
+    let (_, candidate_revision) =
+        commit_tag(fixed).ok_or("Supply a full commit-tagged replacement image.")?;
+    let (_, baseline_revision) = commit_tag(&target.current)
+        .ok_or("The running image declaration needs a full commit tag.")?;
+    let advance_values = sources.values_revision == baseline_revision;
+    let mut prepare_source = |source: &Value,
+                              origin: &str,
+                              revision: &str|
+     -> Result<Option<crate::remote_git::Checkout>, &'static str> {
+        let location = text(source, "target");
+        let local = Path::new(location).is_absolute();
+        let canonical = if local {
+            text(source, "canonical_url")
+        } else {
+            location
+        };
+        if crate::remote_git::origin(canonical) != Some(origin) {
+            return Err(
+                "The committed Helm source differs from its saved repository. Review the repository mapping.",
+            );
+        }
+        if local {
+            Ok(None)
+        } else {
+            crate::remote_git::checkout_commit(
+                location,
+                text(source, "credential"),
+                revision,
+                true,
+                &mut resolve,
+            )
+            .map(Some)
+        }
+    };
+    let in_scope = |source: &Value, path: &str| {
+        let scope = text(source, "subdirectory");
+        scope.is_empty()
+            || path == scope
+            || path
+                .strip_prefix(scope)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    if !in_scope(&target.argo_helm_chart, &sources.chart_path)
+        || !sources
+            .values_files
+            .iter()
+            .all(|file| in_scope(&target.argo_helm_values, file))
+    {
+        return Err("The chart or values file is outside its saved repository directory.");
+    }
+    let chart = prepare_source(
+        &target.argo_helm_chart,
+        &sources.chart_origin,
+        chart_revision,
     )?;
+    let values = prepare_source(
+        &target.argo_helm_values,
+        &sources.values_origin,
+        &sources.values_revision,
+    )?;
+    let candidate_values = if advance_values {
+        prepare_source(
+            &target.argo_helm_values,
+            &sources.values_origin,
+            candidate_revision,
+        )?
+    } else {
+        None
+    };
+    let chart_path = chart.as_ref().map_or_else(
+        || Path::new(text(&target.argo_helm_chart, "target")),
+        |checkout| checkout.path(),
+    );
+    let values_path = values.as_ref().map_or_else(
+        || Path::new(text(&target.argo_helm_values, "target")),
+        |checkout| checkout.path(),
+    );
+    let pin = ArgoHelmPin {
+        deployment_repository: deployment,
+        deployment_revision: &target.revision,
+        application_file: &target.file,
+        chart_repository: chart_path,
+        values_repository: values_path,
+        namespace: &target.namespace,
+        deployment: &target.deployment,
+        container: &target.container,
+        before: &target.current,
+        after: fixed,
+        advance_values,
+    };
+    let managed = ArgoHelmManagedSources {
+        chart: chart.as_ref(),
+        values: values.as_ref(),
+        candidate_values: candidate_values.as_ref(),
+    };
+    let patch = if chart_baseline.is_some() {
+        prepare_argo_helm_pin_with_resolved_chart(&pin, managed, chart_revision)
+    } else {
+        prepare_argo_helm_pin_with_managed_sources(&pin, managed)
+    }.map_err(|_| "The Argo Helm render did not prove the exact proposed image change. Check the chart commit, values, and workload.")?;
+    let mut render = json!({
+            "application_file":target.file,"deployment_revision":target.revision,
+            "chart_repository":sources.chart_origin,"chart_revision":chart_revision,"chart_path":sources.chart_path,
+            "values_repository":sources.values_origin,"values_revision":sources.values_revision,
+            "candidate_values_revision":if advance_values { candidate_revision } else { &sources.values_revision },
+            "values_files":sources.values_files,"baseline_image":target.current,"observed_image":target.observed_image,
+            "replacement_image":fixed,
+    });
+    if let Some(baseline) = &chart_baseline {
+        if &observe(&baseline_request)? != baseline {
+            return Err(
+                "The live Argo Helm chart or Application changed during preparation. Refresh the deployment and retry.",
+            );
+        }
+        let mut after = application.clone();
+        after["spec"]["sources"][sources.chart_index]["targetRevision"] = json!(chart_revision);
+        after["spec"]["sources"][sources.chart_index]["helm"]["parameters"][0]["value"] =
+            json!(candidate_revision);
+        if advance_values {
+            after["spec"]["sources"][1 - sources.chart_index]["targetRevision"] =
+                json!(candidate_revision);
+        }
+        render["chart_target_revision_before"] = json!(sources.chart_revision);
+        render["chart_source_index"] = json!(sources.chart_index);
+        render["chart_baseline"] = json!(baseline);
+        render["chart_application_before"] = application;
+        render["chart_application_after"] = after;
+    }
+    Ok(ArgoPatch { patch, render })
+}
+
+fn scoped_argo_application(app: &Value) -> Value {
+    json!({
+        "kind":app["kind"],"apiVersion":app["apiVersion"],
+        "metadata":{"name":app["metadata"]["name"],"namespace":app["metadata"]["namespace"]},
+        "spec":{"sources":app["spec"]["sources"],"destination":app["spec"]["destination"]},
+    })
+}
+
+pub(crate) fn recheck_argo_helm_chart(
+    data: &Value,
+    observe: impl FnOnce(
+        &crate::kubernetes::ArgoChartBaseline<'_>,
+    ) -> Result<crate::kubernetes::ArgoChartEvidence, &'static str>,
+) -> Result<(), &'static str> {
+    let plan = &data["plan"];
+    let render = &data["argo_render"];
+    let request = &render["chart_application_before"];
+    let baseline = &render["chart_baseline"];
+    if baseline.is_null() && request.is_null() && render["chart_target_revision_before"].is_null() {
+        return Ok(());
+    }
+    let index = render["chart_source_index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .filter(|index| *index < 2)
+        .ok_or("The approved Argo Helm patch lacks the chart source position. Prepare it again.")?;
+    let current = observe(&crate::kubernetes::ArgoChartBaseline {
+        context: text(plan, "context"),
+        namespace: text(plan, "namespace"),
+        deployment: text(plan, "deployment"),
+        container: text(plan, "container"),
+        application: request,
+        chart_index: index,
+    })?;
+    if json!(current) != *baseline {
+        return Err(
+            "The live Argo Helm chart, Application, or cluster connection changed after preparation. Prepare and approve the patch again.",
+        );
+    }
+    Ok(())
+}
+
+fn committed_patch_at(target: &Target, fixed: &str, path: &Path) -> Result<String, &'static str> {
+    if let Some(mapping) = &target.helm_pin {
+        use crate::render_comparison::{HelmChart, HelmPin, prepare_helm_pin};
+        return prepare_helm_pin(&HelmPin {
+            chart: HelmChart::Committed(&mapping.chart), chart_sha256: &mapping.digest,
+            release: &mapping.release, namespace: &target.namespace, repository: path,
+            revision: &target.revision, values_file: &mapping.values, pin_file: &target.file,
+            value_path: &mapping.key, deployment: &target.deployment, container: &target.container,
+            before: &target.current, after: fixed,
+        }).map_err(|_| "Could not verify the committed Helm image pin. Check the chart digest, values mapping, and exact rendered workload change.");
+    }
+    if let Some(image) = &target.kustomize_image {
+        return crate::render_comparison::kustomize::prepare_image_pin(
+            path,
+            &target.revision,
+            &target.file,
+            image,
+            &target.current,
+            fixed,
+            |comparison| {
+                comparison.verify_deployment_pin(
+                    &target.namespace,
+                    &target.deployment,
+                    &target.container,
+                    &target.current,
+                    fixed,
+                )
+            },
+        );
+    }
+    let raw = committed_manifest(path, &target.revision, &target.file)?;
     let edited = edit_manifest(&raw, target, fixed)?;
     crate::committed::single_line_patch(&target.file, &raw, &edited)
 }
 
-fn committed_branch(target: &Target) -> Option<String> {
+fn committed_branch(target: &Target, path: &Path) -> Option<String> {
     if target.source_url.is_empty() {
         return None;
     }
-    let path = Path::new(&target.repository);
     let branch =
         String::from_utf8(git_bytes(path, &["symbolic-ref", "--quiet", "HEAD"], 256).ok()?).ok()?;
     let branch = branch
@@ -984,6 +2077,65 @@ fn committed_branch(target: &Target) -> Option<String> {
         String::from_utf8(git_bytes(path, &["rev-parse", "--verify", "HEAD^{commit}"], 256).ok()?)
             .ok()?;
     (revision.trim_end() == target.revision).then(|| branch.to_owned())
+}
+
+const CHECKOUT_SETTINGS: &str = "The managed deployment repository needs one matching discovered connection. Review the repository scope in Settings.";
+const CHECKOUT_CHANGED: &str = "The managed deployment branch advanced since the scan. Scan it again before preparing the patch.";
+
+fn checkout(
+    db: &Connection,
+    target: &Target,
+) -> Result<Option<crate::remote_git::Checkout>, &'static str> {
+    if !target.repository.is_empty() {
+        return Ok(None);
+    }
+    let mut statement = db
+        .prepare(
+            "SELECT data FROM inventory_connections WHERE kind='repository'
+         AND json_extract(data,'$.last_discovery.asset_id')=?1 AND json_extract(data,'$.target')=?2
+         AND coalesce(json_extract(data,'$.subdirectory'),'')=coalesce(?3,'')
+         AND coalesce(json_extract(data,'$.branch'),'')=coalesce(?4,'') LIMIT 2",
+        )
+        .map_err(|_| CHECKOUT_SETTINGS)?;
+    let rows = statement
+        .query_map(
+            params![
+                target.repository_id,
+                target.source_url,
+                target.scope,
+                target.branch
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+        .map_err(|_| CHECKOUT_SETTINGS)?;
+    checked_checkout(target, &rows, |settings| {
+        crate::remote_git::checkout(db, settings)
+    })
+}
+
+fn checked_checkout(
+    target: &Target,
+    rows: &[String],
+    fetch: impl FnOnce(&Value) -> Result<crate::remote_git::Checkout, &'static str>,
+) -> Result<Option<crate::remote_git::Checkout>, &'static str> {
+    let [raw] = rows else {
+        return Err(CHECKOUT_SETTINGS);
+    };
+    let settings: Value = serde_json::from_str(raw).map_err(|_| CHECKOUT_SETTINGS)?;
+    if !settings["credential"]
+        .as_str()
+        .is_some_and(crate::secrets::valid_reference)
+    {
+        return Err(
+            "Choose a managed credential for the HTTPS repository before preparing a deployment patch.",
+        );
+    }
+    let checkout = fetch(&settings)?;
+    if checkout.revision() != target.revision {
+        return Err(CHECKOUT_CHANGED);
+    }
+    Ok(Some(checkout))
 }
 
 pub(crate) fn committed_manifest(
@@ -1152,6 +2304,841 @@ mod tests {
     }
 
     #[test]
+    fn resolves_a_helm_pin_only_for_the_active_discovered_mapping() {
+        let (_repo, db, _, fixed) = fixture();
+        let mapping = json!({"chart":"chart.tgz","digest":format!("sha256:{}", "a".repeat(64)),
+            "release":"app","namespace":"production","deployment":"app","container":"app",
+            "values":"generated.yaml","file":"pin.yaml","key":"pins/app"});
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.helm_pin',json(?1),'$.infra_report',json('{}')) WHERE id='repo'",
+            [mapping.to_string()],
+        ).unwrap();
+        assert!(plan(&db, "finding").unwrap().is_none());
+        db.execute(
+            "INSERT INTO inventory_connections VALUES ('helm','repository','Helm',?1)",
+            [json!({"helm_pin":mapping,"last_discovery":{"asset_id":"repo"}}).to_string()],
+        )
+        .unwrap();
+        let target = plan(&db, "finding").unwrap().unwrap();
+        assert_eq!(target.file, "pin.yaml");
+        let data = preparation_data(&target, &fixed, None);
+        assert_eq!(data["plan"]["helm_pin"], mapping);
+        assert!(matches_independent_trace(&target, "repo", &data));
+        db.execute("DELETE FROM inventory_connections WHERE id='helm'", [])
+            .unwrap();
+        assert!(plan(&db, "finding").unwrap().is_none());
+    }
+
+    fn helm_fixture() -> (tempfile::TempDir, Connection, String) {
+        let (repo, db, current, fixed) = fixture();
+        let chart = tempfile::tempdir().unwrap();
+        fs::create_dir(chart.path().join("templates")).unwrap();
+        fs::write(
+            chart.path().join("Chart.yaml"),
+            "apiVersion: v2\nname: fixture\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        fs::write(
+            chart.path().join("templates/deployment.yaml"),
+            manifest(&current).replacen(
+                &format!("\"{current}\""),
+                "{{ .Values.pins.app | quote }}",
+                1,
+            ),
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("helm")
+                .arg("package")
+                .arg(chart.path())
+                .arg("--destination")
+                .arg(repo.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        fs::write(repo.path().join("generated.yaml"), "{}\n").unwrap();
+        fs::write(
+            repo.path().join("pin.yaml"),
+            format!("pins:\n  app: {current}\n"),
+        )
+        .unwrap();
+        let package = fs::read(repo.path().join("fixture-1.0.0.tgz")).unwrap();
+        let digest = format!("sha256:{:x}", Sha256::digest(package));
+        git(repo.path(), &["add", "."]);
+        git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Tests",
+                "-c",
+                "user.email=tests@example.test",
+                "commit",
+                "-m",
+                "Record chart and values",
+            ],
+        );
+        let revision = git(repo.path(), &["rev-parse", "HEAD"]);
+        let mapping = json!({"chart":"fixture-1.0.0.tgz","digest":digest,"release":"app",
+            "namespace":"production","deployment":"app","container":"app",
+            "values":"generated.yaml","file":"pin.yaml","key":"pins/app"});
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.helm_pin',json(?1),'$.revision',?2,'$.infra_report',json('{}')) WHERE id='repo'",
+            params![mapping.to_string(),revision.trim()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO inventory_connections VALUES ('helm','repository','Helm',?1)",
+            [json!({"helm_pin":mapping,"last_discovery":{"asset_id":"repo"}}).to_string()],
+        )
+        .unwrap();
+        (repo, db, fixed)
+    }
+
+    fn argo_fixture() -> (tempfile::TempDir, tempfile::TempDir, Connection, String) {
+        let (repo, db, current, fixed) = fixture();
+        let source = tempfile::tempdir().unwrap();
+        git(source.path(), &["init"]);
+        fs::write(
+            source.path().join("kustomization.yaml"),
+            "resources: [deployment.yaml]\n",
+        )
+        .unwrap();
+        fs::write(
+            source.path().join("deployment.yaml"),
+            manifest(&current).replace(
+                &format!("image: \"{current}\" # leave the sidecar alone"),
+                "image: registry.example.test/sidecar:1 # leave the sidecar alone",
+            ),
+        )
+        .unwrap();
+        let commit = |path: &Path| {
+            git(path, &["add", "."]);
+            git(
+                path,
+                &[
+                    "-c",
+                    "user.name=Tests",
+                    "-c",
+                    "user.email=tests@example.test",
+                    "commit",
+                    "-m",
+                    "Record Argo inputs",
+                ],
+            );
+            git(path, &["rev-parse", "HEAD"]).trim().to_owned()
+        };
+        let source_revision = commit(source.path());
+        let tagged = format!("{}:{source_revision}", current.split_once('@').unwrap().0);
+        let source_url = "https://git.example.test/team/source.git";
+        fs::write(repo.path().join("app.yaml"), format!(
+            "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: app\n  namespace: argocd\nspec:\n  destination:\n    namespace: production\n  source:\n    repoURL: {source_url}\n    targetRevision: {source_revision}\n    path: .\n    kustomize:\n      images:\n      - {tagged}\n"
+        )).unwrap();
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.declared_image',?1,'$.image',?2,'$.discovery_state','observed') WHERE id='container'",
+            params![tagged,current],
+        ).unwrap();
+        let revision = commit(repo.path());
+        let mapping = json!({"file":"app.yaml","namespace":"production","deployment":"app","container":"app","source_connection":"source"});
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.argo_kustomize_pin',json(?1),'$.revision',?2) WHERE id='repo'",
+            params![mapping.to_string(),revision],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO inventory_connections VALUES ('deploy','repository','Deployment',?1)",
+            [
+                json!({"argo_kustomize_pin":mapping,"last_discovery":{"asset_id":"repo"}})
+                    .to_string(),
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO inventory_connections VALUES ('source','repository','Source',?1)",
+            [json!({"target":source.path(),"canonical_url":source_url}).to_string()],
+        )
+        .unwrap();
+        (repo, source, db, fixed)
+    }
+
+    #[test]
+    fn multi_repository_placement_rejects_conflicting_workers() {
+        let (_repo, _source, db, fixed) = argo_fixture();
+        let target = plan(&db, "finding").unwrap().unwrap();
+        let data = preparation_data(&target, &fixed, None);
+        let worker = "a".repeat(32);
+        db.execute(
+            "UPDATE inventory_connections SET data=json_set(data,'$.inventory_worker',?1) WHERE id='source'", [&worker],
+        ).unwrap();
+        let read = crate::database::read::Connection::Sqlite(&db);
+        let mut payload = json!({});
+        let transport = place_job(&read, "repo", &data, &mut payload, false).unwrap();
+        assert_eq!(transport, queue::installation_queue(&worker));
+        assert_eq!(payload["argo_source_connection_id"], "source");
+        assert!(job_placement_matches(&read, "repo", &data, &payload, &transport).unwrap());
+        db.execute(
+            "UPDATE inventory_connections SET data=json_set(data,'$.target',?1,'$.inventory_worker',?2) WHERE id='deploy'",
+            params![target.repository, "b".repeat(32)],
+        ).unwrap();
+        assert!(!job_placement_matches(&read, "repo", &data, &payload, &transport).unwrap());
+        let mut blocked = json!({});
+        assert_eq!(
+            place_job(&read, "repo", &data, &mut blocked, false).unwrap(),
+            "jobs"
+        );
+        assert_eq!(blocked["placement_conflict"], true);
+        assert!(!job_placement_matches(&read, "repo", &data, &blocked, "jobs").unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires Kustomize and kubectl on the worker PATH"]
+    fn prepares_and_reconstructs_a_split_argo_kustomize_pin() {
+        let (_repo, source, mut db, fixed) = argo_fixture();
+        let source_url = "https://git.example.test/team/source.git";
+        let save_source = |db: &Connection, url: &str| {
+            db.execute("INSERT OR REPLACE INTO inventory_connections VALUES ('source','repository','Source',?1)",
+                [json!({"target":source.path(),"canonical_url":url}).to_string()]).unwrap();
+        };
+        save_source(&db, "https://git.example.test/team/other.git");
+        let target = plan(&db, "finding").unwrap().unwrap();
+        assert!(
+            argo_patch(&target, &fixed, None, |_| unreachable!())
+                .unwrap_err()
+                .contains("different source repository")
+        );
+        save_source(&db, source_url);
+        let worker = "a".repeat(32);
+        db.execute(
+            "UPDATE inventory_connections SET data=json_set(data,'$.inventory_worker',?1) WHERE id='source'",
+            [&worker],
+        ).unwrap();
+        let tx = db.transaction().unwrap();
+        let id = enqueue(&tx, "finding", &fixed, "operator")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(
+            queue::claim(&mut db, "jobs", now().unwrap(), 60)
+                .unwrap()
+                .is_none()
+        );
+        let job = queue::claim(
+            &mut db,
+            &queue::installation_queue(&worker),
+            now().unwrap(),
+            60,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(process(&mut db, &job).unwrap(), "completed");
+        let raw: String = db
+            .query_row(
+                "SELECT data FROM changes WHERE id=?1 AND status='awaiting_approval'",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let data: Value = serde_json::from_str(&raw).unwrap();
+        assert!(data["patch"].as_str().unwrap().contains(&fixed));
+        assert_eq!(data["argo_render"]["source_overlay"], ".");
+        assert_eq!(data["argo_render"]["application_file"], "app.yaml");
+        assert_eq!(
+            data["argo_render"]["observed_image"],
+            data["observed_image"]
+        );
+        let render_check: String = db.query_row(
+            "SELECT data FROM audit WHERE change_id=?1 AND kind='check' AND json_extract(data,'$.label')='Rendered Argo Kustomize image pin'",
+            [&id], |row| row.get(0),
+        ).unwrap();
+        let render_check: Value = serde_json::from_str(&render_check).unwrap();
+        assert_eq!(render_check["argo_render"], data["argo_render"]);
+        assert_eq!(render_check["patch_sha256"], data["patch_sha256"]);
+        assert!(text(&render_check, "log").contains(text(&data["argo_render"], "source_revision")));
+        assert!(
+            data["plan"]["current"]
+                .as_str()
+                .and_then(commit_tag)
+                .is_some()
+        );
+        let target = independent_target(&db, "finding", "repo", &data)
+            .unwrap()
+            .unwrap();
+        reconstruct_candidate(&db, &target, &data).unwrap();
+        let mut tampered = data.clone();
+        tampered["argo_render"]["source_revision"] = json!("f".repeat(40));
+        assert!(
+            reconstruct_candidate(&db, &target, &tampered)
+                .unwrap_err()
+                .contains("recorded source evidence")
+        );
+        let mut legacy = data.clone();
+        legacy.as_object_mut().unwrap().remove("argo_render");
+        reconstruct_candidate(&db, &target, &legacy).unwrap();
+        let mut edited = data.clone();
+        edited["patch"] = json!("different patch");
+        db.execute(
+            "UPDATE changes SET data=?2 WHERE id=?1",
+            params![id, edited.to_string()],
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::approval::approve(db.transaction().unwrap(), &id, "reviewer").unwrap(),
+            crate::approval::Outcome::Held(reason) if reason.contains("recorded Argo render check")
+        ));
+        db.execute("UPDATE changes SET data=?2 WHERE id=?1", params![id, raw])
+            .unwrap();
+        assert!(replacement_reference(&target, &target.observed_image).is_none());
+        let mut stale = target.clone();
+        let (repository, _) = commit_tag(&target.current).unwrap();
+        stale.current = format!("{repository}:{}", "0".repeat(40));
+        assert!(
+            argo_patch(&stale, &fixed, None, |_| unreachable!())
+                .unwrap_err()
+                .contains("tag differs")
+        );
+        let patch = argo_patch(&target, &fixed, None, |_| unreachable!()).unwrap();
+        let observed = target.observed_image.clone();
+        assert_eq!(
+            assess(
+                Candidate {
+                    target,
+                    prior: None
+                },
+                &fixed,
+                None,
+                patch,
+                |_, _, _| Ok(json!({"image":observed}))
+            )
+            .err(),
+            Some("The replacement resolved to the platform digest already running.")
+        );
+        save_source(&db, "https://git.example.test/team/other.git");
+        assert!(matches!(
+            crate::approval::approve(db.transaction().unwrap(), &id, "reviewer").unwrap(),
+            crate::approval::Outcome::Held(reason) if reason.contains("source connection")
+        ));
+        save_source(&db, source_url);
+        assert!(matches!(
+            crate::approval::approve(db.transaction().unwrap(), &id, "reviewer").unwrap(),
+            crate::approval::Outcome::Approved { .. }
+        ));
+        save_source(&db, "https://git.example.test/team/other.git");
+        assert!(
+            independent_target(&db, "finding", "repo", &data)
+                .unwrap()
+                .is_none()
+        );
+        db.execute(
+            "INSERT INTO assets SELECT 'other-repo',kind,'Other repo',observed_at,json_remove(data,'$.argo_kustomize_pin')
+             FROM assets WHERE id='repo'",
+            [],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO asset_links VALUES ('workload','other-repo','DEPLOYED_FROM','2026-01-01','fixture')",
+            [],
+        ).unwrap();
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.declared_image',json_extract(data,'$.image')) WHERE id='container'",
+            [],
+        ).unwrap();
+        db.execute("DELETE FROM inventory_connections WHERE id='source'", [])
+            .unwrap();
+        let held = assess_target(&db, "finding").unwrap();
+        assert!(held.target.is_none());
+        let evidence = held.blocker().unwrap();
+        assert_eq!(evidence["unavailable_argo"][0]["file"], "app.yaml");
+        assert_eq!(evidence["conflicts"][0]["repository"], "Other repo");
+    }
+
+    #[test]
+    #[ignore = "requires Helm on the worker PATH"]
+    fn prepares_and_reconstructs_a_committed_helm_pin() {
+        let (_repo, mut db, fixed) = helm_fixture();
+        let tx = db.transaction().unwrap();
+        let id = enqueue(&tx, "finding", &fixed, "operator")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        let job = queue::claim(&mut db, "jobs", now().unwrap(), 60)
+            .unwrap()
+            .unwrap();
+        assert_eq!(process(&mut db, &job).unwrap(), "completed");
+        let (status, data): (String, String) = db
+            .query_row(
+                "SELECT status,data FROM changes WHERE id=?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "awaiting_approval");
+        let data = serde_json::from_str::<Value>(&data).unwrap();
+        assert!(data["patch"].as_str().unwrap().contains(&fixed));
+        let target = independent_target(&db, "finding", "repo", &data)
+            .unwrap()
+            .unwrap();
+        reconstruct_candidate(&db, &target, &data).unwrap();
+    }
+
+    fn copy_postgres_fixture(fixture: &Connection) -> ::postgres::Client {
+        let dsn_file = std::env::var("PATCHROCKET_TEST_POSTGRES_DSN_FILE").unwrap();
+        let dsn = fs::read_to_string(dsn_file).unwrap();
+        let mut db = crate::database::postgresql::connect(dsn.trim()).unwrap();
+        db.batch_execute(
+            &include_str!("schema.sql")
+                .replace("CREATE TABLE", "CREATE TEMP TABLE")
+                .replace(" INTEGER ", " BIGINT "),
+        )
+        .unwrap();
+        db.batch_execute(
+            &queue::SCHEMA
+                .replace("CREATE TABLE", "CREATE TEMP TABLE")
+                .replace(
+                    "INTEGER PRIMARY KEY AUTOINCREMENT",
+                    "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+                )
+                .replace(" INTEGER", " BIGINT")
+                .replace(" CHECK (json_valid(payload))", ""),
+        )
+        .unwrap();
+        for (read, insert) in [
+            (
+                "SELECT json_array(id,kind,name,observed_at,data) FROM assets",
+                "INSERT INTO assets VALUES ($1,$2,$3,$4,$5)",
+            ),
+            (
+                "SELECT json_array(source_id,target_id,kind,observed_at,discovery) FROM asset_links",
+                "INSERT INTO asset_links VALUES ($1,$2,$3,$4,$5)",
+            ),
+            (
+                "SELECT json_array(id,asset_id,source,last_seen,CAST(active AS TEXT),data) FROM findings",
+                "INSERT INTO findings VALUES ($1,$2,$3,$4,$5::text::bigint,$6)",
+            ),
+            (
+                "SELECT json_array(id,asset_id,finding_id,status,created_at,strategy,data) FROM changes",
+                "INSERT INTO changes VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            ),
+            (
+                "SELECT json_array(id,change_id,created_at,kind,data) FROM audit",
+                "INSERT INTO audit VALUES ($1,$2,$3,$4,$5)",
+            ),
+            (
+                "SELECT json_array(id,kind,name,data) FROM inventory_connections",
+                "INSERT INTO inventory_connections VALUES ($1,$2,$3,$4)",
+            ),
+        ] {
+            let mut query = fixture.prepare(read).unwrap();
+            for row in query.query_map([], |row| row.get::<_, String>(0)).unwrap() {
+                let values: Vec<String> = serde_json::from_str(&row.unwrap()).unwrap();
+                let params: Vec<&(dyn ::postgres::types::ToSql + Sync)> =
+                    values.iter().map(|value| value as _).collect();
+                db.execute(insert, &params).unwrap();
+            }
+        }
+        db
+    }
+
+    #[test]
+    #[ignore = "requires Kustomize, kubectl and PATCHROCKET_TEST_POSTGRES_DSN_FILE"]
+    fn postgres_prepares_argo_pin_and_holds_publication_when_source_changes() {
+        let (_repo, _source, fixture, fixed) = argo_fixture();
+        let worker = "a".repeat(32);
+        fixture.execute(
+            "UPDATE inventory_connections SET data=json_set(data,'$.inventory_worker',?1) WHERE id='source'",
+            [&worker],
+        ).unwrap();
+        let mut db = copy_postgres_fixture(&fixture);
+        let mut tx = db.transaction().unwrap();
+        let id = postgres::enqueue(&mut tx, "finding", &fixed, "operator")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(
+            crate::postgres_worker::claim(&mut db, "jobs", now().unwrap(), None)
+                .unwrap()
+                .is_none()
+        );
+        let job = crate::postgres_worker::claim(
+            &mut db,
+            &queue::installation_queue(&worker),
+            now().unwrap(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(postgres::process(&mut db, &job).unwrap(), "complete");
+        let row = db
+            .query_one("SELECT status,data FROM changes WHERE id=$1", &[&id])
+            .unwrap();
+        assert_eq!(row.get::<_, &str>(0), "awaiting_approval");
+        let data: Value = serde_json::from_str(row.get::<_, &str>(1)).unwrap();
+        let target = postgres::independent_target(&mut db, "finding", "repo", &data)
+            .unwrap()
+            .unwrap();
+        postgres::reconstruct_candidate(&mut db, &target, &data).unwrap();
+        db.execute("DELETE FROM inventory_connections WHERE id='source'", &[])
+            .unwrap();
+        assert!(matches!(
+            crate::approval::approve_postgres(db.transaction().unwrap(), &id, "reviewer", None).unwrap(),
+            crate::approval::Outcome::Held(reason) if reason.contains("source connection")
+        ));
+        assert!(
+            postgres::independent_target(&mut db, "finding", "repo", &data)
+                .unwrap()
+                .is_none()
+        );
+        db.execute("UPDATE changes SET status='approved' WHERE id=$1", &[&id])
+            .unwrap();
+        let error =
+            crate::publication::postgres::publish(&mut db, &id, "deploy", "main", "operator")
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Argo Kustomize mapping or its source connection changed")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Helm and PATCHROCKET_TEST_POSTGRES_DSN_FILE"]
+    fn postgres_prepares_helm_pin_and_rejects_stale_mapping() {
+        let (_repo, fixture, fixed) = helm_fixture();
+        let mut db = copy_postgres_fixture(&fixture);
+        let mut tx = db.transaction().unwrap();
+        let id = postgres::enqueue(&mut tx, "finding", &fixed, "operator")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        let job = crate::postgres_worker::claim(&mut db, "jobs", now().unwrap(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(postgres::process(&mut db, &job).unwrap(), "complete");
+        let row = db
+            .query_one("SELECT status,data FROM changes WHERE id=$1", &[&id])
+            .unwrap();
+        assert_eq!(row.get::<_, &str>(0), "awaiting_approval");
+        let data = serde_json::from_str::<Value>(row.get::<_, &str>(1)).unwrap();
+        assert!(data["patch"].as_str().unwrap().contains(&fixed));
+        let target = postgres::independent_target(&mut db, "finding", "repo", &data)
+            .unwrap()
+            .unwrap();
+        postgres::reconstruct_candidate(&mut db, &target, &data).unwrap();
+
+        db.execute("UPDATE changes SET status='failed' WHERE id=$1", &[&id])
+            .unwrap();
+        let mut tx = db.transaction().unwrap();
+        let stale = postgres::enqueue(&mut tx, "finding", &fixed, "operator")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        assert_ne!(id, stale);
+        db.execute("DELETE FROM inventory_connections WHERE id='helm'", &[])
+            .unwrap();
+        let job = crate::postgres_worker::claim(&mut db, "jobs", now().unwrap(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(postgres::process(&mut db, &job).unwrap(), "failed");
+        assert!(
+            postgres::independent_target(&mut db, "finding", "repo", &data)
+                .unwrap()
+                .is_none()
+        );
+        db.execute("UPDATE changes SET status='approved' WHERE id=$1", &[&id])
+            .unwrap();
+        let error = crate::publication::postgres::publish(&mut db, &id, "helm", "main", "operator")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("discovered Helm mapping changed")
+        );
+        let error = crate::publication::postgres::merge(&mut db, &id, "helm", false, "operator")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("discovered Helm mapping changed")
+        );
+    }
+
+    #[test]
+    fn transformed_deployment_base_is_not_a_static_patch_target() {
+        let (_repo, db, _, _) = fixture();
+        assert!(plan(&db, "finding").unwrap().is_some());
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.infra_report.resources[0].kustomize_overlays',
+                json('[\"overlays/prod/kustomization.yaml\"]')) WHERE id='repo'",
+            [],
+        )
+        .unwrap();
+        let assessment = assess_target(&db, "finding").unwrap();
+        assert_eq!(assessment.transformed.len(), 1);
+        assert_eq!(
+            assessment.transformed[0]["overlays"],
+            json!(["overlays/prod/kustomization.yaml"])
+        );
+        assert_eq!(assessment.transformed[0]["file"], "manifests/app.yaml");
+        assert!(assessment.target.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires kubectl kustomize on the worker PATH"]
+    fn prepares_and_reconstructs_a_committed_kustomize_pin_and_rejects_a_shared_override() {
+        let (repo, mut db, current, replacement) = fixture();
+        let (image, digest) = current.split_once('@').unwrap();
+        let path = "manifests/kustomization.yaml";
+        fs::write(repo.path().join(path), format!(
+            "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: [app.yaml]\nimages:\n- name: {image}\n  digest: {digest} # keep the pin comment\n"
+        )).unwrap();
+        let commit = |db: &Connection, raw: &str| {
+            fs::write(repo.path().join("manifests/app.yaml"), raw).unwrap();
+            git(repo.path(), &["add", "--", "manifests"]);
+            git(
+                repo.path(),
+                &[
+                    "-c",
+                    "user.name=PatchRocket Tests",
+                    "-c",
+                    "user.email=tests@example.test",
+                    "commit",
+                    "-m",
+                    "Record Kustomize fixture",
+                ],
+            );
+            let revision = git(repo.path(), &["rev-parse", "HEAD"]);
+            db.execute("UPDATE assets SET data=json_set(data,'$.revision',?1,
+                '$.infra_report.resources[0].kustomize_overlays',json(?2),'$.infra_report.kustomize_images',json(?3))
+                WHERE id='repo'",
+                params![revision.trim(), json!([path]).to_string(), json!([{"path":path,"name":image,"digest":digest}]).to_string()]).unwrap();
+        };
+        commit(
+            &db,
+            &manifest(&current).replace(
+                &format!("image: \"{current}\" # leave the sidecar alone"),
+                "image: registry.example.test/sidecar:1 # leave the sidecar alone",
+            ),
+        );
+        let tx = db.transaction().unwrap();
+        let change = enqueue(&tx, "finding", &replacement, "operator")
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        let job = queue::claim(&mut db, "jobs", now().unwrap(), 60)
+            .unwrap()
+            .unwrap();
+        assert_eq!(process(&mut db, &job).unwrap(), "completed");
+        let data: String = db
+            .query_row(
+                "SELECT data FROM changes WHERE id=?1 AND status='awaiting_approval'",
+                [&change],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let data: Value = serde_json::from_str(&data).unwrap();
+        assert!(
+            data["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+++ b/manifests/kustomization.yaml")
+        );
+        assert!(
+            data["patch"]
+                .as_str()
+                .unwrap()
+                .contains("# keep the pin comment")
+        );
+        let target = independent_target(&db, "finding", "repo", &data)
+            .unwrap()
+            .unwrap();
+        reconstruct_candidate(&db, &target, &data).unwrap();
+
+        commit(&db, &manifest(&current));
+        let target = plan(&db, "finding").unwrap().unwrap();
+        assert_eq!(
+            committed_patch_at(&target, &replacement, repo.path()),
+            Err("The rendered candidate must change exactly one container image.")
+        );
+    }
+
+    #[test]
+    fn scoped_repository_only_prepares_traced_files_within_its_directory() {
+        let (_repo, db, _, replacement) = fixture();
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.subdirectory','manifests') WHERE id='repo'",
+            [],
+        )
+        .unwrap();
+        let target = plan(&db, "finding").unwrap().unwrap();
+        assert_eq!(target.file, "manifests/app.yaml");
+        let patch =
+            committed_patch_at(&target, &replacement, Path::new(&target.repository)).unwrap();
+        assert!(patch.contains("+++ b/manifests/app.yaml"));
+        assert!(patch.contains(&replacement));
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.subdirectory','manifest') WHERE id='repo'",
+            [],
+        )
+        .unwrap();
+        assert!(plan(&db, "finding").unwrap().is_none());
+    }
+
+    #[test]
+    fn traces_the_pod_pin_when_container_status_reports_a_config_id() {
+        let (_repo, db, current, _) = fixture();
+        let config_id = format!("sha256:{}", "a".repeat(64));
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.declared_image',?1,'$.reference',?2) WHERE id='container'",
+            params![current, config_id],
+        ).unwrap();
+        assert_eq!(plan(&db, "finding").unwrap().unwrap().current, current);
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.declared_image','registry.example/team/app:latest','$.reference',?1) WHERE id='container'",
+            [&current],
+        ).unwrap();
+        assert!(plan(&db, "finding").unwrap().is_none());
+    }
+
+    #[test]
+    fn managed_deployment_preparation_requires_one_discovered_connection() {
+        let (repo, db, _, replacement) = fixture();
+        let origin = "https://github.com/example/deployment.git";
+        db.execute(
+            "UPDATE assets SET data=json_set(json_remove(data,'$.path'),'$.source_url',?1,'$.subdirectory','manifests') WHERE id='repo'",
+            [origin],
+        ).unwrap();
+        let target = plan(&db, "finding").unwrap().unwrap();
+        assert_eq!(target.source_url, origin);
+        assert!(target.repository.is_empty());
+        assert!(replacement_reference(&target, &replacement).is_some());
+        git(repo.path(), &["branch", "-M", "release-fixture"]);
+        let bare = tempfile::tempdir().unwrap();
+        git(
+            bare.path(),
+            &["clone", "--bare", repo.path().to_str().unwrap(), "."],
+        );
+        assert_eq!(
+            committed_branch(&target, bare.path()).as_deref(),
+            Some("release-fixture")
+        );
+        assert!(
+            committed_patch_at(&target, &replacement, bare.path())
+                .unwrap()
+                .contains(&replacement)
+        );
+        let error = || checkout(&db, &target).err().unwrap();
+        assert_eq!(error(), CHECKOUT_SETTINGS);
+        for (id, scope) in [
+            ("unrelated", "elsewhere"),
+            ("tracked", "manifests"),
+            ("duplicate", "manifests"),
+        ] {
+            db.execute(
+                "INSERT INTO inventory_connections VALUES (?1,'repository',?1,?2)",
+                params![id, json!({"target":origin,"subdirectory":scope,"last_discovery":{"asset_id":"repo"}}).to_string()],
+            ).unwrap();
+            if id == "tracked" {
+                assert!(error().contains("managed credential"));
+            } else {
+                assert_eq!(error(), CHECKOUT_SETTINGS);
+            }
+        }
+    }
+
+    #[test]
+    fn branch_chart_recheck_holds_a_changed_attestation_and_leaves_pinned_attempts_compatible() {
+        let revision = "a".repeat(40);
+        let chart = || crate::kubernetes::ArgoChartEvidence {
+            cluster_connection: "cluster".into(),
+            cluster_scope_sha256: "scope".into(),
+            application_uid: "app-uid".into(),
+            chart_revision: revision.clone(),
+            source_revisions: vec![revision.clone(), "b".repeat(40)],
+            sources_sha256: "sources".into(),
+        };
+        let data = json!({
+            "plan":{"context":"context","namespace":"production","deployment":"app","container":"web"},
+            "argo_render":{"chart_source_index":0,"chart_target_revision_before":"main","chart_baseline":chart(),
+                "chart_application_before":{"metadata":{"name":"app","namespace":"argocd"}}}
+        });
+        assert!(
+            recheck_argo_helm_chart(&data, |request| {
+                assert_eq!(request.context, "context");
+                assert_eq!(request.namespace, "production");
+                assert_eq!(request.chart_index, 0);
+                assert_eq!(request.application["metadata"]["namespace"], "argocd");
+                Ok(chart())
+            })
+            .is_ok()
+        );
+        let error = recheck_argo_helm_chart(&data, |_| {
+            let mut observed = chart();
+            observed.chart_revision = "c".repeat(40);
+            Ok(observed)
+        })
+        .unwrap_err();
+        assert!(error.contains("changed after preparation"));
+        assert!(
+            recheck_argo_helm_chart(&json!({"argo_render":{"chart_revision":revision}}), |_| {
+                panic!("Already pinned charts do not need a live branch attestation.")
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn mapped_argo_helm_holds_preparation_instead_of_using_another_declaration() {
+        let (_repo, db, _, _) = fixture();
+        db.execute_batch(
+            r#"INSERT INTO assets SELECT 'other-repo',kind,'Other deployment repo',observed_at,data
+             FROM assets WHERE id='repo';
+             INSERT INTO asset_links VALUES ('workload','other-repo','DEPLOYED_FROM','2026-01-01','fixture');
+             UPDATE assets SET data=json_set(data,'$.argo_helm_pin',json(
+                 '{"application_file":"apps/shop.yaml","namespace":"production","deployment":"app","container":"app"}'
+             )) WHERE id='repo';"#,
+        )
+        .unwrap();
+        let assessment = assess_target(&db, "finding").unwrap();
+        assert!(assessment.target.is_none());
+        let evidence = assessment.blocker().unwrap();
+        assert_eq!(evidence["mapped_argo_helm"][0]["file"], "apps/shop.yaml");
+        assert_eq!(
+            evidence["conflicts"][0]["repository"],
+            "Other deployment repo"
+        );
+
+        db.execute(
+            "UPDATE assets SET data=json_set(data,'$.argo_helm_pin.namespace','acceptance') WHERE id='repo'",
+            [],
+        )
+        .unwrap();
+        let evidence = assess_target(&db, "finding").unwrap().blocker().unwrap();
+        assert!(evidence["mapped_argo_helm"].is_null());
+        assert_eq!(evidence["conflicts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reports_all_competing_deployment_repositories_without_selecting_a_patch_target() {
+        let (_repo, db, _, _) = fixture();
+        assert!(plan(&db, "finding").unwrap().is_some());
+        db.execute_batch(
+            "INSERT INTO assets SELECT 'other-repo',kind,'Other deployment repo',observed_at,data
+             FROM assets WHERE id='repo';
+             INSERT INTO assets SELECT 'third-repo',kind,'Third deployment repo',observed_at,data
+             FROM assets WHERE id='repo';
+             INSERT INTO asset_links VALUES ('workload','other-repo','DEPLOYED_FROM','2026-01-01','fixture'),
+                 ('workload','third-repo','DEPLOYED_FROM','2026-01-01','fixture');",
+        ).unwrap();
+        let assessment = assess_target(&db, "finding").unwrap();
+        assert_eq!(assessment.conflicts.len(), 3);
+        assert!(
+            assessment
+                .conflicts
+                .iter()
+                .any(|target| target["repository"] == "Third deployment repo")
+        );
+        assert!(assessment.target.is_none());
+        assert!(plan(&db, "finding").unwrap().is_none());
+    }
+
+    #[test]
     fn exact_single_line_edit_preserves_other_documents_and_sidecars() {
         let (_repo, db, current, replacement) = fixture();
         let target = plan(&db, "finding").unwrap().unwrap();
@@ -1242,12 +3229,18 @@ mod tests {
         let candidate = snapshot(&tx, "finding", &replacement, &stored)
             .unwrap()
             .unwrap();
-        let assessed = assess(candidate, &replacement, |target, reference, fixed| {
-            assert_eq!(target.platform, "linux/amd64");
-            assert_eq!(reference, replacement);
-            assert_eq!(fixed, replacement);
-            Err("The pinned upstream image still reports the selected advisory.")
-        });
+        let assessed = assess(
+            candidate,
+            &replacement,
+            None,
+            None,
+            |target, reference, fixed| {
+                assert_eq!(target.platform, "linux/amd64");
+                assert_eq!(reference, replacement);
+                assert_eq!(fixed, replacement);
+                Err("The pinned upstream image still reports the selected advisory.")
+            },
+        );
         assert!(assessed.is_err());
     }
 

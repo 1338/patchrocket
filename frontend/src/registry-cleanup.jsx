@@ -70,6 +70,9 @@ function CleanupRequest({ job, requestId, context, csrf, notices }) {
             <dl class="facts">
                 <div><dt>Requested by</dt><dd class="anywhere">{job.actor}</dd></div>
                 <div><dt>Requested at</dt><dd><CleanupTime value={job.created_at}/></dd></div>
+                {job.worker_installation && <div><dt>Cleanup worker</dt><dd>
+                    <a href={'/app/queue?worker_installation=' + encodeURIComponent(job.worker_installation) + '#workers'}>Inspect assigned worker</a>
+                </dd></div>}
                 {job.approved_by && <div><dt>Approved by</dt><dd class="anywhere">{job.approved_by}</dd></div>}
                 {job.approved_at && <div><dt>Approved at</dt><dd><CleanupTime value={job.approved_at}/></dd></div>}
                 {job.finished_at && <div><dt>Finished at</dt><dd><CleanupTime value={job.finished_at}/></dd></div>}
@@ -143,7 +146,10 @@ function CleanupRequests({ history, context, selected, notices }) {
 }
 
 export function RegistryCleanup({ data, csrf, notices }) {
-    const { candidate, error, configuration, history, requestId, job, context } = data;
+    const { candidate, error, configuration, history, requestId, job, context, workers = [] } = data;
+    const [host, setHost] = useState(candidate?.host ?? '');
+    const configuredWorker = value => configuration.find(entry => entry.host === value.trim().toLowerCase())?.worker_installation ?? '';
+    const [worker, setWorker] = useState(() => configuredWorker(host));
     const [hash, setHash] = useState(() => location.hash);
     const [noticeSection] = useState(() => location.hash.slice(1));
     useEffect(() => {
@@ -195,14 +201,30 @@ export function RegistryCleanup({ data, csrf, notices }) {
             <header><h2 id="cleanup-credentials-title">Registry cleanup credentials</h2><a href="/settings/secrets">Secrets managers</a></header>
             {noticeSection === 'cleanup-credentials' && notices?.length > 0 && <div class="settings-content">{notices}</div>}
             {configuration.map(entry => <div class="asset-row" key={entry.host}>
-                <span class="anywhere">{entry.host}<small>{entry.provider === 'harbor' ? 'Harbor' : 'OCI Distribution'} · {entry.credential}</small></span>
+                <span class="anywhere">{entry.host}<small>{entry.provider === 'harbor' ? 'Harbor' : 'OCI Distribution'} · {entry.credential}</small>
+                    {entry.worker_installation && <small><a href={'/app/queue?worker_installation=' + encodeURIComponent(entry.worker_installation) + '#workers'}>Inspect cleanup worker</a></small>}
+                </span>
                 <Form action="disconnect" csrf={csrf} fields={{ ...context, host: entry.host }}><button class="button secondary">Disable cleanup</button></Form>
             </div>)}
             <Form action="configure" csrf={csrf} fields={context} class="settings-content settings-form">
-                <label>Registry host<input name="host" defaultValue={candidate?.host} required placeholder="registry.example.com"/></label>
+                <label>Registry host<input name="host" value={host} onInput={event => {
+                    setHost(event.currentTarget.value);
+                    setWorker(configuredWorker(event.currentTarget.value));
+                }} required placeholder="registry.example.com"/></label>
+                {(workers.length > 0 || worker) && <label>Cleanup worker
+                    <select name="worker_installation" value={worker} onChange={event => setWorker(event.currentTarget.value)}>
+                        <option value="">Use the Kubernetes assignments or shared queue</option>
+                        {worker && !workers.some(entry => entry.id === worker) &&
+                            <option value={worker}>{worker.slice(0, 8)} (offline)</option>}
+                        {workers.map(entry => <option key={entry.id} value={entry.id}>
+                            {entry.host ?? 'Worker'} ({entry.id.slice(0, 8)})
+                        </option>)}
+                    </select>
+                    <small>The worker needs access to the registry and every saved Kubernetes cluster.</small>
+                </label>}
                 <label>Registry API<select name="provider"><option value="harbor">Harbor</option><option value="oci">OCI Distribution</option></select></label>
                 <Credential data={data} csrf={csrf} name="credential" label="Managed cleanup credential" kind="json" required/>
-                <p>Use a credential with read and delete access to the intended repository. The OCI option requires digest deletion to be enabled.</p>
+                <p>Use a credential with read and delete access to the intended repository. The OCI option requires digest deletion to be enabled. For a private CA, include ca_certificate in the managed bundle.</p>
                 <div><button class="button">Save registry cleanup settings</button></div>
             </Form>
         </section>

@@ -93,6 +93,11 @@ h2 { font-size: 1.08rem; line-height: 1.3; letter-spacing: -.015em; }
 .scan-coverage-work { border-top: 1px solid var(--line); padding-block-start: .65rem; }
 .scan-coverage-work h3 { margin: 0; font-size: .875rem; }
 .scan-coverage-work small { display: block; }
+.overview-work { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 1.25rem; }
+.overview-work h3 { margin: 0; font-size: .95rem; }
+.overview-work > div { min-width: 0; }
+.overview-work .setup-checks { margin-block: .35rem; }
+.overview-work .setup-checks li { padding-inline: 0; }
 .asset-scan-coverage { margin: 0; border: 0; border-block: 1px solid var(--line); border-radius: 0; padding-inline: 1.15rem; }
 .asset-scan-coverage h3 { margin: 0; font-size: .875rem; }
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: .75rem; margin: .9rem 0; min-width: 0; overflow: hidden; }

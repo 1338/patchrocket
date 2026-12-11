@@ -4,13 +4,20 @@ use super::*;
 use crate::{postgres_worker::Job, preparation::postgres::event};
 
 pub(crate) fn plan(db: &mut impl GenericClient, finding: &str) -> Result<Option<Target>, Error> {
+    Ok(assess_target(db, finding)?.target)
+}
+
+pub(crate) fn assess_target(
+    db: &mut impl GenericClient,
+    finding: &str,
+) -> Result<TargetAssessment, Error> {
     let Some(row) = db.query_opt(
         "SELECT a.id,a.data,f.data FROM findings f JOIN assets a ON a.id=f.asset_id
          WHERE f.id=$1 AND f.active=1 AND a.kind='image'",
         &[&finding],
     )?
     else {
-        return Ok(None);
+        return Ok(TargetAssessment::default());
     };
     let image_id: &str = row.try_get(0)?;
     let records = db
@@ -25,6 +32,10 @@ pub(crate) fn plan(db: &mut impl GenericClient, finding: &str) -> Result<Option<
                 r.try_get(4)?,
                 r.try_get(5)?,
                 r.try_get(6)?,
+                r.try_get(7)?,
+                r.try_get(8)?,
+                r.try_get(9)?,
+                r.try_get(10)?,
             ))
         })
         .map(|row: Result<_, ::postgres::Error>| row.map_err(Into::into));
@@ -94,7 +105,8 @@ pub(crate) fn enqueue(
         return Ok(None);
     }
     let proof = upstream_proof(tx, &target, fixed)?;
-    let data = preparation_data(&target, fixed, proof.as_ref()).to_string();
+    let snapshot = preparation_data(&target, fixed, proof.as_ref());
+    let data = snapshot.to_string();
     if let Some(row) = tx.query_opt(
         "SELECT id FROM changes WHERE finding_id=$1 AND asset_id=$2 AND strategy='iac-image'
          AND status IN ('queued','patching','verifying','awaiting_approval','approved','monitoring','deployed')
@@ -109,15 +121,26 @@ pub(crate) fn enqueue(
          VALUES ($1,$2,$3,'queued',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00','iac-image',$4)",
         &[&id,&target.repository_id,&finding,&data],
     )?;
-    tx.execute(
-        "INSERT INTO rust_jobs(queue_name,kind,payload,available_at) VALUES ('jobs','prepare-iac-image',$1,$2)",
-        &[&json!({"id":id}).to_string(), &now()?],
+    let mut payload = json!({"id":id});
+    let transport = place_job(
+        &crate::database::read::Connection::borrowed_generic(tx),
+        &target.repository_id,
+        &snapshot,
+        &mut payload,
+        true,
+    )?;
+    crate::queue::enqueue_postgres(
+        tx,
+        &transport,
+        "prepare-iac-image",
+        &payload.to_string(),
+        now()?,
     )?;
     event(
         tx,
         &id,
         "transition",
-        json!({"to":"queued","note":"Static Deployment image pin queued.","actor":actor}),
+        json!({"to":"queued","note":"Infrastructure image pin queued.","actor":actor}),
     )?;
     Ok(Some(id))
 }
@@ -169,12 +192,92 @@ pub(crate) fn independent_target(
     Ok(plan(db, finding)?.filter(|target| matches_independent_trace(target, asset, data)))
 }
 
+fn checkout(
+    db: &mut Client,
+    target: &Target,
+) -> Result<Option<crate::remote_git::Checkout>, &'static str> {
+    if !target.repository.is_empty() {
+        return Ok(None);
+    }
+    let rows = db
+        .query(
+            "SELECT data FROM inventory_connections WHERE kind='repository'
+             AND data::jsonb#>>'{last_discovery,asset_id}'=$1 AND data::jsonb->>'target'=$2
+             AND coalesce(data::jsonb->>'subdirectory','')=coalesce($3::text,'')
+             AND coalesce(data::jsonb->>'branch','')=coalesce($4::text,'') LIMIT 2",
+            &[
+                &target.repository_id,
+                &target.source_url,
+                &target.scope,
+                &target.branch,
+            ],
+        )
+        .and_then(|rows| {
+            rows.into_iter()
+                .map(|row| row.try_get(0))
+                .collect::<Result<Vec<String>, _>>()
+        })
+        .map_err(|_| CHECKOUT_SETTINGS)?;
+    checked_checkout(target, &rows, |settings| {
+        crate::remote_git::checkout_postgres(db, settings)
+    })
+}
+
+pub(crate) fn reconstruct_candidate(
+    db: &mut Client,
+    target: &Target,
+    data: &Value,
+) -> Result<(), &'static str> {
+    let checkout = checkout(db, target)?;
+    let patch = argo_patch_postgres(db, target, text(&data["plan"], "fixed"), checkout.as_ref())?;
+    reconstruct_at(target, data, checkout.as_ref(), patch)
+}
+
+fn argo_patch_postgres(
+    db: &mut Client,
+    target: &Target,
+    fixed: &str,
+    checkout: Option<&crate::remote_git::Checkout>,
+) -> Result<Option<ArgoPatch>, &'static str> {
+    let db = std::cell::RefCell::new(db);
+    let resolve =
+        |reference: &str| crate::secrets::bundle_postgres(&mut **db.borrow_mut(), reference);
+    if target.argo_helm_pin.is_object() {
+        argo_helm_patch(target, fixed, checkout, resolve, |baseline| {
+            crate::kubernetes::observe_argo_chart_baseline_postgres(&mut db.borrow_mut(), baseline)
+        })
+        .map(Some)
+    } else {
+        argo_patch(target, fixed, checkout, resolve)
+    }
+}
+
 pub(crate) fn independent_scan(
     db: &mut Client,
     target: &Target,
     data: &Value,
 ) -> Result<(), &'static str> {
     rescan_candidate(target, data, |target, reference, fixed| {
+        scan_candidate(db, target, reference, fixed)
+    })
+}
+
+fn scan_candidate(
+    db: &mut Client,
+    target: &Target,
+    reference: &str,
+    fixed: &str,
+) -> Result<Value, &'static str> {
+    if target.argo_helm_pin.is_object() {
+        crate::registry_scan::assess_commit_tags_postgres(
+            db,
+            &target.observed_image,
+            &target.current,
+            fixed,
+            &target.platform,
+            &target.finding,
+        )
+    } else {
         crate::registry_scan::assess_upstream_postgres(
             db,
             reference,
@@ -182,7 +285,7 @@ pub(crate) fn independent_scan(
             &target.platform,
             &target.finding,
         )
-    })
+    }
 }
 
 pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error> {
@@ -227,18 +330,29 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
     let fixed = text(&data["plan"], "fixed").to_owned();
     let candidate = snapshot(&mut tx, finding, &fixed, &data)?
         .filter(|candidate| candidate.target.repository_id == asset);
+    let placed = job_placement_matches(
+        &crate::database::read::Connection::borrowed_generic(&mut tx),
+        asset,
+        &data,
+        &job.payload,
+        job.transport(),
+    )?;
     tx.commit()?;
-    let output = candidate.ok_or(STALE).and_then(|candidate| {
-        assess(candidate, &fixed, |target, reference, pin| {
-            crate::registry_scan::assess_upstream_postgres(
-                db,
-                reference,
-                pin,
-                &target.platform,
-                &target.finding,
+    let output = if !placed {
+        Err(WORKER_CHANGED)
+    } else {
+        candidate.ok_or(STALE).and_then(|candidate| {
+            let checkout = checkout(db, &candidate.target)?;
+            let patch = argo_patch_postgres(db, &candidate.target, &fixed, checkout.as_ref())?;
+            assess(
+                candidate,
+                &fixed,
+                checkout.as_ref(),
+                patch,
+                |target, reference, pin| scan_candidate(db, target, reference, pin),
             )
         })
-    });
+    };
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::Serializable)
@@ -273,7 +387,7 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
         &mut tx,
         id,
         "verifying",
-        "The committed Deployment changes only the traced container image pin.",
+        "The candidate changes only the traced container image pin.",
     )?;
     let check = assessment_fields(
         &mut data,
@@ -283,12 +397,7 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
         "UPDATE changes SET data=$2 WHERE id=$1",
         &[&id, &data.to_string()],
     )?;
-    event(
-        &mut tx,
-        id,
-        "check",
-        json!({"label":"Committed Deployment image pin","passed":true,"round":0}),
-    )?;
+    event(&mut tx, id, "check", pin_check(&data))?;
     event(&mut tx, id, "check", check)?;
     transition(
         &mut tx,

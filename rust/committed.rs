@@ -23,6 +23,16 @@ pub(crate) fn revision_id(id: &str) -> bool {
 }
 
 pub(crate) fn text(repo: &Path, revision: &str, file: &str) -> Result<String, &'static str> {
+    String::from_utf8(bytes(repo, revision, file, 1_048_576)?)
+        .map_err(|_| "The committed source file is not UTF-8.")
+}
+
+pub(crate) fn bytes(
+    repo: &Path,
+    revision: &str,
+    file: &str,
+    limit: usize,
+) -> Result<Vec<u8>, &'static str> {
     if !relative_path(file) || !revision_id(revision) {
         return Err("Supply a committed regular file and full Git revision.");
     }
@@ -62,12 +72,11 @@ pub(crate) fn text(repo: &Path, revision: &str, file: &str) -> Result<String, &'
     {
         return Err("The traced source path must be a committed regular file.");
     }
-    let bytes = git_bytes(
+    git_bytes(
         repo,
         &["--no-replace-objects", "cat-file", "blob", metadata[2]],
-        1_048_576,
-    )?;
-    String::from_utf8(bytes).map_err(|_| "The committed source file is not UTF-8.")
+        limit,
+    )
 }
 
 pub(crate) fn single_line_patch(
@@ -75,31 +84,41 @@ pub(crate) fn single_line_patch(
     raw: &str,
     edited: &str,
 ) -> Result<String, &'static str> {
+    line_patch(file, raw, edited, 1)
+}
+
+pub(crate) fn line_patch(
+    file: &str,
+    raw: &str,
+    edited: &str,
+    expected_lines: usize,
+) -> Result<String, &'static str> {
     let before = raw.split_inclusive('\n').collect::<Vec<_>>();
     let after = edited.split_inclusive('\n').collect::<Vec<_>>();
     if before.len() != after.len() || !relative_path(file) {
         return Err("The candidate is not a single-file static edit.");
     }
-    let mut differences = before
+    let differences: Vec<_> = before
         .iter()
         .zip(&after)
         .enumerate()
-        .filter(|(_, pair)| pair.0 != pair.1);
-    let Some((line, _)) = differences.next() else {
+        .filter_map(|(line, pair)| (pair.0 != pair.1).then_some(line))
+        .collect();
+    let [first_line, ..] = differences.as_slice() else {
         return Err("The candidate does not change the source file.");
     };
-    if differences.next().is_some() {
-        return Err("The candidate changes more than the static image reference.");
+    if differences.len() != expected_lines {
+        return Err("The candidate changes an unexpected number of lines.");
     }
-    let start = line.saturating_sub(3);
-    let end = (line + 4).min(before.len());
+    let start = first_line.saturating_sub(3);
+    let end = (differences.last().unwrap_or(first_line) + 4).min(before.len());
     let count = end - start;
     let first = start + 1;
     let mut patch = format!(
         "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -{first},{count} +{first},{count} @@\n"
     );
     for index in start..end {
-        if index == line {
+        if before[index] != after[index] {
             patch_line(&mut patch, '-', before[index]);
             patch_line(&mut patch, '+', after[index]);
         } else {

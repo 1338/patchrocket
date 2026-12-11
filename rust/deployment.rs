@@ -1,7 +1,11 @@
+pub(crate) mod placed_observation;
+pub(crate) mod placed_rollback;
+pub(crate) mod placed_staging;
 pub(crate) mod postgres;
 pub mod rollout;
 use std::{
     io::Read,
+    net::IpAddr,
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -28,12 +32,39 @@ pub enum Outcome {
 }
 
 #[derive(PartialEq, Eq)]
-struct Stage {
+pub(crate) struct Stage {
     strategy: String,
     raw: String,
     candidate: String,
     approval_event: String,
     scan_event: String,
+}
+
+impl Stage {
+    pub(crate) fn schedule_fingerprint(&self) -> String {
+        sha256(
+            json!([self.raw, self.approval_event, self.scan_event])
+                .to_string()
+                .as_bytes(),
+        )
+    }
+
+    pub(crate) fn rollout_evidence(&self) -> String {
+        sha256(
+            json!([
+                self.strategy,
+                self.candidate,
+                self.approval_event,
+                self.scan_event
+            ])
+            .to_string()
+            .as_bytes(),
+        )
+    }
+
+    pub(crate) fn matches_candidate(&self, image: &str) -> bool {
+        self.candidate == image
+    }
 }
 
 #[derive(Deserialize)]
@@ -45,6 +76,18 @@ struct Runtime {
     paused: bool,
     restarting: bool,
     health: Value,
+    #[serde(default)]
+    ports: Value,
+    #[serde(default)]
+    health_test: Value,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct PlannedDockerPort<'a> {
+    pub(crate) internal: u16,
+    pub(crate) protocol: &'a str,
+    pub(crate) ip: IpAddr,
+    pub(crate) external: Option<u16>,
 }
 
 impl Runtime {
@@ -77,6 +120,11 @@ fn observe_with(
         Ok(stage) => stage,
         Err(outcome) => return Ok(outcome),
     };
+    if placed_observation::busy(&crate::database::read::Connection::Sqlite(db), change_id)? {
+        return Ok(Outcome::Held {
+            reason: "A Docker runtime verification is already queued for this remediation.",
+        });
+    }
     let observation = inspect(container);
     record_observation(db, change_id, stage, observation)
 }
@@ -85,7 +133,7 @@ fn load_stage(db: &Connection, change_id: &str) -> Result<Result<Stage, Outcome>
     load_stage_at(db, change_id, "monitoring")
 }
 
-fn load_stage_at(
+pub(crate) fn load_stage_at(
     db: &Connection,
     change_id: &str,
     required_status: &str,
@@ -148,6 +196,11 @@ fn staged_candidate(
         }));
     }
     let data: Value = serde_json::from_str(&raw)?;
+    if !data["staged_kubernetes_target"].is_null() {
+        return Ok(Err(Outcome::Held {
+            reason: "This staged image is authorized for Kubernetes. Verify it through the authorized Kubernetes target.",
+        }));
+    }
     let Some(candidate) = data["candidate_image"]
         .as_str()
         .filter(|image| image_id(image))
@@ -199,13 +252,35 @@ fn record_observation(
             reason: "The staged change advanced while inspecting Docker. Refresh before retrying.",
         });
     }
-    let (verified, evidence) = runtime_evidence(&stage, &observation);
+    if placed_observation::busy(&crate::database::read::Connection::Sqlite(&tx), id)? {
+        return Ok(Outcome::Held {
+            reason: "A Docker runtime verification is already queued for this remediation.",
+        });
+    }
+    let outcome = record_observation_in(&tx, id, &stage, observation, None)?;
+    if !matches!(outcome, Outcome::Held { .. }) {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+fn record_observation_in(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    stage: &Stage,
+    observation: Result<Runtime, &'static str>,
+    placement: Option<&placed_observation::Evidence<'_>>,
+) -> Result<Outcome, Error> {
+    let (verified, mut evidence) = runtime_evidence(stage, &observation);
+    if let Some(placement) = placement {
+        placed_observation::decorate_evidence(&mut evidence, placement);
+    }
     let observed_at: String = tx.query_row(
         "SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')",
         [],
         |row| row.get(0),
     )?;
-    audit(&tx, id, "check", &observed_at, &evidence)?;
+    audit(tx, id, "check", &observed_at, &evidence)?;
     let outcome = match observation {
         Err(reason) => Outcome::InspectionFailed { reason },
         Ok(_) if !verified => Outcome::Unmatched,
@@ -222,7 +297,7 @@ fn record_observation(
                 });
             }
             audit(
-                &tx,
+                tx,
                 id,
                 "transition",
                 &observed_at,
@@ -233,7 +308,6 @@ fn record_observation(
             Outcome::Verified
         }
     };
-    tx.commit()?;
     Ok(outcome)
 }
 
@@ -288,7 +362,7 @@ fn audit(
     Ok(())
 }
 
-fn container_name(value: &str) -> bool {
+pub(crate) fn container_name(value: &str) -> bool {
     value.len() <= 128
         && value
             .as_bytes()
@@ -299,7 +373,7 @@ fn container_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
-fn digest(value: &str) -> bool {
+pub(crate) fn digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -345,23 +419,160 @@ pub(crate) fn docker_host_in(context: Option<&str>) -> Result<String, &'static s
 
 fn inspect(container: &str) -> Result<Runtime, &'static str> {
     let host = docker_host()?;
+    inspect_at(&host, container, false)
+}
+
+pub(crate) fn observe_plan_container(
+    context: &str,
+    container_id: &str,
+    name: &str,
+    image: &str,
+    ports: &[PlannedDockerPort<'_>],
+    health_test: Option<&Value>,
+) -> Result<Value, &'static str> {
+    if !digest(container_id) || !container_name(name) || !image_id(image) {
+        return Err(
+            "Supply a recorded container ID, plan container name, and immutable Docker image ID.",
+        );
+    }
+    let host = docker_host_in(Some(context))?;
+    let runtime = inspect_at(
+        &host,
+        container_id,
+        !ports.is_empty() || health_test.is_some(),
+    )?;
+    if runtime.id != container_id || runtime.name != name || !runtime.matches(image) {
+        return Err(
+            "Docker did not observe the recorded container running the planned image with passing health when configured.",
+        );
+    }
+    let mut evidence = json!({"container_id":runtime.id,"name":runtime.name,"image":runtime.image,"health":runtime.health});
+    if !ports.is_empty() {
+        evidence["ports"] = json!(observed_plan_ports(&runtime.ports, ports)?);
+    }
+    if let Some(expected) = health_test {
+        verify_plan_health(&runtime, expected)?;
+        evidence["planned_healthcheck_matched"] = json!(true);
+    }
+    Ok(evidence)
+}
+
+fn verify_plan_health(runtime: &Runtime, expected: &Value) -> Result<(), &'static str> {
+    let expected_health = if expected[0] == "NONE" {
+        Value::Null
+    } else {
+        json!("healthy")
+    };
+    if &runtime.health_test != expected || runtime.health != expected_health {
+        return Err(
+            "Docker did not observe the health check specified in the reviewed plan in its expected state.",
+        );
+    }
+    Ok(())
+}
+
+fn observed_plan_ports(
+    ports: &Value,
+    planned: &[PlannedDockerPort<'_>],
+) -> Result<Vec<Value>, &'static str> {
+    let mut matched = std::collections::BTreeSet::new();
+    let mut evidence = Vec::new();
+    // Reserve fixed host ports before verifying bindings with automatically assigned ports.
+    for port in planned
+        .iter()
+        .filter(|port| port.external.is_some())
+        .chain(planned.iter().filter(|port| port.external.is_none()))
+    {
+        let key = format!("{}/{}", port.internal, port.protocol);
+        let found = ports[&key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|binding| {
+                let ip = binding["HostIp"].as_str()?.parse::<IpAddr>().ok()?;
+                let external = binding["HostPort"].as_str()?.parse::<u16>().ok()?;
+                (ip == port.ip
+                    && external > 0
+                    && port.external.is_none_or(|value| value == external)
+                    && matched.insert((key.clone(), ip, external)))
+                .then_some(external)
+            })
+            .ok_or("Docker did not observe the host port bindings from the reviewed plan.")?;
+        evidence.push(json!({"internal":port.internal,"protocol":port.protocol,"ip":port.ip,"external":found}));
+    }
+    Ok(evidence)
+}
+
+pub(crate) fn observe_plan_removal(
+    context: &str,
+    container_id: &str,
+    name: &str,
+) -> Result<Value, &'static str> {
+    if !digest(container_id) || !container_name(name) {
+        return Err("Supply a recorded container ID and the original container name.");
+    }
+    let host = docker_host_in(Some(context))?;
+    let filters = [
+        format!("id={container_id}"),
+        format!("name=^/?{}$", name.replace('.', r"\.")),
+    ];
+    for filter in &filters {
+        let output = docker(
+            &[
+                "--host",
+                &host,
+                "container",
+                "ls",
+                "--all",
+                "--no-trunc",
+                "--filter",
+                filter,
+                "--format",
+                "{{.ID}}",
+            ],
+            16_384,
+        )?;
+        if !output.iter().all(u8::is_ascii_whitespace) {
+            return Err("Docker still reports the planned container ID or name.");
+        }
+    }
+    Ok(json!({"container_id":container_id,"name":name,"removed":true}))
+}
+
+fn inspect_at(
+    host: &str,
+    container: &str,
+    include_configuration: bool,
+) -> Result<Runtime, &'static str> {
     const FORMAT: &str = concat!(
         r#"{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Image}},"#,
         r#""running":{{json .State.Running}},"paused":{{json .State.Paused}},"#,
-        r#""restarting":{{json .State.Restarting}},"health":{{with index .State "Health"}}{{json .Status}}{{else}}null{{end}}}"#,
+        r#""restarting":{{json .State.Restarting}},"health":{{with index .State "Health"}}{{json .Status}}{{else}}null{{end}}"#,
     );
+    let format = if include_configuration {
+        format!(
+            r#"{FORMAT}{}"#,
+            r#","ports":{{json .NetworkSettings.Ports}},"health_test":{{with .Config.Healthcheck}}{{json .Test}}{{else}}null{{end}}}"#
+        )
+    } else {
+        format!("{FORMAT}}}")
+    };
     let observed = docker(
         &[
             "--host",
-            &host,
+            host,
             "container",
             "inspect",
             "--format",
-            FORMAT,
+            &format,
             "--",
             container,
         ],
-        16_384,
+        if include_configuration {
+            65_536
+        } else {
+            16_384
+        },
     )?;
     let mut runtime: Runtime = serde_json::from_slice(&observed)
         .map_err(|_| "Docker did not report complete container runtime evidence.")?;
@@ -380,6 +591,42 @@ fn inspect(container: &str) -> Result<Runtime, &'static str> {
     Ok(runtime)
 }
 
+pub(crate) fn docker_start_issue(kind: std::io::ErrorKind, fallback: &'static str) -> &'static str {
+    match kind {
+        std::io::ErrorKind::NotFound => "Docker CLI could not be found in the worker's PATH.",
+        std::io::ErrorKind::PermissionDenied => {
+            "The worker could not execute the Docker CLI. Check executable permissions."
+        }
+        _ => fallback,
+    }
+}
+
+pub(crate) const DOCKER_INSPECTION_FAILED: &str =
+    "Could not inspect Docker. Check context access and the container name.";
+pub(crate) const DOCKER_OUTPUT_LIMIT: &str =
+    "Docker inspection output exceeded the supported size.";
+
+pub(crate) fn valid_docker_daemon_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 120
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b":-".contains(&byte))
+}
+
+pub(crate) fn docker_daemon_id(selector: [&str; 2]) -> Result<String, &'static str> {
+    let daemon = docker(
+        &[selector[0], selector[1], "info", "--format", "{{.ID}}"],
+        4096,
+    )?;
+    std::str::from_utf8(&daemon)
+        .ok()
+        .map(str::trim)
+        .filter(|id| valid_docker_daemon_id(id))
+        .map(str::to_owned)
+        .ok_or("Docker did not report a valid daemon identity.")
+}
+
 pub(crate) fn docker(args: &[&str], max_output: u64) -> Result<Vec<u8>, &'static str> {
     let mut command = Command::new("docker");
     if matches!(args.first(), Some(&"--host" | &"--context")) {
@@ -394,7 +641,9 @@ pub(crate) fn docker(args: &[&str], max_output: u64) -> Result<Vec<u8>, &'static
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "Docker could not start on the PatchRocket host.")?;
+        .map_err(|error| {
+            docker_start_issue(error.kind(), "Docker CLI could not start on the worker.")
+        })?;
     let stdout = child.stdout.take().expect("Docker stdout is piped");
     thread::scope(|scope| {
         let reader = scope.spawn(|| {
@@ -420,8 +669,11 @@ pub(crate) fn docker(args: &[&str], max_output: u64) -> Result<Vec<u8>, &'static
             .join()
             .map_err(|_| "Could not read Docker inspection evidence.")?
             .map_err(|_| "Could not read Docker inspection evidence.")?;
-        if !status.success() || output.len() as u64 > max_output {
-            return Err("Could not inspect Docker. Check context access and the container name.");
+        if output.len() as u64 > max_output {
+            return Err(DOCKER_OUTPUT_LIMIT);
+        }
+        if !status.success() {
+            return Err(DOCKER_INSPECTION_FAILED);
         }
         Ok(output)
     })
@@ -477,6 +729,15 @@ pub fn stage(db: &mut Connection, change_id: &str, reference: &str) -> Result<St
     if !image_reference(reference) {
         return Ok(StageOutcome::Held {
             reason: "Supply a local Docker image reference.",
+        });
+    }
+    if placed_observation::busy_kind(
+        &crate::database::read::Connection::Sqlite(db),
+        change_id,
+        placed_staging::KIND,
+    )? {
+        return Ok(StageOutcome::Held {
+            reason: placed_staging::BUSY,
         });
     }
     let approved = match approved_candidate(db, change_id)? {
@@ -733,7 +994,7 @@ pub(crate) fn inspect_image(reference: &str, host: &str) -> Result<Image, &'stat
     if !image_reference(reference) {
         return Err("Supply a valid Docker image reference.");
     }
-    const FORMAT: &str = r#"{"digest":{{json .Id}},"repo_digests":{{json .RepoDigests}},"labels":{{json .Config.Labels}}}"#;
+    const FORMAT: &str = r#"{"digest":{{json .Id}},"repo_digests":{{json .RepoDigests}},"labels":{{json (index .Config "Labels")}}}"#;
     let metadata = docker(
         &[
             "--host", host, "image", "inspect", "--format", FORMAT, "--", reference,
@@ -753,8 +1014,16 @@ fn assess_image(
     candidate: &ApprovedCandidate,
     timeout: Duration,
 ) -> Result<AssessedImage, &'static str> {
-    let host = docker_host()?;
-    let image = inspect_image(reference, &host)?;
+    assess_image_at(reference, candidate, timeout, &docker_host()?)
+}
+
+fn assess_image_at(
+    reference: &str,
+    candidate: &ApprovedCandidate,
+    timeout: Duration,
+    host: &str,
+) -> Result<AssessedImage, &'static str> {
+    let image = inspect_image(reference, host)?;
     let (ecosystem, path) = candidate.verify_image(&image)?;
     let mut fixture_report = None;
     if let (
@@ -764,7 +1033,7 @@ fn assess_image(
         Some(path),
     ) = (&candidate.provenance, path)
     {
-        let archive = image_lock(&host, &image.digest, path)?;
+        let archive = image_lock(host, &image.digest, path)?;
         let bytes = lock_archive(&archive, path.rsplit('/').next().unwrap_or_default())?;
         if sha256(bytes) != *expected {
             return Err("The rebuilt image does not contain the verified lockfile.");
@@ -785,15 +1054,18 @@ fn assess_image(
     } else {
         scanner::scan_image(
             &image.digest,
-            &host,
+            host,
             timeout,
             ecosystem,
             path,
             &candidate.package,
         )
-        .map_err(
-            |_| "Trivy did not complete assessment of the approved dependency in this image.",
-        )?
+        .map_err(|error| {
+            scanner::execution_issue(
+                error.as_ref(),
+                "Trivy did not complete assessment of the approved dependency in this image.",
+            )
+        })?
     };
     if candidate
         .advisories
@@ -946,6 +1218,30 @@ fn record_stage(
             reason: "The approved change advanced while scanning the rebuilt image.",
         });
     }
+    if placed_observation::busy_kind(
+        &crate::database::read::Connection::Sqlite(&tx),
+        id,
+        placed_staging::KIND,
+    )? {
+        return Ok(StageOutcome::Held {
+            reason: placed_staging::BUSY,
+        });
+    }
+    let outcome = record_stage_in(&tx, id, reference, &approved, assessed, None)?;
+    if matches!(outcome, StageOutcome::Staged { .. }) {
+        tx.commit()?;
+    }
+    Ok(outcome)
+}
+
+fn record_stage_in(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    reference: &str,
+    approved: &ApprovedCandidate,
+    assessed: AssessedImage,
+    placement: Option<&placed_observation::Evidence<'_>>,
+) -> Result<StageOutcome, Error> {
     let observed_at: String = tx.query_row(
         "SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')",
         [],
@@ -965,18 +1261,19 @@ fn record_stage(
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_else(|| json!({}));
-    let Some((previous, repo_digests)) = staged_asset(previous, &image, reference, &approved)
+    let Some((mut previous, repo_digests)) = staged_asset(previous, &image, reference, approved)
     else {
         return Ok(StageOutcome::Held {
             reason: "Existing image inventory data is invalid.",
         });
     };
+    placed_staging::stage_image_scope(&mut previous, placement);
     tx.execute(
         "INSERT INTO assets (id, kind, name, observed_at, data) VALUES (?1, 'image', ?2, ?3, ?4)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, observed_at = excluded.observed_at, data = excluded.data",
         params![asset_id, reference, observed_at, previous.to_string()],
     )?;
-    scanner::record_image(&tx, &asset_id, &assessed.report, &observed_at)?;
+    scanner::record_image(tx, &asset_id, &assessed.report, &observed_at)?;
     tx.execute(
         "INSERT INTO asset_links (source_id, target_id, kind, observed_at, discovery)
          VALUES (?1, ?2, 'BUILT_FROM', ?3, 'Operator build attestation')
@@ -986,17 +1283,16 @@ fn record_stage(
     let mut change: Value = serde_json::from_str(&approved.raw)?;
     change["candidate_image"] = json!(image.digest);
     change["candidate_registry_digests"] = json!(repo_digests);
+    placed_staging::stage_change_scope(&mut change, placement);
     let updated = tx.execute(
         "UPDATE changes SET status = 'monitoring', data = ?2 WHERE id = ?1 AND status = 'approved' AND data = ?3",
         params![id, change.to_string(), approved.raw],
     )?;
     if updated != 1 {
-        return Ok(StageOutcome::Held {
-            reason: "The approved change advanced before recording the rebuilt image.",
-        });
+        return Err("The approved change advanced before recording the rebuilt image.".into());
     }
     audit(
-        &tx,
+        tx,
         id,
         "transition",
         &observed_at,
@@ -1004,18 +1300,15 @@ fn record_stage(
             "to": "monitoring", "note": "Rebuilt image scanned. Waiting to observe the replacement running.",
         }),
     )?;
-    audit(
-        &tx,
-        id,
-        "check",
-        &observed_at,
-        &json!({
-            "label": "Rebuilt image scan", "passed": true, "round": 0, "source": source,
-            "log": format!("{source} · {}", image.digest), "image": image.digest,
-            "package": approved.package, "advisories": approved.advisories,
-        }),
-    )?;
-    tx.commit()?;
+    let mut evidence = json!({
+        "label": "Rebuilt image scan", "passed": true, "round": 0, "source": source,
+        "log": format!("{source} · {}", image.digest), "image": image.digest,
+        "package": approved.package, "advisories": approved.advisories,
+    });
+    if let Some(placement) = placement {
+        placed_observation::decorate_evidence(&mut evidence, placement);
+    }
+    audit(tx, id, "check", &observed_at, &evidence)?;
     Ok(StageOutcome::Staged {
         image: image.digest,
     })
@@ -1059,6 +1352,7 @@ mod tests {
     fn database() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(crate::queue::SCHEMA).unwrap();
         db.execute(
             "INSERT INTO changes VALUES ('change', 'asset', 'finding', 'monitoring', 'today', 'composer', ?1)",
             [json!({"candidate_image": CANDIDATE, "existing": true}).to_string()],
@@ -1083,7 +1377,42 @@ mod tests {
             paused: false,
             restarting: false,
             health: json!("healthy"),
+            ports: Value::Null,
+            health_test: Value::Null,
         }
+    }
+
+    #[test]
+    fn planned_health_check_requires_same_test_and_expected_state() {
+        let expected = json!(["CMD", "test", "-d", "/proc/1"]);
+        let mut observed = runtime(CANDIDATE);
+        assert!(verify_plan_health(&observed, &expected).is_err());
+        observed.health_test = expected.clone();
+        assert!(verify_plan_health(&observed, &expected).is_ok());
+        observed.health = Value::Null;
+        assert!(verify_plan_health(&observed, &expected).is_err());
+        observed.health_test = json!(["NONE"]);
+        assert!(verify_plan_health(&observed, &json!(["NONE"])).is_ok());
+    }
+
+    #[test]
+    fn planned_ports_require_distinct_live_bindings_on_the_expected_address() {
+        let binding = |external| PlannedDockerPort {
+            internal: 8080,
+            protocol: "tcp",
+            ip: "127.0.0.1".parse().unwrap(),
+            external,
+        };
+        let ports = json!({"8080/tcp":[
+            {"HostIp":"127.0.0.1","HostPort":"19000"},
+            {"HostIp":"127.0.0.1","HostPort":"19001"}
+        ]});
+        let observed = observed_plan_ports(&ports, &[binding(None), binding(Some(19000))]).unwrap();
+        assert_eq!(observed[0]["external"], 19000);
+        assert_eq!(observed[1]["external"], 19001);
+        assert!(observed_plan_ports(&ports, &[binding(Some(19002))]).is_err());
+        let ports = json!({"8080/tcp":[{"HostIp":"0.0.0.0","HostPort":"19000"}]});
+        assert!(observed_plan_ports(&ports, &[binding(Some(19000))]).is_err());
     }
 
     fn deployed(db: &Connection) -> bool {

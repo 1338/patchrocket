@@ -88,11 +88,20 @@ impl Registry {
                 "The cleanup credential needs a registry username and token or a bearer token.",
             );
         };
-        let http = Client::builder()
+        let mut http = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(25))
+            .timeout(Duration::from_secs(25));
+        if let Some(pem) = crate::registry_scan::registry_ca(secret)? {
+            http = http.use_rustls_tls().tls_built_in_root_certs(false);
+            for certificate in reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+                .map_err(|_| "Supply a PEM-encoded CA certificate or CA bundle for the registry.")?
+            {
+                http = http.add_root_certificate(certificate);
+            }
+        }
+        let http = http
             .build()
             .map_err(|_| "Could not initialize the registry client.")?;
         Ok(Self {

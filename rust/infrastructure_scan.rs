@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{committed, database::read::Error, iac_preparation, kubernetes, worker::git_bytes};
 
+pub(crate) const SOURCE: &str = "Static infrastructure scan";
+
 pub(crate) struct Report {
     pub(crate) revision: String,
     context: String,
@@ -46,11 +48,12 @@ fn kind_document(document: &Value, path: &str, report: &mut Value, depth: usize)
         return;
     }
     if !kind.is_empty() && !name.is_empty() && !api.is_empty() {
-        push(
-            report,
-            "resources",
-            json!({"kind":kind,"name":name,"namespace":namespace,"path":path}),
-        );
+        let mut declaration = json!({"kind":kind,"name":name,"namespace":namespace,"path":path});
+        let images = declared_images(document, api, kind);
+        if !images.is_empty() {
+            declaration["declared_images"] = json!(images);
+        }
+        push(report, "resources", declaration);
     }
     let spec = &document["spec"];
     match kind {
@@ -109,6 +112,28 @@ fn kind_document(document: &Value, path: &str, report: &mut Value, depth: usize)
     }
 }
 
+fn declared_images(document: &Value, api: &str, kind: &str) -> Vec<Value> {
+    let Some(path) = kubernetes::pod_spec_path(api, kind) else {
+        return Vec::new();
+    };
+    let pod = path.iter().fold(document, |value, key| &value[*key]);
+    [("containers", false), ("initContainers", true)]
+        .into_iter()
+        .flat_map(|(key, init)| {
+            pod[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(move |container| {
+                    let name = text(container, "name");
+                    let image = text(container, "image");
+                    (!name.is_empty() && !image.is_empty() && !image.contains("://"))
+                        .then(|| json!({"name":name,"image":image,"init":init}))
+                })
+        })
+        .collect()
+}
+
 fn external(report: &mut Value, kind: &str, target: &str, path: &str) {
     let identity = if target.contains("://") || target.contains('@') {
         crate::queue::dashboard::safe_repository_url(target)
@@ -131,41 +156,127 @@ fn push(report: &mut Value, field: &str, entry: Value) {
         .push(entry);
 }
 
-fn terraform(path: &str, raw: &str, report: &mut Value) {
-    push(report, "terraform", json!(path));
+fn terraform(path: &str, raw: &str, report: &mut Value) -> bool {
     if !path.ends_with(".tf.json") {
-        return;
+        let Ok(body) = hcl::parse(raw) else {
+            return false;
+        };
+        for block in body.blocks() {
+            match (block.identifier(), block.labels()) {
+                (category @ ("resource" | "data"), [kind, name]) => {
+                    terraform_declaration(report, category, kind.as_str(), name.as_str(), path);
+                }
+                ("module", [name]) => {
+                    let source = block.body().attributes().find_map(|attribute| {
+                        match (&attribute.expr, attribute.key.as_str()) {
+                            (hcl::Expression::String(source), "source") => Some(source.as_str()),
+                            _ => None,
+                        }
+                    });
+                    terraform_module(report, name.as_str(), path, source);
+                }
+                _ => (),
+            }
+        }
+        return true;
     }
     let Ok(data) = serde_json::from_str::<Value>(raw) else {
-        return;
+        return false;
     };
-    for (kind, labels) in data["resource"].as_object().into_iter().flatten() {
-        for name in labels
-            .as_object()
-            .into_iter()
-            .flat_map(|labels| labels.keys())
-        {
-            push(
-                report,
-                "resources",
-                json!({"kind":format!("Terraform {kind}"),"name":name,"namespace":"","path":path}),
-            );
+    if !data.is_object() {
+        return false;
+    }
+    for category in ["resource", "data"] {
+        for (kind, labels) in data[category].as_object().into_iter().flatten() {
+            for name in labels
+                .as_object()
+                .into_iter()
+                .flat_map(|labels| labels.keys())
+            {
+                terraform_declaration(report, category, kind, name, path);
+            }
         }
     }
-    for (kind, labels) in data["data"].as_object().into_iter().flatten() {
-        for name in labels
-            .as_object()
-            .into_iter()
-            .flat_map(|labels| labels.keys())
-        {
-            external(
-                report,
-                "Terraform data source",
-                &format!("{kind}.{name}"),
-                path,
-            );
-        }
+    for (name, module) in data["module"].as_object().into_iter().flatten() {
+        terraform_module(report, name, path, module["source"].as_str());
     }
+    true
+}
+
+fn terraform_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 256
+        && label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn terraform_declaration(report: &mut Value, category: &str, kind: &str, name: &str, path: &str) {
+    if !terraform_label(name) || !terraform_label(kind) {
+        return;
+    }
+    if category == "data" {
+        external(
+            report,
+            "Terraform data source",
+            &format!("{kind}.{name}"),
+            path,
+        );
+    } else {
+        push(
+            report,
+            "resources",
+            json!({"kind":format!("Terraform {kind}"),"name":name,"namespace":"","path":path}),
+        );
+    }
+}
+
+fn terraform_module(report: &mut Value, name: &str, path: &str, source: Option<&str>) {
+    if !terraform_label(name) {
+        return;
+    }
+    let source = source
+        .filter(|value| !value.is_empty() && value.len() <= 512)
+        .and_then(|value| {
+            if value.starts_with("./") || value.starts_with("../") {
+                return value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_./-".contains(&byte))
+                    .then(|| value.to_owned());
+            }
+            let address = value.strip_prefix("git::").unwrap_or(value);
+            if address.contains("://") || address.contains('@') {
+                let safe = crate::queue::dashboard::safe_repository_url(address);
+                return (!safe.is_empty()).then_some(safe);
+            }
+            // Registry addresses use named path segments rather than an absolute path.
+            let parts = value.split('/').collect::<Vec<_>>();
+            (matches!(parts.len(), 3 | 4)
+                && parts.iter().all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+                }))
+            .then(|| value.to_owned())
+        });
+    let local_directory = source
+        .as_deref()
+        .filter(|value| value.starts_with("./") || value.starts_with("../"))
+        .and_then(|value| {
+            resolve_local_path(
+                path.rsplit_once('/').map_or("", |(parent, _)| parent),
+                value,
+            )
+        });
+    push(
+        report,
+        "resources",
+        json!({
+            "kind":"Terraform module","name":name,"namespace":"","path":path,"module_source":source,
+            "module_directory":local_directory,
+        }),
+    );
 }
 
 fn bindings(
@@ -250,6 +361,137 @@ fn config_path(path: &str) -> bool {
             .any(|suffix| path.ends_with(suffix))
 }
 
+#[derive(Default)]
+struct KustomizeReferences {
+    scopes: BTreeMap<String, KustomizeScope>,
+}
+
+#[derive(Default)]
+struct KustomizeScope {
+    resources: BTreeSet<String>,
+    components: BTreeSet<String>,
+    transforms: BTreeSet<String>,
+}
+
+impl KustomizeReferences {
+    fn record(&mut self, document: &Value, path: &str) -> bool {
+        let file = path.rsplit('/').next().unwrap_or(path);
+        if !matches!(
+            file,
+            "kustomization.yaml" | "kustomization.yml" | "Kustomization"
+        ) || document["kind"]
+            .as_str()
+            .is_some_and(|kind| !matches!(kind, "Kustomization" | "Component"))
+        {
+            return false;
+        }
+        let directory = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let scope = self.scopes.entry(directory.to_owned()).or_default();
+        for field in ["resources", "bases", "components"] {
+            let paths = if field == "components" {
+                &mut scope.components
+            } else {
+                &mut scope.resources
+            };
+            for entry in document[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if let Some(path) = resolve_local_path(directory, entry) {
+                    paths.insert(path);
+                }
+            }
+        }
+        if [
+            "images",
+            "patches",
+            "patchesStrategicMerge",
+            "patchesJson6902",
+            "replacements",
+            "transformers",
+        ]
+        .iter()
+        .any(|key| {
+            document[*key]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        }) {
+            scope.transforms.insert(path.to_owned());
+        }
+        true
+    }
+
+    fn by_resource(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut result = BTreeMap::<String, BTreeSet<String>>::new();
+        for directory in self.scopes.keys() {
+            let transforms = self.transforms_in_scope(directory);
+            if transforms.is_empty() {
+                continue;
+            }
+            let mut pending = vec![directory.as_str()];
+            let mut visited = BTreeSet::new();
+            while let Some(path) = pending.pop() {
+                if !visited.insert(path) {
+                    continue;
+                }
+                if let Some(scope) = self.scopes.get(path) {
+                    pending.extend(
+                        scope
+                            .resources
+                            .iter()
+                            .chain(&scope.components)
+                            .map(String::as_str),
+                    );
+                } else if config_path(path) {
+                    result
+                        .entry(path.to_owned())
+                        .or_default()
+                        .extend(transforms.iter().map(|path| (*path).to_owned()));
+                }
+            }
+        }
+        result
+    }
+
+    fn transforms_in_scope<'a>(&'a self, root: &'a str) -> BTreeSet<&'a str> {
+        let mut pending = vec![root];
+        let mut visited = BTreeSet::new();
+        let mut transforms = BTreeSet::new();
+        while let Some(path) = pending.pop() {
+            if visited.insert(path)
+                && let Some(scope) = self.scopes.get(path)
+            {
+                transforms.extend(scope.transforms.iter().map(String::as_str));
+                pending.extend(scope.components.iter().map(String::as_str));
+            }
+        }
+        transforms
+    }
+}
+
+fn resolve_local_path(directory: &str, entry: &str) -> Option<String> {
+    if entry.is_empty() || entry.starts_with('/') || entry.contains([':', '?', '#', '\\']) {
+        return None;
+    }
+    let mut parts: Vec<_> = directory
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    for part in entry.split('/') {
+        match part {
+            "" | "." => (),
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    let path = parts.join("/");
+    (path.is_empty() || committed::relative_path(&path)).then_some(path)
+}
+
 pub(crate) fn scan(repo: &Path, asset: &Value) -> Result<Report, &'static str> {
     let revision = git_bytes(
         repo,
@@ -282,15 +524,19 @@ pub(crate) fn scan(repo: &Path, asset: &Value) -> Result<Report, &'static str> {
     let scope = text(asset, "subdirectory");
     let origin = kubernetes::discovery::trace::identity(text(asset, "canonical_url"))
         .or_else(|| kubernetes::discovery::trace::identity(text(asset, "source_url")));
-    let mut report =
-        json!({"resources":[],"applications":[],"external":[],"terraform":[],"skipped":0});
+    let mut report = json!({"resources":[],"applications":[],"external":[],"terraform":[],"kustomize_images":[],"skipped":0});
     let mut skipped = 0;
+    let mut skipped_files = Vec::new();
     let (mut argo, mut kustomize) = (BTreeMap::new(), BTreeMap::new());
+    let mut overlays = KustomizeReferences::default();
     let prefix = format!("{scope}/");
     for (index, path) in tree
         .split(|byte| *byte == 0)
         .filter_map(|path| std::str::from_utf8(path).ok())
-        .filter(|path| config_path(path) && (scope.is_empty() || path.starts_with(&prefix)))
+        .filter(|path| {
+            (config_path(path) || path.rsplit('/').next() == Some("Kustomization"))
+                && (scope.is_empty() || path.starts_with(&prefix))
+        })
         .enumerate()
     {
         if index >= 500 {
@@ -300,26 +546,54 @@ pub(crate) fn scan(repo: &Path, asset: &Value) -> Result<Report, &'static str> {
         }
         let Ok(raw) = committed::text(repo, revision, path) else {
             skipped += 1;
+            skipped_files.push(json!({"path":path,"reason":"Could not read the committed file"}));
             continue;
         };
         if path.ends_with(".tf") || path.ends_with(".tf.json") {
-            terraform(path, &raw, &mut report);
+            if terraform(path, &raw, &mut report) {
+                push(&mut report, "terraform", json!(path));
+            } else {
+                skipped += 1;
+                skipped_files
+                    .push(json!({"path":path,"reason":"Could not parse Terraform configuration"}));
+            }
             continue;
         }
         if raw.contains("{{") {
             skipped += 1;
+            skipped_files.push(json!({"path":path,"reason":"Template requires rendering"}));
             continue;
         }
         let Ok(documents) = iac_preparation::yaml_documents(&raw) else {
             skipped += 1;
+            skipped_files.push(json!({"path":path,"reason":"Could not parse YAML"}));
             continue;
         };
+        let mut unreadable_document = false;
         for doc in documents {
             let Some(document) = kubernetes::yaml_json(&doc) else {
                 skipped += 1;
+                unreadable_document = true;
                 continue;
             };
             kind_document(&document, path, &mut report, 0);
+            if overlays.record(&document, path) {
+                let images = report["kustomize_images"]
+                    .as_array_mut()
+                    .expect("image declarations");
+                for entry in document["images"].as_array().into_iter().flatten() {
+                    let name = text(entry, "name");
+                    if !name.is_empty() {
+                        if images.len() >= 500 {
+                            return Err(
+                                "The repository exceeds the Kustomize image declaration limit. Choose a narrower scope.",
+                            );
+                        }
+                        images.push(json!({"path":path,"name":name,
+                            "new_name":text(entry,"newName"),"tag":text(entry,"newTag"),"digest":text(entry,"digest")}));
+                    }
+                }
+            }
             bindings(
                 &document,
                 path,
@@ -328,11 +602,19 @@ pub(crate) fn scan(repo: &Path, asset: &Value) -> Result<Report, &'static str> {
                 &mut kustomize,
             );
         }
+        if unreadable_document {
+            skipped_files
+                .push(json!({"path":path,"reason":"Could not read one or more YAML documents"}));
+        }
     }
+    let transformed = overlays.by_resource();
     for resource in report["resources"]
         .as_array_mut()
         .expect("resource collection")
     {
+        if let Some(overlays) = transformed.get(text(resource, "path")) {
+            resource["kustomize_overlays"] = json!(overlays);
+        }
         if !text(resource, "namespace").is_empty()
             || !matches!(
                 text(resource, "kind"),
@@ -357,6 +639,8 @@ pub(crate) fn scan(repo: &Path, asset: &Value) -> Result<Report, &'static str> {
         }
     }
     report["skipped"] = json!(skipped);
+    report["skipped_files"] = json!(skipped_files);
+    report["revision"] = json!(revision);
     Ok(Report {
         revision: revision.into(),
         context: text(asset, "infra_context").into(),
@@ -457,7 +741,7 @@ fn record_with(
     let mut asset: Value = serde_json::from_str(raw)?;
     asset["revision"] = json!(report.revision);
     asset["infra_report"] = report.data;
-    asset["scan_source"] = json!("Static infrastructure scan");
+    asset["scan_source"] = json!(SOURCE);
     asset["scanned_at"] = json!(at);
     asset["scan_attempted_at"] = json!(at);
     asset["scan_outcome"] = json!("complete");
@@ -547,6 +831,33 @@ impl RecordStore<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_transforms_apply_to_the_including_scope() {
+        let mut refs = KustomizeReferences::default();
+        refs.record(
+            &json!({"resources":["deployment.yaml"]}),
+            "base/kustomization.yaml",
+        );
+        refs.record(
+            &json!({"resources":["../base"],"components":["../pin"]}),
+            "prod/kustomization.yaml",
+        );
+        refs.record(
+            &json!({"resources":["other.yaml"]}),
+            "unrelated/kustomization.yaml",
+        );
+        refs.record(
+            &json!({"kind":"Component","images":[{"name":"nginx","newTag":"alternate"}]}),
+            "pin/kustomization.yaml",
+        );
+        let by_resource = refs.by_resource();
+        assert_eq!(
+            by_resource.get("base/deployment.yaml"),
+            Some(&BTreeSet::from(["pin/kustomization.yaml".into()]))
+        );
+        assert!(!by_resource.contains_key("unrelated/other.yaml"));
+    }
 
     #[test]
     fn sqlite_rescan_replaces_declarations_and_preserves_observed_argo_evidence() {

@@ -21,9 +21,11 @@ use subtle::ConstantTimeEq;
 use crate::dashboard;
 
 mod account;
+pub(crate) mod docker_access;
 #[path = "oauth.rs"]
 mod oauth;
 pub(crate) mod origin;
+pub(crate) mod plan_review;
 mod postgres;
 
 const BOOTSTRAP: &str = "auth:bootstrap";
@@ -73,6 +75,8 @@ pub struct Principal {
     pub username: String,
     pub role: String,
     pub logout_token: String,
+    audit_grant: AuditGrant,
+    docker_scope: Option<Vec<docker_access::Grant>>,
     version: String,
     verified_at: i64,
     external: Option<ExternalIdentity>,
@@ -85,7 +89,52 @@ struct ExternalIdentity {
     account: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AuditGrant {
+    all: bool,
+    repositories: Vec<String>,
+    independent_verification: bool,
+}
+
+impl AuditGrant {
+    fn from_account(account: &Value) -> Self {
+        let all = account["audit_read"] == true;
+        let repositories = account["audit_repositories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| crate::server::asset_id(id))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Self {
+            all,
+            repositories,
+            independent_verification: account["audit_independent_verification"] == true,
+        }
+    }
+}
+
 impl Principal {
+    pub(crate) fn can_read_audit(&self) -> bool {
+        self.role == "admin"
+            || self.role == "viewer"
+                && (self.audit_grant.all || !self.audit_grant.repositories.is_empty())
+    }
+
+    pub(crate) fn audit_repository_scope(
+        &self,
+    ) -> Option<crate::operational_audit::RepositoryScope<'_>> {
+        (self.role == "viewer" && !self.audit_grant.all).then_some(
+            crate::operational_audit::RepositoryScope {
+                repositories: &self.audit_grant.repositories,
+                independent_verification: self.audit_grant.independent_verification,
+            },
+        )
+    }
+
     fn local_account(&self) -> Option<&str> {
         self.external.as_ref().map_or_else(
             || Some(self.username.as_str()),
@@ -294,6 +343,7 @@ pub(crate) fn postgres_router(dsn: Arc<str>, template: PathBuf) -> Router {
             .route("/api/findings/{id}/prepare-token", get(postgres_dashboard))
             .route("/api/assets", get(postgres_dashboard))
             .route("/api/fleet", get(postgres_dashboard))
+            .route(crate::read_api::FLEET_EXPOSURE_CSV, get(postgres_dashboard))
             .route("/fleet", get(postgres_dashboard))
             .route("/app/fleet", get(postgres_dashboard))
             .route(
@@ -303,6 +353,26 @@ pub(crate) fn postgres_router(dsn: Arc<str>, template: PathBuf) -> Router {
             .route(
                 crate::docker_inventory::PATH,
                 get(postgres_dashboard).post(postgres_save_docker_hosts),
+            )
+            .route(
+                crate::console_changes::inventory::archive_upload::PATH,
+                post(postgres_stage_linux_archive).layer(axum::extract::DefaultBodyLimit::max(
+                    crate::console_changes::inventory::archive_upload::BODY_LIMIT,
+                )),
+            )
+            .route(
+                crate::linux_hosts::offline::DOWNLOAD_PATH,
+                get(crate::linux_hosts::offline::download),
+            )
+            .route(
+                crate::linux_hosts::offline::PATH,
+                post(postgres_import_offline_inventory).layer(
+                    axum::extract::DefaultBodyLimit::max(crate::linux_hosts::offline::BODY_LIMIT),
+                ),
+            )
+            .route(
+                "/api/settings/linux-hosts/ansible-inventory/{id}",
+                get(postgres_ansible_inventory_status),
             )
             .route(
                 "/api/settings/linux-hosts/ansible-inventory",
@@ -340,6 +410,10 @@ pub(crate) fn postgres_router(dsn: Arc<str>, template: PathBuf) -> Router {
             )
             .route("/remediations/{id}/approve", post(postgres_approve))
             .route(
+                "/remediations/{id}/assignment",
+                post(postgres_assign_remediation),
+            )
+            .route(
                 "/remediations/{id}/independent-verification",
                 post(postgres_queue_verification),
             )
@@ -354,6 +428,7 @@ pub(crate) fn postgres_router(dsn: Arc<str>, template: PathBuf) -> Router {
                 get(postgres_dashboard).post(postgres_connections),
             )
             .route("/settings/getting-started", get(postgres_dashboard))
+            .route(crate::operational_audit::PATH, get(postgres_dashboard))
             .route("/api/settings/getting-started", get(postgres_dashboard))
             .route(
                 "/settings/onboarding-discover",
@@ -391,6 +466,8 @@ pub(crate) fn postgres_router(dsn: Arc<str>, template: PathBuf) -> Router {
                 "/api/settings/repository-link-assets",
                 get(postgres_dashboard),
             )
+            .route(crate::monitoring::PATH, get(postgres_dashboard))
+            .route(crate::worker_pools::PATH, get(postgres_dashboard))
             .route("/settings/policy", get(postgres_dashboard))
             .route(
                 "/api/settings/operations/policy",
@@ -420,6 +497,10 @@ pub(crate) fn postgres_router(dsn: Arc<str>, template: PathBuf) -> Router {
             )
             .route("/remediations/{id}/verify-iac", post(postgres_verify_iac))
             .route(
+                "/remediations/{id}/authorize-kubernetes",
+                post(postgres_authorize_staged_kubernetes),
+            )
+            .route(
                 "/api/remediations/{id}/verify-iac-token",
                 get(postgres_dashboard),
             )
@@ -439,9 +520,17 @@ fn local_router(state: LocalState) -> Router {
     Router::new()
         .merge(oauth::routes())
         .merge(origin::routes())
+        .merge(plan_review::routes())
         .merge(oauth::link::routes())
         .route("/setup", get(setup_page).post(setup_submit))
         .route("/login", get(login_page).post(login_submit))
+        .route("/metrics", get(scrape_metrics))
+        .route(
+            crate::monitoring::GRAFANA_PATH,
+            get(download_grafana_dashboard),
+        )
+        .route(crate::monitoring::PATH, post(save_monitoring))
+        .route(crate::worker_pools::PATH, post(save_worker_pools))
         .route("/logout", post(logout))
         .route("/assets/{id}/scan", post(scan_asset_now))
         .route(crate::compatibility::PATH, post(save_compatibility))
@@ -460,6 +549,19 @@ pub(crate) fn asset_scan_action(
     headers: &HeaderMap,
     csrf: &mut Value,
 ) {
+    if role == "admin" && detail["infra_report"]["revision"].is_string() {
+        csrf["infrastructure-plan-review"] = json!(form_token(headers, &plan_review::purpose(id)));
+    }
+    if role == "admin" && detail["linux_scan_connection"].is_string() {
+        csrf["host-scan"] = json!(form_token(headers, "settings-linux-hosts"));
+        if result == Some("submitted") {
+            detail["scan_request"] =
+                json!("Package scan requested. Refresh to see the latest result.");
+            detail["urls"]["scan_audit"] = json!(format!(
+                "/settings/audit?kind=on_demand_asset_scan&target={id}"
+            ));
+        }
+    }
     if !matches!(role, "admin" | "operator")
         || !matches!(
             detail["asset"]["kind"].as_str(),
@@ -475,6 +577,39 @@ pub(crate) fn asset_scan_action(
         Some("pending") => json!("A scan is already queued or running."),
         _ => Value::Null,
     };
+}
+
+pub(crate) fn asset_scan_audit_link(
+    detail: &mut Value,
+    db: &crate::database::read::Connection<'_>,
+    asset: &str,
+    query: &std::collections::HashMap<String, String>,
+) -> crate::database::read::Result<()> {
+    if let Some(url) = crate::operational_audit::scan_history_link(db, asset)? {
+        detail["urls"]["scan_history"] = json!(url);
+    }
+    if query
+        .get("scan_request")
+        .is_none_or(|value| value != "queued")
+    {
+        return Ok(());
+    }
+    let Some(job) = query
+        .get("scan_job")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+    else {
+        return Ok(());
+    };
+    if db.one(
+        "SELECT id FROM operational_audit WHERE kind='on_demand_asset_scan'
+         AND json_extract(data, '$.asset')=?1 AND CAST(json_extract(data, '$.job') AS TEXT)=?2 LIMIT 1",
+        &[&asset, &job.to_string()],
+        |row| row.get::<_, String>(0),
+    )?.is_some() {
+        detail["urls"]["scan_audit"] = json!(format!("/settings/audit?kind=on_demand_asset_scan&target={job}"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -508,7 +643,7 @@ async fn scan_asset_now(
         let queued = match db {
             LocalDatabase::Sqlite(mut db) => {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let result = asset_schedules::queue_once(&tx, &id, &json!({}));
+                let result = asset_schedules::queue_once(&tx, &id, &json!({}), &principal.actor());
                 if result.is_ok() {
                     tx.commit()?;
                 }
@@ -516,7 +651,12 @@ async fn scan_asset_now(
             }
             LocalDatabase::Postgres(mut db) => {
                 let mut tx = db.transaction()?;
-                let result = asset_schedules::postgres::queue_once(&mut tx, &id, &json!({}));
+                let result = asset_schedules::postgres::queue_once(
+                    &mut tx,
+                    &id,
+                    &json!({}),
+                    &principal.actor(),
+                );
                 if result.is_ok() {
                     tx.commit()?;
                 }
@@ -525,8 +665,11 @@ async fn scan_asset_now(
         };
         match queued {
             Ok(job) => {
-                let result = if job.is_some() { "queued" } else { "pending" };
-                Ok(Redirect::to(&format!("/assets/{id}?scan_request={result}")).into_response())
+                let destination = match job {
+                    Some(job) => format!("/assets/{id}?scan_request=queued&scan_job={job}"),
+                    None => format!("/assets/{id}?scan_request=pending"),
+                };
+                Ok(Redirect::to(&destination).into_response())
             }
             Err(_) => Ok(api_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -544,13 +687,30 @@ pub fn issue_bootstrap(db: &mut Connection) -> Result<String, AuthError> {
             "The initial administrator is already configured.".to_owned(),
         ));
     }
+    let code = save_bootstrap(&transaction)?;
+    transaction.commit()?;
+    Ok(code)
+}
+
+pub fn issue_initial_bootstrap(db: &mut Connection) -> Result<Option<String>, AuthError> {
+    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if read_setting(&transaction, BOOTSTRAP)?.is_some_and(|state| {
+        state["initialized"] != false || state["expires"] != 0 || state.get("hash").is_some()
+    }) {
+        return Ok(None);
+    }
+    let code = save_bootstrap(&transaction)?;
+    transaction.commit()?;
+    Ok(Some(code))
+}
+
+fn save_bootstrap(db: &Connection) -> Result<String, AuthError> {
     let (code, data) = bootstrap_record()?;
-    transaction.execute(
+    db.execute(
         "INSERT INTO operator_settings (id, data) VALUES (?1, ?2)
          ON CONFLICT (id) DO UPDATE SET data = excluded.data",
         params![BOOTSTRAP, data],
     )?;
-    transaction.commit()?;
     Ok(code)
 }
 
@@ -612,6 +772,8 @@ pub fn principal(db: &Connection, headers: &HeaderMap) -> Result<Option<Principa
         version,
         verified_at,
         external: None,
+        audit_grant: AuditGrant::from_account(&account),
+        docker_scope: docker_access::scope(&account),
     }))
 }
 
@@ -699,7 +861,8 @@ async fn sign_in(
             Some(token) => token.to_owned(),
             None => random_hex::<32>()?,
         };
-        let code_ready = bootstrap["expires"].as_i64().is_some_and(|expires| expires > now());
+        let code_expires_at = bootstrap["expires"].as_i64().filter(|expires| setup && *expires > now());
+        let code_ready = code_expires_at.is_some();
         let mut status = StatusCode::OK;
         let mut error = form.oauth_error.then_some("The identity provider sign-in could not be completed.");
         if submitted {
@@ -712,7 +875,7 @@ async fn sign_in(
                 error = Some("Too many attempts. Try again in five minutes.");
             } else if setup {
                 match db.create_account(&username, &form.password, form.code.trim())? {
-                    Ok(session) => return session_redirect("/", &session),
+                    Ok(session) => return session_redirect("/settings/getting-started", &session),
                     Err(message) => {
                         status = StatusCode::UNPROCESSABLE_ENTITY;
                         error = Some(message);
@@ -734,7 +897,7 @@ async fn sign_in(
             status,
             json!({
                 "view": view,
-                "data": {"error": error, "code_ready": code_ready, "bootstrap_command": state.backend.bootstrap_command(), "username": username, "providers": providers, "return": return_path},
+                "data": {"error": error, "code_ready": code_ready, "code_expires_at": code_expires_at, "bootstrap_command": state.backend.bootstrap_command(), "compose_quickstart": matches!(&state.backend, Backend::Sqlite(_)), "username": username, "providers": providers, "return": return_path},
                 "csrf": {(view): token},
                 "notices": {},
                 "menu": null,
@@ -800,6 +963,7 @@ async fn postgres_dashboard(
         let mut csrf = json!({});
         let (view, mut data) = match uri.path() {
             "/" => ("overview",read_api::overview_read(&read,admin).map_err(failed)?),
+            read_api::FLEET_EXPOSURE_CSV => return read_api::fleet_exposure_csv(&read, &query).map_err(failed),
             "/assets" | "/app/assets" => ("assets",json!({})),
             reference_check::PATH => return Ok(reference_check::token_response(&headers, admin)),
             "/api/binaries/save-token" => {
@@ -860,6 +1024,7 @@ async fn postgres_dashboard(
                 drop(read);
                 csrf["adoption"]=json!(form_token(&headers,"settings-delivery-adoption"));
                 csrf["cloud"]=json!(form_token(&headers,"settings-cloud-discovery"));
+                csrf["manager-test"]=json!(form_token(&headers,reference_check::PURPOSE));
                 let mut data = crate::delivery_discovery::settings(db).map_err(failed)?;
                 crate::jenkins_settings::editor(&mut data,query.get("jenkins").map(String::as_str));
                 ("native-delivery-discovery",data)
@@ -876,14 +1041,16 @@ async fn postgres_dashboard(
                 if !admin {
                     return Ok(page(&state.template,StatusCode::FORBIDDEN,json!({"view":"error","data":{"status":403}})));
                 }
+                if query.get("format").is_some_and(|format| format == "ansible") {
+                    return crate::ansible_inventory::export(
+                        &read, query.get("host_group").map(String::as_str).filter(|group| !group.is_empty())
+                    ).map_err(failed);
+                }
                 drop(read);
                 csrf["host"]=json!(form_token(&headers,"settings-linux-hosts"));
                 csrf["ansible_inventory"]=json!(form_token(&headers,"settings-ansible-inventory"));
-                let mut data=crate::linux_hosts::settings(&ReadConnection::borrowed_postgres(db),query.get("edit").map(String::as_str)).map_err(failed)?;
-                let count = |key| query.get(key).and_then(|value|value.parse::<u64>().ok()).filter(|value| *value <= 1000);
-                if let (Some(added),Some(existing),Some(skipped)) = (count("added"),count("existing"),count("skipped")) {
-                    data["import"]=json!({"added":added,"existing":existing,"skipped":skipped});
-                }
+                csrf["offline_inventory"]=json!(form_token(&headers,crate::linux_hosts::offline::PURPOSE));
+                let data=crate::linux_hosts::settings_view(&ReadConnection::borrowed_postgres(db), &query).map_err(failed)?;
                 csrf["manager-test"] = json!(form_token(&headers, reference_check::PURPOSE));
                 ("linux-hosts",data)
             }
@@ -902,6 +1069,7 @@ async fn postgres_dashboard(
                 }
                 drop(read);
                 csrf["release"]=json!(form_token(&headers,"settings-release-polling"));
+                csrf["manager-test"]=json!(form_token(&headers,reference_check::PURPOSE));
                 ("release-polling",crate::release_settings::data_postgres(db,query.get("edit").map(String::as_str)).map_err(failed)?)
             }
             "/settings/registry-cleanup" => {
@@ -932,7 +1100,9 @@ async fn postgres_dashboard(
                 let asset=query.get("asset").map_or("",String::as_str);
                 let page=query.get("page").and_then(|value|value.parse().ok()).unwrap_or(1);
                 csrf["schedule"]=json!(form_token(&headers,"settings-asset-schedule"));
-                ("asset-schedules",crate::asset_schedules::postgres::data(db,asset,page).map_err(failed)?)
+                let mut data = crate::asset_schedules::postgres::data(db,asset,page).map_err(failed)?;
+                data["dispatched"] = json!(query.get("dispatched").and_then(|value| value.parse::<u8>().ok()).filter(|count| *count <= 20));
+                ("asset-schedules",data)
             }
             "/api/settings/inventory-picker" | "/api/settings/repository-link-assets" => {
                 use crate::server::api_error;
@@ -957,6 +1127,7 @@ async fn postgres_dashboard(
                     data.append(schedule);
                 }
                 data["rollout_change"]=json!(query.get("rollout_change").filter(|id|crate::server::change_id(id)));
+                data["maintenance_schedules"]=json!(crate::maintenance_schedules::list(&ReadConnection::borrowed_postgres(db),false).map_err(failed)?);
                 csrf=json!({"policy":crate::settings::policy_token(&headers),"rollout":form_token(&headers,"settings-rollout"),
                     "rollout-cancel":form_token(&headers,"settings-rollout-cancel")});
                 ("settings-policy",data)
@@ -1003,19 +1174,58 @@ async fn postgres_dashboard(
                 }
                 ("settings-getting-started",data)
             }
+            crate::operational_audit::PATH => {
+                if !principal.can_read_audit() {
+                    return Ok(page(&state.template,StatusCode::FORBIDDEN,json!({"view":"error","data":{"status":403}})));
+                }
+                let data=crate::operational_audit::for_principal(&read,&query,admin,principal.audit_repository_scope()).map_err(failed)?;
+                if query.get("format").is_some_and(|format| format == "csv") {
+                    return Ok(crate::operational_audit::csv(&data));
+                }
+                if admin {
+                    csrf["plan-revoke"] = json!(form_token(&headers, plan_review::REVOCATION_PURPOSE));
+                }
+                (if admin {"settings-audit"} else {"audit-review"},data)
+            }
+            crate::worker_pools::PATH => {
+                if !admin {
+                    return Ok(page(&state.template,StatusCode::FORBIDDEN,json!({"view":"error","data":{"status":403}})));
+                }
+                let mut data = crate::worker_pools::settings(&read).map_err(failed)?;
+                data["result"] = json!(query.get("result"));
+                csrf["worker_pools"] = json!(form_token(&headers, crate::worker_pools::PURPOSE));
+                ("settings-worker-pools",data)
+            }
+            crate::monitoring::PATH => {
+                if !admin {
+                    return Ok(page(&state.template,StatusCode::FORBIDDEN,json!({"view":"error","data":{"status":403}})));
+                }
+                let mut data = crate::monitoring::settings(&read).map_err(failed)?;
+                data["invalid"] = json!(query.get("result").is_some_and(|result| result=="invalid"));
+                csrf["monitoring"] = json!(form_token(&headers, crate::monitoring::PURPOSE));
+                ("settings-monitoring",data)
+            }
             "/settings/connections" => {
                 if !admin {
                     return Ok(page(&state.template,StatusCode::FORBIDDEN,json!({"view":"error","data":{"status":403}})));
                 }
                 let field=|key|query.get(key).map_or("",String::as_str);
                 let links=crate::repository_links::form_data_read(&read,field("link_asset"),field("link_repository"),field("relationship")).map_err(failed)?;
+                let contexts=crate::cluster_settings::saved_contexts(&read).map_err(failed)?;
+                let changes=crate::repository_links::recent_changes(&read).map_err(failed)?;
+                let check_workers=crate::queue::installations(&read).map_err(failed)?;
+                let worker_pools=crate::worker_pools::options(&read).map_err(failed)?;
                 drop(read);
                 csrf["connections"]=json!(crate::connections::token(&headers));
                 csrf["link"]=json!(form_token(&headers,"settings-link"));
                 let mut data=crate::postgres_worker::settings(db,query.get("edit").map(String::as_str),query.get("result").map(String::as_str)).map_err(failed)?;
                 data["repository_link"]=links;
                 data["repository_picker"]=json!("/api/settings/inventory-picker");
+                data["kubernetes_contexts"]=json!(contexts);
+                data["repository_link_changes"]=json!(changes);
                 data["connection_filters"]=json!({});
+                data["check_workers"]=json!(check_workers);
+                data["worker_pools"]=worker_pools;
                 csrf["manager-test"] = json!(form_token(&headers, reference_check::PURPOSE));
                 ("settings-local-repositories",data)
             }
@@ -1063,7 +1273,9 @@ async fn postgres_dashboard(
                         if detail["asset"]["kind"] == "binary" {
                             detail["urls"]["manage"] = json!(crate::executables::manage(id));
                         }
-                        if let Some(panel) = crate::vm_packages::panel(&ReadConnection::borrowed_postgres(db),id,&query).map_err(failed)? {
+                        let read = ReadConnection::borrowed_postgres(db);
+                        asset_scan_audit_link(&mut detail, &read, id, &query).map_err(failed)?;
+                        if let Some(panel) = crate::vm_packages::panel(&read,id,&query).map_err(failed)? {
                             detail["package_updates"] = panel;
                             csrf["vm-package"] = json!(form_token(&headers,&format!("vm-package-{id}")));
                         }
@@ -1104,14 +1316,19 @@ async fn postgres_dashboard(
                             "source":target.source,"default_context":context,
                             "repository":{"name":target.name,"url":format!("/assets/{}",target.source.repository)}});
                         csrf["prepare"] = json!(form_token(&headers,&purpose));
-                    } else if let Some(target) = crate::iac_preparation::postgres::plan(db.as_mut(),id).map_err(failed)? {
-                        let replacements = crate::iac_preparation::postgres::replacements(db,&target).map_err(failed)?;
-                        let purpose = format!("prepare-{id}");
-                        detail["preparation"] = json!({"strategy":"iac-image","action":format!("/findings/{id}/prepare"),
-                            "token_scope":purpose,"token_url":format!("/api/findings/{id}/prepare-token"),
-                            "source":target,"repository":{"name":target.repository_name,"url":format!("/assets/{}",target.repository_id)},
-                            "recorded_replacements":replacements});
-                        csrf["prepare"] = json!(form_token(&headers,&purpose));
+                    } else {
+                        let assessment = crate::iac_preparation::postgres::assess_target(db.as_mut(),id).map_err(failed)?;
+                        if let Some(target) = assessment.target {
+                            let replacements = crate::iac_preparation::postgres::replacements(db,&target).map_err(failed)?;
+                            let purpose = format!("prepare-{id}");
+                            detail["preparation"] = json!({"strategy":"iac-image","action":format!("/findings/{id}/prepare"),
+                                "token_scope":purpose,"token_url":format!("/api/findings/{id}/prepare-token"),
+                                "source":target,"repository":{"name":target.repository_name,"url":format!("/assets/{}",target.repository_id)},
+                                "recorded_replacements":replacements});
+                            csrf["prepare"] = json!(form_token(&headers,&purpose));
+                        } else if let Some(blocker) = assessment.blocker() {
+                            detail["preparation"] = blocker;
+                        }
                     }
                 }
                 ("finding",detail)
@@ -1214,6 +1431,10 @@ async fn postgres_dashboard(
                         csrf["binary_verify"] = json!(form_token(&headers,&format!("verify-binary-{id}")));
                     }
                 }
+                if admin {
+                    detail["actions"]["assignment"] = json!(format!("/remediations/{id}/assignment"));
+                    csrf["assignment"] = json!(form_token(&headers, &format!("assignment-{id}")));
+                }
                 let purpose = format!("approve-{id}");
                 let verify = format!("independent-verification-{id}");
                 if tokens {
@@ -1227,10 +1448,9 @@ async fn postgres_dashboard(
                     if detail["approval"]["hold"].is_null() {
                         detail["actions"]["approve"] = json!(format!("/remediations/{id}/approve"));
                         csrf["approve"] = json!(form_token(&headers,&purpose));
-                    } else {
-                        drop(read);
-                        crate::independent::postgres::decorate(db,id,&mut detail,&mut csrf,&headers).map_err(failed)?;
                     }
+                    drop(read);
+                    crate::independent::postgres::decorate(db,id,&mut detail,&mut csrf,&headers).map_err(failed)?;
                 }
                 if matches!(principal.role.as_str(), "admin" | "operator")
                     && matches!(detail["change"]["strategy"].as_str(),Some("npm"|"composer"|"docker-base"))
@@ -1241,12 +1461,41 @@ async fn postgres_dashboard(
                     } else {None};
                     let operation=match status {
                         "approved"=>Some("stage"),
-                        "monitoring"=>Some("observe"),
+                        "monitoring" if detail["rollout"]["staged_authorized"] != true=>Some("observe"),
                         "deployed"|"rolling_back" if admin && rollback.is_some()=>Some("rollback"),
                         _=>None,
                     };
                     if let Some(operation)=operation {
                         detail["docker_deployment"]=json!({"operation":operation,"action":format!("/remediations/{id}/docker-deployment/{operation}")});
+                        let kind = match operation {
+                            "rollback" => crate::deployment::placed_rollback::KIND,
+                            "stage" => crate::deployment::placed_staging::KIND,
+                            _ => crate::deployment::placed_observation::KIND,
+                        };
+                        detail["docker_deployment"]["placement"]=crate::deployment::placed_observation::dashboard(
+                            &crate::database::read::Connection::borrowed_postgres(db),id,kind,
+                        ).map_err(failed)?;
+                        if !docker_access::filter_placement(
+                            &crate::database::read::Connection::borrowed_postgres(db), &principal, id,
+                            &mut detail["docker_deployment"]["placement"],
+                        ).map_err(failed)? {
+                            detail["docker_deployment"] = Value::Null;
+                        }
+                        let placement_status = &detail["docker_deployment"]["placement"]["status"];
+                        let can_cancel = admin && placement_status["cancelable"] == true;
+                        let cancellation_audit = admin.then(|| crate::deployment::placed_observation::cancellation_audit_url(placement_status)).flatten();
+                        if placement_status["pending"] == true
+                            || (placement_status["job"].is_number() && placement_status["error"].is_null())
+                        {
+                            detail["progress"]["active"] = json!(true);
+                        }
+                        if let Some(url) = cancellation_audit {
+                            detail["docker_deployment"]["cancellation_audit"]=json!(url);
+                        }
+                        if can_cancel {
+                            detail["docker_deployment"]["cancel_action"]=json!(format!("/remediations/{id}/docker-deployment/cancel"));
+                            csrf["docker_cancel"]=json!(form_token(&headers,&format!("docker-cancel-{id}")));
+                        }
                         csrf["docker_deployment"]=json!(form_token(&headers,&format!("docker-{operation}-{id}")));
                     }
                     if let Some(rollback)=rollback { detail["docker_rollback"]=rollback; }
@@ -1258,7 +1507,8 @@ async fn postgres_dashboard(
                     csrf["retry_preparation"]=json!(form_token(&headers,&purpose));
                 }
                 if let Some(mut publication)=crate::publication::postgres::panel(db,id,operator,admin).map_err(failed)? {
-                    if ["publish_repositories","merge_repositories"].iter()
+                    let can_stop_confirmation = operator && publication["scheduled_merge"]["status"] == "confirming";
+                    if can_stop_confirmation || ["publish_repositories","merge_repositories"].iter()
                         .any(|key|publication[*key].as_array().is_some_and(|rows|!rows.is_empty())) {
                         detail["actions"]["pull_request"]=json!(format!("/remediations/{id}/pull-request"));
                         csrf["pull_request"]=json!(form_token(&headers,&format!("pull-request-{id}")));
@@ -1281,8 +1531,14 @@ async fn postgres_dashboard(
                     detail["urls"]["release_tracking_token"]=json!(format!("/api/remediations/{id}/tracking-token"));
                     detail["release"]["can_pause"]=json!(admin);
                     csrf["release_tracking"]=json!(form_token(&headers,&format!("release-tracking-{id}")));
+                    if admin {
+                        detail["vault_destinations"] = json!(crate::secrets::write_destinations(&ReadConnection::borrowed_postgres(db)).map_err(failed)?);
+                        csrf["native-vault-store"] = json!(form_token(&headers,crate::secrets::STORE_PURPOSE));
+                        csrf["manager-test"] = json!(form_token(&headers,reference_check::PURPOSE));
+                    }
                 }
-                if detail["rollout"].is_object() && detail["rollout"]["verified"] != true {
+                crate::server::attach_staged_target_action(&mut detail, &mut csrf, &headers, id);
+                if detail["change"]["strategy"] == "iac-image" && detail["rollout"].is_object() && detail["rollout"]["verified"] != true {
                     let clusters = crate::kubernetes::postgres::connections(db,id).map_err(failed)?;
                     detail["rollout"]["native_connections"] = json!(true);
                     if admin {
@@ -1295,8 +1551,9 @@ async fn postgres_dashboard(
                     }
                     detail["rollout"]["clusters"]=json!(clusters);
                 }
+                crate::server::stamp_remediation_progress(&mut detail);
                 if api {
-                    return Ok(Json(json!({"data":detail,"csrf":csrf})).into_response());
+                    return Ok(crate::server::remediation_progress_response(detail, csrf, &query));
                 }
                 ("change",detail)
             }
@@ -1319,18 +1576,26 @@ async fn postgres_dashboard(
             data["vault_destinations"] = json!(crate::secrets::write_destinations(&ReadConnection::borrowed_postgres(db)).map_err(failed)?);
             csrf["native-vault-store"] = json!(form_token(&headers, crate::secrets::STORE_PURPOSE));
         }
-        Ok(page(&state.template,StatusCode::OK,json!({
-            "view":view,"data":data,"csrf":csrf,
-            "account":{"label":principal.username,"role":principal.role,"logout":principal.logout_token,"profile_available":true},
-            "menu":{"workspace":[{"url":"/","label":"Overview","active":view=="overview"},
+        let mut workspace_links = json!([{"url":"/","label":"Overview","active":view=="overview"},
                 {"url":"/assets","label":"Asset inventory","active":matches!(view,"assets"|"asset")},
                 {"url":"/app/fleet","label":"Fleet","key":"fleet","active":view=="fleet"},
                 {"url":"/binaries","label":"Standalone executables","key":"binaries","active":view=="binaries"},
                 {"url":"/findings","label":"Vulnerabilities","active":matches!(view,"findings"|"finding")},
                 {"url":"/remediations","label":"Remediations","active":matches!(view,"remediations"|"change")},
-                {"url":"/app/queue","label":"Queue","active":view=="queue"}],
+                {"url":"/app/queue","label":"Queue","active":view=="queue"}]);
+        if !admin && principal.can_read_audit() {
+            workspace_links.as_array_mut().expect("workspace links").push(
+                json!({"url":crate::operational_audit::PATH,"label":"Audit history","active":view=="audit-review"}));
+        }
+        Ok(page(&state.template,StatusCode::OK,json!({
+            "view":view,"data":data,"csrf":csrf,
+            "account":{"label":principal.username,"role":principal.role,"logout":principal.logout_token,"profile_available":true},
+            "menu":{"workspace":workspace_links,
                 "settingsActive":view=="settings",
                 "settings":if admin {json!([{"url":"/settings/getting-started","label":"Getting started","key":"getting-started","active":view=="settings-getting-started"},{"url":"/settings/access","label":"Access","key":"access","active":view=="settings-access"},{"url":"/app/users","label":"Users","key":"users","active":view=="users"},{"url":"/settings/connections","label":"Connections","key":"connections","active":view=="settings-local-repositories"},
+                    {"url":crate::operational_audit::PATH,"label":"Audit history","key":"audit","active":view=="settings-audit"},
+                    {"url":crate::monitoring::PATH,"label":"Monitoring","key":"monitoring","active":view=="settings-monitoring"},
+                    {"url":crate::worker_pools::PATH,"label":"Worker pools","key":"worker-pools","active":view=="settings-worker-pools"},
                     {"url":"/settings/release-polling","label":"Release polling","key":"integrations","active":view=="release-polling"},
                     {"url":crate::compatibility::PATH,"label":"Compatibility repair","key":"compatibility","active":view=="settings-compatibility"},
                     {"url":"/settings/policy","label":"Policy and rollout","key":"policy","active":view=="settings-policy"},
@@ -1532,7 +1797,7 @@ async fn postgres_verify_executable(
         if !valid_form_token(&headers,&format!("verify-binary-{id}"),&token) {
             return Ok((StatusCode::FORBIDDEN,Json(json!({"error":"Your verification form expired. Reload and retry.","code":"csrf_expired"}))).into_response());
         }
-        Ok(match workflow::verify_installation(&mut db,&id) {
+        Ok(match workflow::verify_installation(&mut db,&id,&principal.actor()) {
             Ok(Installation::Recorded) => Json(json!({"redirect":format!("/remediations/{id}#binary-installation")})).into_response(),
             Ok(Installation::Held(reason)) => api_error(StatusCode::UNPROCESSABLE_ENTITY,reason),
             Ok(Installation::Missing) => api_error(StatusCode::NOT_FOUND,"Executable remediation not found."),
@@ -1614,29 +1879,193 @@ async fn postgres_vm_package(
 async fn postgres_save_docker_hosts(
     State(state): State<LocalState>,
     headers: HeaderMap,
-    Form(form): Form<crate::docker_inventory::Form>,
+    Form(mut form): Form<crate::docker_inventory::Form>,
 ) -> Response {
     postgres_settings_form(
         state, headers, "settings-docker-hosts", form._token.clone(), crate::docker_inventory::PATH,
-        "Check the Docker context, label, and source repository. Wait for any active discovery before editing.",
-        move |tx| crate::docker_inventory::save(tx, &form).map(drop),
+        "Check the Docker context, label, source repository, and assigned worker. Wait for any active discovery before editing.",
+        move |tx, principal| {
+            form.actor = Some(principal.actor());
+            crate::docker_inventory::save(tx, &form).map(drop)
+        },
     ).await
+}
+
+async fn postgres_stage_linux_archive(
+    State(state): State<LocalState>,
+    RoutePath(id): RoutePath<String>,
+    Query(options): Query<crate::console_changes::inventory::archive_upload::Options>,
+    request: axum::extract::Request,
+) -> Response {
+    crate::console_changes::inventory::archive_upload::stage(request, id, options, move |headers| {
+        let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+            return Err("PostgreSQL store unavailable.".into());
+        };
+        let principal = postgres::principal(db.as_mut(), headers)?;
+        Ok((crate::console_changes::Store::Postgres(db), principal))
+    })
+    .await
 }
 
 async fn postgres_save_linux_hosts(
     State(state): State<LocalState>,
     headers: HeaderMap,
-    Form(form): Form<crate::linux_hosts::Form>,
+    uri: Uri,
+    Form(mut form): Form<crate::linux_hosts::Form>,
 ) -> Response {
-    postgres_settings_form(
+    if crate::maintenance_schedules::action(&form.action)
+        || crate::console_changes::inventory::dnf::action(&form.action)
+        || crate::linux_hosts::archives::dashboard_operation(&form.action)
+        || matches!(
+            form.action.as_str(),
+            crate::linux_hosts::BATCH_PLAN
+                | crate::linux_hosts::BATCH_CONTROL
+                | crate::linux_hosts::BATCH_ROLLBACK
+        )
+    {
+        use crate::server::api_error;
+        return run_auth(headers, move |headers| {
+            let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+                return Err(AuthError("PostgreSQL store unavailable.".into()));
+            };
+            let Some(principal) = postgres::principal(db.as_mut(), &headers)? else {
+                return Ok(Redirect::to("/login").into_response());
+            };
+            if principal.role != "admin"
+                || !valid_form_token(&headers, "settings-linux-hosts", &form._token)
+            {
+                return Ok(StatusCode::FORBIDDEN.into_response());
+            }
+            if crate::maintenance_schedules::action(&form.action) {
+                return Ok(crate::maintenance_schedules::dashboard(
+                    crate::console_changes::Store::Postgres(db),
+                    &form,
+                    &principal.actor(),
+                    &headers,
+                ));
+            }
+            if crate::console_changes::inventory::dnf::action(&form.action) {
+                return Ok(crate::console_changes::inventory::dnf::dashboard(
+                    crate::console_changes::Store::Postgres(db),
+                    &form,
+                    &principal.actor(),
+                ));
+            }
+            if crate::linux_hosts::archives::dashboard_operation(&form.action) {
+                return Ok(crate::console_changes::inventory::archive_dashboard_action(
+                    crate::console_changes::Store::Postgres(db),
+                    &form,
+                    &principal.actor(),
+                    &headers,
+                ));
+            }
+            let batch = match crate::vm_packages::batch_action_postgres(
+                db.as_mut(),
+                &form,
+                &principal.actor(),
+            ) {
+                Ok(batch) => batch,
+                Err(error) => {
+                    return Ok(api_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &error.to_string(),
+                    ));
+                }
+            };
+            let destination = format!("/settings/linux-hosts?batch={batch}");
+            Ok(
+                if headers
+                    .get(axum::http::header::ACCEPT)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|accept| accept.contains("application/json"))
+                {
+                    axum::Json(json!({"redirect":destination})).into_response()
+                } else {
+                    Redirect::to(&destination).into_response()
+                },
+            )
+        })
+        .await;
+    }
+    if form.prepare_group_request().is_err() {
+        return crate::server::api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Group request unavailable.",
+        );
+    }
+    postgres_settings_form_with_destination(
         state,
         headers,
         "settings-linux-hosts",
         form._token.clone(),
-        "/settings/linux-hosts",
-        "Check the SSH destination, port, managed credential reference and scan interval.",
-        move |tx| crate::linux_hosts::save(tx, &form).map(drop),
+        if crate::linux_hosts::archives::action(&form.action) {
+            crate::linux_hosts::archives::REVIEW_ERROR
+        } else if form.action == crate::linux_hosts::EDIT_GROUPS {
+            crate::linux_hosts::EDIT_GROUPS_ERROR
+        } else if let Some(message) = crate::linux_hosts::group_selection_error(&form.action) {
+            message
+        } else {
+            "Check the SSH destination, port, managed credential reference and scan interval."
+        },
+        move |tx, principal| {
+            form.actor = Some(principal.actor());
+            let saved = crate::linux_hosts::save(tx, &form)?;
+            Ok(form.destination(uri.query().unwrap_or_default(), &saved))
+        },
     )
+    .await
+}
+
+async fn postgres_ansible_inventory_status(
+    State(state): State<LocalState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Response {
+    use crate::{ansible_inventory::placed, database::read::Connection as Read, server::api_error};
+    run_auth(headers, move |headers| {
+        let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+            return Err(AuthError("PostgreSQL store unavailable.".into()));
+        };
+        let Some(principal) = postgres::principal(db.as_mut(), &headers)? else {
+            return Ok(api_error(StatusCode::UNAUTHORIZED, "Sign in to continue."));
+        };
+        if principal.role != "admin" {
+            return Ok(api_error(
+                StatusCode::FORBIDDEN,
+                "Administrator access required.",
+            ));
+        }
+        Ok(
+            match placed::status(
+                &Read::borrowed_postgres(db.as_mut()),
+                &id,
+                &principal.actor(),
+            )
+            .map_err(|error| AuthError(error.to_string()))?
+            {
+                Some(result) => Json(result).into_response(),
+                None => api_error(
+                    StatusCode::NOT_FOUND,
+                    "This inventory request is unavailable. Preview the inventory again.",
+                ),
+            },
+        )
+    })
+    .await
+}
+
+async fn postgres_import_offline_inventory(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
+    crate::linux_hosts::offline::upload(headers, multipart, move |headers| {
+        let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+            return Err("PostgreSQL store unavailable.".into());
+        };
+        let principal = postgres::principal(db.as_mut(), headers)?;
+        Ok((crate::console_changes::Store::Postgres(db), principal))
+    })
     .await
 }
 
@@ -1664,12 +2093,28 @@ async fn postgres_import_ansible_inventory(
         if !valid_form_token(&headers, "settings-ansible-inventory", token) {
             return Ok((StatusCode::FORBIDDEN,Json(json!({"error":"Your settings session expired. Reload the page and try again.","code":"csrf_expired"}))).into_response());
         }
-        let inventory = match ansible_inventory::Inventory::read(&upload) {
+        if let Some(queued) = ansible_inventory::placed::enqueue_postgres(db.as_mut(), &upload, &principal.actor()).map_err(|error| AuthError(error.to_string()))? {
+            return Ok(match queued {
+                Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
+                Err(error) => api_error(StatusCode::UNPROCESSABLE_ENTITY, error),
+            });
+        }
+        let preview = upload.preview;
+        let inventory = match ansible_inventory::Inventory::from_postgres(upload, db.as_mut()) {
             Ok(inventory) => inventory,
             Err(message) => return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,message)),
         };
-        match inventory.save(db.as_mut()) {
+        let result = if preview {
+            inventory.preview(&crate::database::read::Connection::borrowed_postgres(db.as_mut()))
+        } else {
+            inventory.save(db.as_mut(), &principal.actor())
+        };
+        match result {
             Ok(counts) => Ok(Json(counts).into_response()),
+            Err(error) if error.is::<ansible_inventory::PreviewChanged>() =>
+                Ok(api_error(StatusCode::CONFLICT,ansible_inventory::PREVIEW_CHANGED)),
+            Err(error) if error.is::<ansible_inventory::GroupLimit>() =>
+                Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,&error.to_string())),
             Err(_) => Ok(api_error(StatusCode::SERVICE_UNAVAILABLE,"Could not save the inventory. Try again.")),
         }
     }).await
@@ -1710,7 +2155,32 @@ async fn postgres_kube_lookup(
         if principal.role!="admin" || !valid {
             return Ok(api_error(StatusCode::FORBIDDEN,"Administrator access and a current form token are required."));
         }
-        let Ok(id)=crate::kubernetes::discovery::check::enqueue_lookup(&mut tx,&action,&form,&principal.actor()) else {
+        use crate::kubernetes::discovery::check;
+        if form.worker_pool.is_some() {
+            crate::worker_pools::lock_catalog(&mut tx).map_err(|error| AuthError(error.to_string()))?;
+            let record = match check::pool_repository_record(
+                &crate::database::read::Connection::borrowed_generic(&mut tx), &form, &action, &principal.actor(),
+            ) {
+                Ok(record) => record,
+                Err(error) => return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string())),
+            };
+            let id = check::enqueue_record(&mut tx, record, crate::worker::now())
+                .map_err(|error| AuthError(error.to_string()))?;
+            tx.commit()?;
+            return Ok(check::pending_response(&id, &json!("queued")));
+        }
+        if let Some(id) = form.worker_installation.as_deref()
+            && (!matches!(action.as_str(), "repository" | "contexts" | "namespaces") || !crate::queue::installations(&crate::database::read::Connection::borrowed_generic(&mut tx)).map_err(|error| AuthError(error.to_string()))?.iter().any(|entry| entry["id"] == id))
+        {
+            return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, "Choose a recently recorded worker installation."));
+        }
+        let result = if action == "repository" && form.connection.is_some() {
+            let selection = form.saved_repository_selection(&crate::database::read::Connection::borrowed_generic(&mut tx));
+            selection.and_then(|selection| check::enqueue_selection(&mut tx, &action, selection, &principal.actor(), form.connection.as_deref(), form.worker_installation.as_deref()))
+        } else {
+            check::enqueue_lookup(&mut tx, &action, &form, &principal.actor())
+        };
+        let Ok(id) = result else {
             let message=if action=="repository" {"Enter a valid repository, committed directory and managed credential for HTTPS access."}
                 else {"Choose valid kubeconfig settings and a context when listing namespaces."};
             return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,message));
@@ -1753,6 +2223,8 @@ async fn postgres_kube_lookup_status(
 struct ClusterCheckForm {
     id: String,
     _token: String,
+    #[serde(default)]
+    return_to_setup: String,
 }
 
 async fn postgres_check_cluster(
@@ -1775,25 +2247,44 @@ async fn postgres_check_cluster(
             return Ok((StatusCode::UNPROCESSABLE_ENTITY,"Choose a saved Kubernetes connection with a valid context and namespace selection.").into_response());
         };
         tx.commit()?;
-        Ok(Redirect::to(&format!("/app/queue?check_id={check}#connection-checks/{check}")).into_response())
+        let destination = if form.return_to_setup == "1" && crate::onboarding::allowed_id(&form.id) {
+            crate::onboarding::connection_url(&form.id)
+        } else {
+            format!("/app/queue?check_id={check}#connection-checks/{check}")
+        };
+        Ok(Redirect::to(&destination).into_response())
     }).await
 }
 
 async fn postgres_save_cluster(
     State(state): State<LocalState>,
     headers: HeaderMap,
-    Form(form): Form<crate::cluster_settings::Form>,
+    Form(form): Form<crate::cluster_settings::SaveForm>,
 ) -> Response {
-    let token = form._token.clone();
-    postgres_settings_form(
-        state,
-        headers,
-        "settings-cluster-worker",
-        token,
-        "/app/clusters",
-        "The connection could not be saved. Check its context and namespace selection.",
-        move |tx| crate::cluster_settings::save_postgres(tx, &form).map(drop),
-    )
+    run_auth(headers, move |headers| {
+        let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+            return Err(AuthError("PostgreSQL store unavailable.".into()));
+        };
+        let mut tx = db.transaction()?;
+        let Some(principal) = postgres::principal(&mut tx, &headers)? else {
+            return Ok(Redirect::to("/login").into_response());
+        };
+        if principal.role != "admin"
+            || !valid_form_token(&headers, "settings-cluster-worker", &form.connection._token)
+        {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        }
+        let id = match crate::cluster_settings::save_postgres_as(&mut tx, &form.connection, &principal.username) {
+            Ok(id) => id,
+            Err(error) => return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error.downcast_ref::<crate::cluster_settings::PlacementError>().map_or("The connection could not be saved. Check its context and namespace selection.", |error| error.0),
+            )
+                .into_response()),
+        };
+        tx.commit()?;
+        Ok(Redirect::to(&form.destination(&id)).into_response())
+    })
     .await
 }
 
@@ -1834,11 +2325,40 @@ async fn postgres_pull_request(
             ));
         }
         let outcome = match field("operation") {
-            "publish" => {
-                publication::publish(&mut db, &id, field("connection"), field("base")).map(drop)
+            "publish" => publication::publish(
+                &mut db,
+                &id,
+                field("connection"),
+                field("base"),
+                &principal.actor(),
+            )
+            .map(drop),
+            "queue_merge" => crate::publication::scheduled::queue_postgres(
+                &mut db,
+                &id,
+                field("connection"),
+                &principal.actor(),
+            ),
+            "resume_confirmation" => crate::publication::scheduled::resume_confirmation_postgres(
+                &mut db,
+                &id,
+                field("connection"),
+                &principal.actor(),
+            ),
+            "stop_confirmation" => crate::publication::scheduled::stop_confirmation_postgres(
+                &mut db,
+                &id,
+                &principal.actor(),
+            ),
+            "cancel_merge" => {
+                crate::publication::scheduled::cancel_postgres(&mut db, &id, &principal.actor())
             }
-            "merge" => publication::merge(&mut db, &id, field("connection"), false),
-            "check_merge" => publication::merge(&mut db, &id, field("connection"), true),
+            "merge" => {
+                publication::merge(&mut db, &id, field("connection"), false, &principal.actor())
+            }
+            "check_merge" => {
+                publication::merge(&mut db, &id, field("connection"), true, &principal.actor())
+            }
             _ => {
                 return Ok(api_error(
                     StatusCode::BAD_REQUEST,
@@ -1902,7 +2422,7 @@ async fn postgres_release_tracking(
             let Ok(form)=tracking_save_form(&id,fields) else {
                 return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,"Supply the tracker settings and their current settings version."));
             };
-            return Ok(match crate::release_settings::save_postgres(&mut tx,&form) {
+            return Ok(match crate::release_settings::save_postgres(&mut tx,&form,&principal.actor()) {
                 Ok(_) => { tx.commit()?; tracking_saved() },
                 Err(error) => tracking_save_error(error.as_ref()),
             });
@@ -1912,7 +2432,7 @@ async fn postgres_release_tracking(
             "pause"=>(0,"Release polling paused."),
             _=>return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,"Choose a supported polling action.")),
         };
-        match crate::release_poll::postgres::set_schedule(&mut tx,&id,at) {
+        match crate::release_poll::postgres::set_schedule(&mut tx,&id,at,&principal.actor()) {
             Ok(true)=>{
                 tx.commit()?;
                 Ok(Json(json!({"message":message})).into_response())
@@ -1934,23 +2454,47 @@ async fn postgres_save_repository_link(
             return Err(AuthError("PostgreSQL store unavailable.".into()));
         };
         let mut tx = db.transaction()?;
-        if let Some(response) =
-            postgres_admin_form(&mut tx, &headers, "settings-link", &form._token)?
-        {
-            return Ok(response);
-        }
+        let principal =
+            match postgres_admin_principal(&mut tx, &headers, "settings-link", &form._token)? {
+                Ok(principal) => principal,
+                Err(response) => return Ok(response),
+            };
         if !asset_id(&form.asset) || !asset_id(&form.repository) {
             return Ok(api_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Choose valid inventory asset IDs.",
             ));
         }
-        let destination = crate::repository_links::save_postgres(&mut tx, &form)
-            .map_err(|_| AuthError("The repository link could not be saved.".into()))?;
+        let destination = if form.action == "remove" {
+            crate::repository_links::remove_postgres(&mut tx, &form, &principal.actor())
+        } else {
+            crate::repository_links::save_postgres(&mut tx, &form, &principal.actor())
+        };
+        let destination = match destination {
+            Err(error) if error.is::<crate::repository_links::ProvisioningScanChanged>() => {
+                return Ok(Redirect::to(
+                    &crate::repository_links::provisioning_review_destination(&form),
+                )
+                .into_response());
+            }
+            Err(error) if error.is::<crate::repository_links::InvalidProvisioningFile>() => {
+                return Ok(api_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &error.to_string(),
+                ));
+            }
+            other => {
+                other.map_err(|_| AuthError("The repository link could not be saved.".into()))?
+            }
+        };
         let Some(destination) = destination else {
             return Ok(api_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "Choose an eligible asset and a registered source repository.",
+                if form.action == "remove" {
+                    "Only operator-created repository links can be removed here."
+                } else {
+                    "Choose an eligible asset and a registered source repository."
+                },
             ));
         };
         tx.commit()?;
@@ -1987,7 +2531,7 @@ async fn postgres_onboarding_action(
             &uri,
             &headers,
             &form,
-            principal.role == "admin",
+            &principal,
         ))
     })
     .await
@@ -2019,12 +2563,17 @@ async fn postgres_scan_retry(
         }
         let queued = if connection {
             form.operation == "scan"
-                && crate::postgres_worker::retry_scan(&mut tx, &form.id, now())
+                && crate::postgres_worker::retry_scan(&mut tx, &form.id, now(), &principal.actor())
                     .map_err(|_| AuthError("Could not queue the scan.".into()))?
         } else {
             crate::server::asset_id(&form.id)
-                && crate::asset_schedules::postgres::retry(&mut tx, &form.id, now())
-                    .map_err(|_| AuthError("Could not queue the scan.".into()))?
+                && crate::asset_schedules::postgres::retry(
+                    &mut tx,
+                    &form.id,
+                    now(),
+                    &principal.actor(),
+                )
+                .map_err(|_| AuthError("Could not queue the scan.".into()))?
         };
         if !queued {
             return Ok(api_error(
@@ -2050,10 +2599,37 @@ async fn postgres_asset_schedule(
     headers: HeaderMap,
     Form(form): Form<crate::asset_schedules::Form>,
 ) -> Response {
+    if form.action == "dispatch" {
+        return run_auth(headers, move |headers| {
+            let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+                return Err(AuthError("PostgreSQL store unavailable.".into()));
+            };
+            let mut tx = db.transaction()?;
+            let principal = match postgres_admin_principal(
+                &mut tx,
+                &headers,
+                "settings-asset-schedule",
+                &form._token,
+            )? {
+                Ok(principal) => principal,
+                Err(response) => return Ok(response),
+            };
+            let count = crate::asset_schedules::postgres::enqueue_due_in(
+                &mut tx,
+                now(),
+                20,
+                &principal.actor(),
+            )
+            .map_err(|_| AuthError("Due scans could not be queued.".into()))?;
+            tx.commit()?;
+            Ok(crate::server::scan_dispatch_response(count))
+        })
+        .await;
+    }
     postgres_settings_form(state,headers,"settings-asset-schedule",form._token.clone(),"/settings/scanning#saved-scan-schedules",
         "Choose an image or repository and an interval between 5 minutes and 30 days. Active scans must finish before editing.",
-        move |tx|{
-            if !crate::server::asset_id(&form.asset) || !crate::asset_schedules::postgres::save(tx,&form)? {
+        move |tx, principal|{
+            if !crate::server::asset_id(&form.asset) || !crate::asset_schedules::postgres::save(tx,&form,&principal.actor())? {
                 return Err("The schedule could not be updated.".into());
             }
             Ok(())
@@ -2068,7 +2644,7 @@ async fn postgres_cloud_discovery(
     postgres_settings_form(
         state,headers,"settings-cloud-discovery",form._token.clone(),"/settings/delivery-discovery#cloud-discovery",
         "Enter a valid AWS account and region, Azure subscription, or Google Cloud project, and select a credential source.",
-        move |tx| crate::delivery_discovery::cloud::save(tx,&form),
+        move |tx, principal| crate::delivery_discovery::cloud::save(tx,&form,&principal.actor()),
     ).await
 }
 
@@ -2078,9 +2654,9 @@ async fn postgres_delivery_adoption(
     Form(form): Form<crate::delivery_discovery::adoption::Form>,
 ) -> Response {
     postgres_settings_form(
-        state,headers,"settings-delivery-adoption",form._token.clone(),"/settings/delivery-discovery",
+        state,headers,"settings-delivery-adoption",form._token.clone(),form.destination(),
         "Choose a current observation and valid connection settings. Check the managed credential and whether the cluster is busy.",
-        move |tx| crate::delivery_discovery::adoption::save(tx,&form),
+        move |tx, principal| crate::delivery_discovery::adoption::save(tx,&form,&principal.actor()),
     ).await
 }
 
@@ -2099,15 +2675,29 @@ async fn postgres_registry_cleanup(
             let Some(principal) = postgres::principal(&mut tx, &headers)? else {
                 return Ok(Redirect::to("/login").into_response());
             };
-            if principal.role != "admin" || !valid_form_token(&headers, "settings-registry-cleanup", &form._token) {
+            if principal.role != "admin"
+                || !valid_form_token(&headers, "settings-registry-cleanup", &form._token)
+            {
                 return Ok(StatusCode::FORBIDDEN.into_response());
             }
-            let Ok(id) = crate::registry_cleanup::mutate(&mut tx, &action, &form, &principal.username) else {
-                return Ok((StatusCode::UNPROCESSABLE_ENTITY, "The cleanup request could not be updated. Check its current state, registry settings, and runtime observations.").into_response());
-            };
+            let id =
+                match crate::registry_cleanup::mutate(&mut tx, &action, &form, &principal.username)
+                {
+                    Ok(id) => id,
+                    Err(error) => {
+                        return Ok(crate::server::api_error(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            crate::registry_cleanup::request_error(&error),
+                        ));
+                    }
+                };
             tx.commit()?;
-            Ok(Redirect::to(&format!("/settings/registry-cleanup?request={id}#cleanup-request")).into_response())
-        }).await;
+            Ok(Redirect::to(&format!(
+                "/settings/registry-cleanup?request={id}#cleanup-request"
+            ))
+            .into_response())
+        })
+        .await;
     }
     let remove = match action.as_str() {
         "configure" => false,
@@ -2121,7 +2711,7 @@ async fn postgres_registry_cleanup(
         form._token.clone(),
         "/settings/registry-cleanup#cleanup-credentials",
         "Enter a registry host, supported API, and managed cleanup credential.",
-        move |tx| crate::registry_cleanup::configure(tx, &form, remove),
+        move |tx, actor| crate::registry_cleanup::configure(tx, &form, remove, &actor.actor()),
     )
     .await
 }
@@ -2131,26 +2721,69 @@ async fn postgres_registry_credential(
     headers: HeaderMap,
     Form(form): Form<crate::registry_settings::CredentialForm>,
 ) -> Response {
-    postgres_settings_form(
-        state,
-        headers,
-        "settings-registry-credential",
-        form._token.clone(),
-        "/settings/registry-images",
-        "Enter a TLS registry host and a managed credential reference.",
-        move |tx| crate::registry_settings::save_credential(tx, &form),
-    )
+    run_auth(headers, move |headers| {
+        let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+            return Err(AuthError("PostgreSQL store unavailable.".into()));
+        };
+        let mut tx = db.transaction()?;
+        let principal = match postgres_admin_principal(
+            &mut tx,
+            &headers,
+            "settings-registry-credential",
+            &form._token,
+        )? {
+            Ok(principal) => principal,
+            Err(response) => return Ok(response),
+        };
+        if crate::registry_settings::save_credential(&mut tx, &form, &principal.actor()).is_err() {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Enter a TLS registry host and a managed credential reference.",
+            )
+                .into_response());
+        }
+        tx.commit()?;
+        Ok(Redirect::to("/settings/registry-images#registry-host-credentials").into_response())
+    })
     .await
 }
 
 async fn postgres_registry_settings(
     State(state): State<LocalState>,
     headers: HeaderMap,
-    Form(form): Form<crate::registry_settings::Form>,
+    Form(form): Form<crate::registry_settings::SaveForm>,
 ) -> Response {
-    postgres_settings_form(state,headers,"settings-registry-image",form._token.clone(),"/settings/registry-images",
-        "The registry image could not be saved. Check its reference, platform and managed credential.",
-        move |tx|crate::registry_settings::save_postgres(tx,&form).map(drop)).await
+    run_auth(headers, move |headers| {
+        let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+            return Err(AuthError("PostgreSQL store unavailable.".into()));
+        };
+        let mut tx = db.transaction()?;
+        let Some(principal) = postgres::principal(&mut tx, &headers)? else {
+            return Ok(Redirect::to("/login").into_response());
+        };
+        if principal.role != "admin"
+            || !valid_form_token(&headers, "settings-registry-image", &form.image._token)
+        {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        }
+        let id = match crate::registry_settings::save_postgres_as(
+            &mut tx,
+            &form.image,
+            &principal.actor(),
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                return Ok((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    crate::registry_settings::save_error(&error),
+                )
+                    .into_response());
+            }
+        };
+        tx.commit()?;
+        Ok(form.response(&id, &headers))
+    })
+    .await
 }
 
 async fn postgres_release_settings(
@@ -2160,7 +2793,7 @@ async fn postgres_release_settings(
 ) -> Response {
     postgres_settings_form(state,headers,"settings-release-polling",form._token.clone(),"/settings/release-polling",
         "The polling settings could not be saved. Check the credentials and Jenkins job, or wait for the in-progress check.",
-        move |tx|crate::release_settings::save_postgres(tx,&form).map(drop)).await
+        move |tx, principal|crate::release_settings::save_postgres(tx,&form,&principal.actor()).map(drop)).await
 }
 
 async fn postgres_save_policy(
@@ -2168,8 +2801,8 @@ async fn postgres_save_policy(
     headers: HeaderMap,
     mut form: Multipart,
 ) -> Response {
-    use crate::{server::api_error, settings};
-    let Ok((id, token, strategies, independent)) = settings::policy_fields(&mut form).await else {
+    use crate::{approval, server::api_error, settings};
+    let Ok(form) = settings::policy_fields(&mut form).await else {
         return api_error(StatusCode::BAD_REQUEST, "Invalid form.");
     };
     run_auth(headers, move |headers| {
@@ -2177,16 +2810,40 @@ async fn postgres_save_policy(
             return Err(AuthError("PostgreSQL store unavailable.".into()));
         };
         let mut tx = db.transaction()?;
-        if let Some(response) = postgres_admin_form(&mut tx, &headers, settings::POLICY, &token)? {
-            return Ok(response);
-        }
-        let Some(data) = settings::policy_data(&strategies, independent) else {
+        let principal =
+            match postgres_admin_principal(&mut tx, &headers, settings::POLICY, &form.token)? {
+                Ok(principal) => principal,
+                Err(response) => return Ok(response),
+            };
+        let Some(data) = settings::policy_data(
+            &form.strategies,
+            form.independent,
+            form.require_plan_authorization,
+        ) else {
             return Ok(api_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Choose a supported strategy.",
             ));
         };
-        if !settings::store_policy_postgres(&mut tx, &id, &data)? {
+        let id = form.repository;
+        if let Some(expected) = &form.version {
+            // Serialize the comparison with every policy writer, including first-time saves.
+            tx.query_opt(
+                "SELECT id FROM assets WHERE id=$1 AND kind='repository' FOR UPDATE",
+                &[&id],
+            )?;
+            let current = tx.query_opt(&format!("{}$1", settings::CURRENT_POLICY), &[&id])?;
+            let (raw, revision): (Option<String>, Option<i64>) = current
+                .map(|row| (row.get(0), row.get(1)))
+                .unwrap_or_default();
+            if *expected != approval::policy_version(raw.as_deref(), revision) {
+                return Ok(api_error(
+                    StatusCode::CONFLICT,
+                    settings::POLICY_EDIT_CONFLICT,
+                ));
+            }
+        }
+        if !settings::store_policy_postgres(&mut tx, &id, &data, Some(&principal.actor()))? {
             return Ok(api_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Choose a registered repository.",
@@ -2251,33 +2908,72 @@ async fn postgres_rollout_action(
         } else {
             "settings-rollout"
         };
-        if let Some(response) =
-            postgres_admin_form(db.as_mut(), &headers, purpose, field("_token"))?
-        {
-            return Ok(response);
-        }
-        let outcome = if cancel {
-            schedules::cancel(&mut db, field("change"))
-        } else {
-            let Some(at) = schedules::parse_timestamp(&mut db, field("not_before"))
-                .map_err(|_| AuthError("Invalid rollout time.".into()))?
-            else {
-                return Ok(api_error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "Choose an earliest time with an explicit UTC offset.",
-                ));
+        let principal =
+            match postgres_admin_principal(db.as_mut(), &headers, purpose, field("_token"))? {
+                Ok(principal) => principal,
+                Err(response) => return Ok(response),
             };
-            schedules::add(
-                &mut db,
-                field("change"),
-                field("previous"),
-                field("replacement"),
-                at,
-                Some(field("canary")),
-            )
+        let actor = principal.actor();
+        let outcome = if cancel {
+            schedules::cancel_as(&mut db, field("change"), &actor)
+        } else {
+            let (at, window) = match crate::rollout_schedule::saved_window(
+                &crate::database::read::Connection::borrowed_postgres(&mut db),
+                field("window_template"),
+                field("schedule_revision"),
+                field("not_before"),
+            ) {
+                Ok(Some(selected)) => selected,
+                Ok(None) => {
+                    let Some(at) = schedules::parse_timestamp(&mut db, field("not_before"))
+                        .map_err(|_| AuthError("Invalid rollout time.".into()))?
+                    else {
+                        return Ok(api_error(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "Choose an earliest time with an explicit UTC offset.",
+                        ));
+                    };
+                    (at, Value::Null)
+                }
+                Err(error) => {
+                    return Ok(api_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &error.to_string(),
+                    ));
+                }
+            };
+            if !field("docker_connection").is_empty() {
+                crate::rollout_schedule::placed::enqueue_postgres(
+                    &mut db,
+                    &crate::rollout_schedule::placed::Request {
+                        change_id: field("change").to_owned(),
+                        connection_id: field("docker_connection").to_owned(),
+                        containers: [
+                            field("previous").to_owned(),
+                            field("replacement").to_owned(),
+                        ],
+                        not_before: at,
+                        canary: Some(field("canary"))
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
+                        window,
+                        requested_by: actor.clone(),
+                    },
+                )
+            } else {
+                schedules::add_with_window(
+                    &mut db,
+                    field("change"),
+                    [field("previous"), field("replacement")],
+                    at,
+                    Some(field("canary")),
+                    window,
+                    &actor,
+                )
+            }
         };
         Ok(match outcome {
-            Ok(Mutation::Scheduled) => {
+            Ok(Mutation::Scheduled | Mutation::TargetCheckQueued { .. }) => {
                 Json(json!({"redirect":"/settings/policy#rollout-schedules"})).into_response()
             }
             Ok(Mutation::Canceled) => {
@@ -2299,23 +2995,32 @@ fn postgres_admin_form(
     purpose: &str,
     token: &str,
 ) -> Result<Option<Response>, AuthError> {
+    Ok(postgres_admin_principal(db, headers, purpose, token)?.err())
+}
+
+fn postgres_admin_principal(
+    db: &mut impl ::postgres::GenericClient,
+    headers: &HeaderMap,
+    purpose: &str,
+    token: &str,
+) -> Result<Result<Principal, Response>, AuthError> {
     use crate::server::api_error;
     let Some(principal) = postgres::principal(db, headers)? else {
-        return Ok(Some(api_error(
+        return Ok(Err(api_error(
             StatusCode::UNAUTHORIZED,
             "Sign in required.",
         )));
     };
     if principal.role != "admin" {
-        return Ok(Some(api_error(
+        return Ok(Err(api_error(
             StatusCode::FORBIDDEN,
             "Administrator access required.",
         )));
     }
     if !valid_form_token(headers, purpose, token) {
-        return Ok(Some((StatusCode::FORBIDDEN,Json(json!({"error":"Your settings session expired. Reload the page and try again.","code":"csrf_expired"}))).into_response()));
+        return Ok(Err((StatusCode::FORBIDDEN,Json(json!({"error":"Your settings session expired. Reload the page and try again.","code":"csrf_expired"}))).into_response()));
     }
-    Ok(None)
+    Ok(Ok(principal))
 }
 
 async fn postgres_docker_deployment(
@@ -2328,10 +3033,15 @@ async fn postgres_docker_deployment(
         deployment::{self, Outcome, StageOutcome},
         server::{api_error, change_id, docker_fields},
     };
-    if !change_id(&id) || !matches!(operation.as_str(), "stage" | "observe" | "rollback") {
+    if !change_id(&id)
+        || !matches!(
+            operation.as_str(),
+            "stage" | "observe" | "rollback" | "cancel"
+        )
+    {
         return api_error(StatusCode::NOT_FOUND, "Deployment action not found.");
     }
-    let Ok((token, resource)) = docker_fields(&mut form).await else {
+    let Ok((token, resource, connection)) = docker_fields(&mut form).await else {
         return api_error(StatusCode::BAD_REQUEST, "Invalid form.");
     };
     run_auth(headers, move |headers| {
@@ -2344,14 +3054,51 @@ async fn postgres_docker_deployment(
         if !matches!(principal.role.as_str(),"admin"|"operator") {
             return Ok(api_error(StatusCode::FORBIDDEN,"Operator access required."));
         }
-        if operation=="rollback" && principal.role!="admin" {
+        if matches!(operation.as_str(),"rollback"|"cancel") && principal.role!="admin" {
             return Ok(api_error(StatusCode::FORBIDDEN,"Administrator access required."));
         }
         if !valid_form_token(&headers,&format!("docker-{operation}-{id}"),&token) {
             return Ok(api_error(StatusCode::FORBIDDEN,"Your remediation form expired. Reload the page and try again."));
         }
+        if operation=="cancel" {
+            let Ok(job)=resource.parse::<i64>() else {
+                return Ok(api_error(StatusCode::BAD_REQUEST,"Choose the queued Docker request to cancel."));
+            };
+            return Ok(if deployment::placed_observation::cancel_postgres(&mut db,&id,job,&principal.actor())
+                .map_err(|error| AuthError(error.to_string()))? {
+                Json(json!({"redirect":format!("/remediations/{id}#docker-deployment")})).into_response()
+            } else {
+                api_error(StatusCode::CONFLICT,"The Docker request is no longer waiting to be claimed. Refresh its status.")
+            });
+        }
+        if !docker_access::allowed(
+            &crate::database::read::Connection::borrowed_postgres(db.as_mut()), &principal, &id, &connection,
+        ).map_err(|error| AuthError(error.to_string()))? {
+            return Ok(api_error(StatusCode::FORBIDDEN, "This account cannot deploy to that Docker host for this repository."));
+        }
         let redirect=||Json(json!({"redirect":format!("/remediations/{id}#docker-deployment")})).into_response();
-        let result=if operation=="stage" {
+        let result=if operation=="rollback" && !connection.is_empty() {
+            deployment::placed_rollback::enqueue_postgres(
+                &mut db,&id,&connection,&principal.actor(),
+            ).map(|result|match result {
+                Ok(_) => redirect(),
+                Err(reason) => api_error(StatusCode::UNPROCESSABLE_ENTITY,reason),
+            })
+        } else if operation=="stage" && !connection.is_empty() {
+            deployment::placed_staging::enqueue_postgres(
+                &mut db,&id,&connection,resource.trim(),&docker_access::Request::dashboard(&principal),
+            ).map(|result|match result {
+                Ok(_) => redirect(),
+                Err(reason) => api_error(StatusCode::UNPROCESSABLE_ENTITY,reason),
+            })
+        } else if operation=="observe" && !connection.is_empty() {
+            deployment::placed_observation::enqueue_postgres(
+                &mut db,&id,&connection,resource.trim(),&docker_access::Request::dashboard(&principal),
+            ).map(|result|match result {
+                Ok(_) => redirect(),
+                Err(reason) => api_error(StatusCode::UNPROCESSABLE_ENTITY,reason),
+            })
+        } else if operation=="stage" {
             deployment::postgres::stage(&mut db,&id,resource.trim()).map(|outcome|match outcome {
                 StageOutcome::Missing=>api_error(StatusCode::NOT_FOUND,"Remediation not found."),
                 StageOutcome::Held{reason}=>api_error(StatusCode::UNPROCESSABLE_ENTITY,reason),
@@ -2359,7 +3106,7 @@ async fn postgres_docker_deployment(
             })
         } else if operation=="rollback" {
             use deployment::rollout::ResultState;
-            deployment::rollout::postgres::rollback(&mut db,&id).map(|result|match result {
+            deployment::rollout::postgres::rollback_as(&mut db,&id,&principal.actor()).map(|result|match result {
                 ResultState::Missing=>api_error(StatusCode::NOT_FOUND,"Remediation not found."),
                 ResultState::Held{reason}=>api_error(StatusCode::UNPROCESSABLE_ENTITY,reason),
                 ResultState::RolledBack=>redirect(),
@@ -2382,6 +3129,61 @@ async fn postgres_docker_deployment(
             Err(_)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,"The Docker deployment action is unavailable."),
         })
     }).await
+}
+
+async fn postgres_authorize_staged_kubernetes(
+    State(state): State<LocalState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+    form: Multipart,
+) -> Response {
+    use crate::server::{api_error, change_id, rollout_response, staged_target_fields};
+    if !change_id(&id) {
+        return api_error(StatusCode::NOT_FOUND, "Remediation not found.");
+    }
+    let Some(form) = staged_target_fields(form).await else {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid Kubernetes target.");
+    };
+    run_auth(headers, move |headers| {
+        let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+            return Err(AuthError("PostgreSQL store unavailable.".into()));
+        };
+        let Some(principal) = postgres::principal(db.as_mut(), &headers)? else {
+            return Ok(api_error(StatusCode::UNAUTHORIZED, "Sign in required."));
+        };
+        if !matches!(principal.role.as_str(), "admin" | "operator")
+            || !valid_form_token(
+                &headers,
+                &format!("authorize-kubernetes-{id}"),
+                &form._token,
+            )
+        {
+            return Ok(api_error(
+                StatusCode::FORBIDDEN,
+                "Operator access and a current form token are required.",
+            ));
+        }
+        let actor = principal.actor();
+        let outcome = if form.verifies() {
+            crate::kubernetes::postgres::verify_staged_as(
+                &mut db,
+                &id,
+                &form.connection,
+                form.scope(),
+                &actor,
+            )
+        } else {
+            crate::kubernetes::postgres::authorize_staged(&mut db, &id, &form, &actor)
+        };
+        Ok(match outcome {
+            Ok(outcome) => rollout_response(&id, outcome),
+            Err(_) => api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The Kubernetes rollout action is unavailable.",
+            ),
+        })
+    })
+    .await
 }
 
 async fn postgres_verify_iac(
@@ -2411,7 +3213,7 @@ async fn postgres_verify_iac(
         if !valid_form_token(&headers,&format!("verify-iac-{id}"),&token) {
             return Ok((StatusCode::FORBIDDEN,Json(json!({"error":"Your remediation form expired. Try again.","code":"csrf_expired"}))).into_response());
         }
-        Ok(match crate::kubernetes::postgres::verify(&mut db,&id,&connection) {
+        Ok(match crate::kubernetes::postgres::verify(&mut db,&id,&connection,&principal.username) {
             Ok(outcome) => rollout_response(&id,outcome),
             Err(error) if error.downcast_ref::<::postgres::Error>().and_then(|error| error.code())
                 == Some(&::postgres::error::SqlState::T_R_SERIALIZATION_FAILURE) => {
@@ -2434,7 +3236,7 @@ async fn postgres_save_manager(
         form._token.clone(),
         "/settings/secrets",
         "The secrets manager could not be saved. Check its name, scope, URL and token.",
-        move |tx| crate::secrets::configure_postgres(tx, &form),
+        move |tx, _| crate::secrets::configure_postgres(tx, &form),
     )
     .await
 }
@@ -2446,7 +3248,7 @@ async fn postgres_import_ansible(
 ) -> Response {
     postgres_settings_form(state, headers, "settings-ansible-vault", form._token.clone(), "/settings/secrets",
         "The vault could not be imported. Check the encrypted file, password reference and field mapping.",
-        move |tx| crate::secrets::ansible::import_postgres(tx, &form)).await
+        move |tx, _| crate::secrets::ansible::import_postgres(tx, &form)).await
 }
 
 async fn discover_compatibility_models(
@@ -2487,6 +3289,122 @@ async fn discover_compatibility_models(
         HeaderValue::from_static("private, no-store"),
     );
     response
+}
+
+async fn download_grafana_dashboard(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<crate::read_api::Query>,
+) -> Response {
+    run_auth(headers, move |headers| {
+        let mut db = state.backend.open()?;
+        let Some(principal) = db.principal(&headers)? else {
+            return Ok(StatusCode::UNAUTHORIZED.into_response());
+        };
+        if principal.role != "admin" {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        }
+        if query.get("format").is_some_and(|format| format == "tar") {
+            return crate::monitoring::grafana_provisioning_download()
+                .map_err(|error| AuthError(error.to_string()));
+        }
+        Ok(crate::monitoring::grafana_download())
+    })
+    .await
+}
+
+async fn scrape_metrics(State(state): State<LocalState>, headers: HeaderMap) -> Response {
+    use crate::{database::read::Connection as Read, monitoring};
+    run_auth(headers, move |headers| {
+        let response = match &mut state.backend.open()? {
+            LocalDatabase::Sqlite(db) => monitoring::scrape(&Read::Sqlite(db), &headers),
+            LocalDatabase::Postgres(db) => {
+                monitoring::scrape(&Read::borrowed_postgres(db.as_mut()), &headers)
+            }
+        };
+        Ok(response.unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response()))
+    })
+    .await
+}
+
+async fn save_worker_pools(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    Form(form): Form<crate::worker_pools::Form>,
+) -> Response {
+    use crate::worker_pools;
+    run_auth(headers, move |headers| {
+        let mut db = state.backend.open()?;
+        let Some(principal) = db.principal(&headers)? else {
+            return Ok(Redirect::to("/login").into_response());
+        };
+        if principal.role != "admin"
+            || !valid_form_token(&headers, worker_pools::PURPOSE, &form._token)
+        {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        }
+        let result = match &mut db {
+            LocalDatabase::Sqlite(db) => {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let result = worker_pools::save_sqlite(&tx, &form, &principal.actor())
+                    .map_err(|error| AuthError(error.to_string()))?;
+                tx.commit()?;
+                result
+            }
+            LocalDatabase::Postgres(db) => {
+                let mut tx = db.transaction()?;
+                let result = worker_pools::save_postgres(&mut tx, &form, &principal.actor())
+                    .map_err(|error| AuthError(error.to_string()))?;
+                tx.commit()?;
+                result
+            }
+        };
+        let destination = format!(
+            "{}?result={}",
+            worker_pools::PATH,
+            result.err().unwrap_or_else(|| form.success())
+        );
+        Ok(Redirect::to(&destination).into_response())
+    })
+    .await
+}
+
+async fn save_monitoring(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    Form(form): Form<crate::monitoring::Form>,
+) -> Response {
+    use crate::monitoring;
+    run_auth(headers, move |headers| {
+        let mut db = state.backend.open()?;
+        let Some(principal) = db.principal(&headers)? else {
+            return Ok(Redirect::to("/login").into_response());
+        };
+        if principal.role != "admin"
+            || !valid_form_token(&headers, monitoring::PURPOSE, &form._token)
+        {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        }
+        let Ok(value) = monitoring::replacement(&form) else {
+            return Ok(Redirect::to("/settings/monitoring?result=invalid").into_response());
+        };
+        match &mut db {
+            LocalDatabase::Sqlite(db) => {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                monitoring::save_sqlite(&tx, &value, &principal.actor())
+                    .map_err(|error| AuthError(error.to_string()))?;
+                tx.commit()?;
+            }
+            LocalDatabase::Postgres(db) => {
+                let mut tx = db.transaction()?;
+                monitoring::save_postgres(&mut tx, &value, &principal.actor())
+                    .map_err(|error| AuthError(error.to_string()))?;
+                tx.commit()?;
+            }
+        }
+        Ok(Redirect::to(monitoring::PATH).into_response())
+    })
+    .await
 }
 
 async fn save_compatibility(
@@ -2532,13 +3450,49 @@ async fn postgres_settings_form(
     headers: HeaderMap,
     purpose: &'static str,
     token: String,
-    destination: &'static str,
+    destination: impl Into<String>,
     failure: &'static str,
-    action: impl FnOnce(&mut ::postgres::Transaction<'_>) -> Result<(), crate::secrets::Error>
+    action: impl FnOnce(
+        &mut ::postgres::Transaction<'_>,
+        &Principal,
+    ) -> Result<(), crate::secrets::Error>
+    + Send
+    + 'static,
+) -> Response {
+    let destination = destination.into();
+    postgres_settings_form_with_destination(
+        state,
+        headers,
+        purpose,
+        token,
+        failure,
+        move |tx, principal| {
+            action(tx, principal)?;
+            Ok(destination)
+        },
+    )
+    .await
+}
+
+async fn postgres_settings_form_with_destination(
+    state: LocalState,
+    headers: HeaderMap,
+    purpose: &'static str,
+    token: String,
+    failure: &'static str,
+    action: impl FnOnce(
+        &mut ::postgres::Transaction<'_>,
+        &Principal,
+    ) -> Result<String, crate::secrets::Error>
     + Send
     + 'static,
 ) -> Response {
     run_auth(headers, move |headers| {
+        let json_response = purpose == "settings-linux-hosts"
+            && headers
+                .get(axum::http::header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|accept| accept.contains("application/json"));
         let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
             return Err(AuthError("PostgreSQL store unavailable.".into()));
         };
@@ -2549,11 +3503,27 @@ async fn postgres_settings_form(
         if principal.role != "admin" || !valid_form_token(&headers, purpose, &token) {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
-        if action(&mut tx).is_err() {
-            return Ok((StatusCode::UNPROCESSABLE_ENTITY, failure).into_response());
-        }
+        let destination = match action(&mut tx, &principal) {
+            Ok(destination) => destination,
+            Err(error) => {
+                let failure = if purpose == "settings-linux-hosts" {
+                    crate::linux_hosts::placement_message(error.as_ref()).unwrap_or(failure)
+                } else {
+                    failure
+                };
+                return Ok(if json_response {
+                    crate::server::api_error(StatusCode::UNPROCESSABLE_ENTITY, failure)
+                } else {
+                    (StatusCode::UNPROCESSABLE_ENTITY, failure).into_response()
+                });
+            }
+        };
         tx.commit()?;
-        Ok(Redirect::to(destination).into_response())
+        Ok(if json_response {
+            axum::Json(json!({"redirect":destination})).into_response()
+        } else {
+            Redirect::to(&destination).into_response()
+        })
     })
     .await
 }
@@ -2652,10 +3622,16 @@ async fn postgres_connections(
         {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
-        let result = crate::postgres_worker::save_setting(&mut tx, &form)
+        let result = crate::postgres_worker::save_setting(&mut tx, &form, &principal.actor())
             .map_err(|_| AuthError("The repository connection could not be saved.".into()))?;
         tx.commit()?;
-        Ok(crate::connections::feedback(result.0))
+        if form.action == "scanner" {
+            return Ok(crate::connections::scanner_feedback(
+                result.0,
+                form.from.as_deref(),
+            ));
+        }
+        Ok(crate::connections::repository_save_response(result))
     })
     .await
 }
@@ -2776,7 +3752,7 @@ async fn postgres_queue_verification(
         if !valid_form_token(&headers, &format!("independent-verification-{id}"), &token) {
             return Ok((StatusCode::FORBIDDEN,Json(json!({"error":"Your remediation form expired. Try again.","code":"csrf_expired"}))).into_response());
         }
-        match crate::independent::postgres::enqueue(&mut tx,&id) {
+        match crate::independent::postgres::enqueue(&mut tx,&id,&principal.actor()) {
             Ok(true) => {
                 tx.commit()?;
                 Ok(Json(json!({"redirect":format!("/remediations/{id}#approval")})).into_response())
@@ -2787,6 +3763,47 @@ async fn postgres_queue_verification(
     }).await
 }
 
+async fn postgres_assign_remediation(
+    State(state): State<LocalState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+    form: Multipart,
+) -> Response {
+    use crate::server::{api_error, change_id};
+
+    if !change_id(&id) {
+        return api_error(StatusCode::NOT_FOUND, "Remediation not found.");
+    }
+    let Ok((owner, token)) = crate::assignment::form(form).await else {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid assignment form.");
+    };
+    run_auth(headers, move |headers| {
+        let LocalDatabase::Postgres(mut db) = state.backend.open()? else {
+            return Err(AuthError("PostgreSQL store unavailable.".into()));
+        };
+        let mut tx = db.transaction()?;
+        let actor = match crate::assignment::authorize(
+            &headers,
+            postgres::principal(&mut tx, &headers)?,
+            &id,
+            &token,
+        ) {
+            Ok(actor) => actor,
+            Err(status) => {
+                return Ok(api_error(
+                    status,
+                    "Administrator access and a current form token are required.",
+                ));
+            }
+        };
+        let response = crate::assignment::postgres(&mut tx, &id, &owner, &actor)
+            .map_err(|_| AuthError("The assignment could not be saved.".into()))?;
+        tx.commit()?;
+        Ok(response)
+    })
+    .await
+}
+
 async fn postgres_approve(
     State(state): State<LocalState>,
     RoutePath(id): RoutePath<String>,
@@ -2795,7 +3812,7 @@ async fn postgres_approve(
 ) -> Response {
     use crate::{
         approval,
-        server::{api_error, approval_response, multipart_token},
+        server::{api_error, approval_form, approval_response},
     };
     if id.len() != 24
         || !id
@@ -2804,7 +3821,7 @@ async fn postgres_approve(
     {
         return api_error(StatusCode::NOT_FOUND, "Remediation not found.");
     }
-    let Ok(token) = multipart_token(&mut form).await else {
+    let Ok((token, reviewed_policy)) = approval_form(&mut form).await else {
         return api_error(StatusCode::BAD_REQUEST, "Invalid form.");
     };
     run_auth(headers, move |headers| {
@@ -2819,7 +3836,7 @@ async fn postgres_approve(
         if !valid_form_token(&headers,&format!("approve-{id}"),&token) {
             return Ok((StatusCode::FORBIDDEN,Json(json!({"error":"Your remediation form expired. Try again.","code":"csrf_expired"}))).into_response());
         }
-        let outcome=approval::approve_postgres(tx,&id,&principal.actor());
+        let outcome=approval::approve_postgres(tx,&id,&principal.actor(),reviewed_policy.as_deref());
         match outcome {
             Ok(outcome) => Ok(approval_response(&id,outcome)),
             Err(error) if error.downcast_ref::<::postgres::Error>().and_then(|error| error.code())
@@ -2882,6 +3899,13 @@ fn create_account(
         params![r#"{"initialized":true}"#, BOOTSTRAP],
     )?;
     let session = start_session(&transaction, username, &version)?;
+    account::audit(
+        &transaction,
+        "setup.claimed",
+        json!({
+            "actor":username,"account":username
+        }),
+    )?;
     transaction.commit()?;
     Ok(Ok(session))
 }
@@ -3000,7 +4024,7 @@ fn open(path: &Path) -> Result<Connection, AuthError> {
     Ok(db)
 }
 
-fn valid_username(username: &str) -> bool {
+pub(crate) fn valid_username(username: &str) -> bool {
     (2..=40).contains(&username.len())
         && username.as_bytes()[0].is_ascii_alphanumeric()
         && username
@@ -3225,15 +4249,14 @@ mod tests {
     fn bootstrap_can_only_be_used_once_and_sessions_follow_the_account_version() {
         let mut db = Connection::open_in_memory().unwrap();
         install(&db).unwrap();
-        db.execute_batch(
-            "CREATE TABLE operator_settings (id TEXT PRIMARY KEY, data TEXT NOT NULL);",
-        )
-        .unwrap();
-        let code = issue_bootstrap(&mut db).unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        let code = issue_initial_bootstrap(&mut db).unwrap().unwrap();
+        assert!(issue_initial_bootstrap(&mut db).unwrap().is_none());
         let session = create_account(&mut db, "admin", "secret-password", &code)
             .unwrap()
             .unwrap();
         assert!(initialized(&db).unwrap());
+        assert!(issue_initial_bootstrap(&mut db).unwrap().is_none());
         assert!(issue_bootstrap(&mut db).is_err());
         assert!(
             create_account(&mut db, "admin2", "secret-password", &code)
@@ -3252,5 +4275,30 @@ mod tests {
         assert_eq!(user.logout_token, logout_token(&session));
         db.execute("UPDATE operator_settings SET data = json_set(data, '$.version', 'new') WHERE id = 'auth:local:admin'", []).unwrap();
         assert!(principal(&db, &headers).unwrap().is_none());
+    }
+
+    #[test]
+    fn initial_bootstrap_preserves_an_expired_claim_until_operator_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut db = crate::database::initialize(&directory.path().join("fresh.db")).unwrap();
+        let expired = issue_initial_bootstrap(&mut db).unwrap().unwrap();
+        db.execute(
+            "UPDATE operator_settings SET data = json_set(data, '$.expires', 0) WHERE id = ?1",
+            [BOOTSTRAP],
+        )
+        .unwrap();
+        assert!(issue_initial_bootstrap(&mut db).unwrap().is_none());
+        assert!(
+            create_account(&mut db, "admin", "secret-password", &expired)
+                .unwrap()
+                .is_err()
+        );
+        let replacement = issue_bootstrap(&mut db).unwrap();
+        assert_ne!(replacement, expired);
+        assert!(
+            create_account(&mut db, "admin", "secret-password", &replacement)
+                .unwrap()
+                .is_ok()
+        );
     }
 }

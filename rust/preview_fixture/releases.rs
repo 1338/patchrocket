@@ -38,7 +38,14 @@ pub(super) fn seed(store: &mut Store<'_>, scenario: &str) -> Result<(), Error> {
     let digest = format!("sha256:{:064x}", 1);
     let expected = format!("registry.example/web@{digest}");
     let now = crate::worker::now();
-    for suffix in ["e", "9"] {
+    let suffixes: &[&str] = if scenario == "pull-request-connection" {
+        &["e", "9", "8"]
+    } else if scenario == "release-registry" {
+        &["e", "9", "7"]
+    } else {
+        &["e", "9"]
+    };
+    for &suffix in suffixes {
         let change = suffix.repeat(24);
         let mut data = json!({
             "title":"Fixture publication docker-base","patch":patch,"patch_sha256":checksum,
@@ -63,14 +70,63 @@ pub(super) fn seed(store: &mut Store<'_>, scenario: &str) -> Result<(), Error> {
             "check",
             json!({"label":"Fixture package checks","passed":true}),
         )?;
+        if suffix == "7" {
+            continue;
+        }
         let head = "b".repeat(40);
         let confirmed = suffix == "9" || matches!(scenario, "release-delivery" | "release-rollout");
-        store.event(&change, "export", json!({
+        let mut publication = json!({
             "url":PR,"head":head,"provider":"bitbucket","repository":"fixture/image","base":"release/test","patch_sha256":checksum,
-        }))?;
+        });
+        if matches!(scenario, "pull-request-connection" | "release-rollout")
+            && matches!(suffix, "e" | "8")
+        {
+            publication["base_revision"] = json!(if suffix == "e" { "a" } else { "d" }.repeat(40));
+        }
+        store.event(&change, "export", publication)?;
+        if suffix == "8" {
+            store.event(
+                &change,
+                "publication_base_held",
+                json!({
+                    "actor":"fixture-admin","provider":"bitbucket","repository":"fixture/image",
+                    "base":"release/test","base_revision":"a".repeat(40),"head":head,
+                }),
+            )?;
+            continue;
+        }
+        let observed_pending = scenario == "pull-request-connection" && suffix == "e";
         store.event(&change, "merge", json!({
-            "url":PR,"head":head,"confirmed":confirmed,"note":if confirmed {"Pull request merged."} else {"Merge requested. Awaiting provider confirmation."},
+            "url":PR,"head":head,"confirmed":confirmed,
+            "merge_request_sent":observed_pending.then_some(false),
+            "note":if confirmed {"Pull request merged."} else if observed_pending {"Provider reports a pending merge."} else {"Merge requested. Awaiting provider confirmation."},
+            "merge_commit":(confirmed && (matches!(scenario, "pull-request-connection" | "merge-confirmation-recovery") || (scenario == "release-rollout" && suffix == "e"))).then(|| "c".repeat(40)),
         }))?;
+        if scenario == "merge-confirmation-recovery" && confirmed {
+            store.insert(
+                "INSERT INTO audit (id,change_id,kind,created_at,data) VALUES ($1,$2,'merge',$3,$4)",
+                &[&"f".repeat(24), &change, TIME, &json!({
+                    "url":PR,"head":head,"base":"staging","confirmed":true,"merge_commit":"b".repeat(40),
+                }).to_string()],
+            )?;
+            store.setting(&format!("merge-queue:{change}"), json!({
+                "status":"unconfirmed","job":7,"requested_by":"fixture-admin","confirmation_attempts":5,
+                "confirmation_result":"The provider denied access. Check the managed repository credential.",
+                "window":{"starts_at":now - 3600,"ends_at":now - 300},
+                "note":"The provider still has no confirmed merge. Check provider status before retrying.",
+                "binding":{"head":head,"url":PR,"fingerprint":checksum},
+            }))?;
+        }
+        if scenario == "merge-confirmation-recovery" && !confirmed {
+            store.setting(&format!("merge-queue:{change}"), json!({
+                "status":"unconfirmed","job":8,"confirmation_job":23,"confirmation_attempts":5,
+                "provider_retry_at":now + 600,
+                "requested_by":"fixture-admin","window":{"starts_at":now - 3600,"ends_at":now - 300},
+                "note":"The provider still has no confirmed merge. Check provider status before retrying.",
+                "binding":{"head":head,"url":PR,"base":"release/test","revision":"a".repeat(40),
+                    "remote":REPO,"fingerprint":checksum},
+            }))?;
+        }
         let mut release_settings = settings.clone();
         let mut result = blocked(
             "Jenkins",
@@ -131,16 +187,65 @@ pub(super) fn seed(store: &mut Store<'_>, scenario: &str) -> Result<(), Error> {
         store.event(
             &change,
             "release_tracking",
-            json!({"status":result["status"],"note":result["note"]}),
+            crate::release_poll::poll_result_audit(&result, None),
         )?;
     }
     if scenario == "release-queue" {
         untracked(store, &asset, &finding, "6", &expected, None)?;
         queue_history(store, &asset, now)?;
     }
+    if scenario == "release-paused-placement" {
+        untracked(store, &asset, &finding, "6", &expected, None)?;
+        let change = "6".repeat(24);
+        let name = "Fixture assigned release repository";
+        let worker = "a".repeat(32);
+        let connection = &id(&format!("patchrocket fixture connection:repository:{name}"))[..32];
+        store.connection(
+            "repository",
+            name,
+            json!({
+                "target":"https://git.example/fixture/release.git","role":"infrastructure",
+                "credential":"fixture:git","inventory_worker":worker
+            }),
+        )?;
+        store.insert(
+            "INSERT INTO release_tracking(id,next_at,lease_until,data)
+             VALUES ($1,CAST(CAST($2 AS TEXT) AS BIGINT),0,$3)",
+            &[
+                &change,
+                &now.to_string(),
+                &json!({"native":true,"settings":{"infra_connection":connection,"infra_branch":"main",
+                    "infra_file":"release.yaml","application":"release","namespace":"release",
+                    "jenkins_job":"https://jenkins.example/job/release","bitbucket_credential":"fixture:bitbucket"},
+                "result":{"status":"waiting","note":"Previous verification evidence is retained."}})
+                .to_string(),
+            ],
+        )?;
+        store.insert("INSERT INTO rust_jobs(queue_name,kind,payload,available_at)
+            VALUES ($1,'poll-release',$2,CAST(CAST($3 AS TEXT) AS BIGINT))", &[
+            &crate::queue::installation_queue(&worker),
+            &json!({"id":change,"release_infra_connection_id":connection,"worker_installation":worker}).to_string(),
+            &now.to_string(),
+        ])?;
+    }
     if scenario == "release-rollout" {
         let newer = format!("registry.example/web@sha256:{:064x}", 2);
         untracked(store, &asset, &finding, "6", &expected, Some(&newer))?;
+        for context in ["fixture-production", "fixture-acceptance"] {
+            let application = store.asset(
+                "argo-application",
+                &format!("{context}/argocd/web"),
+                "web",
+                json!({}),
+            )?;
+            let data = json!({"asset":application,"application":"web","namespace":"argocd","context":context,
+                "operation":{"revisions":["a".repeat(40)],"phase":"Succeeded","finished_at":TIME}});
+            store.insert(
+                "INSERT INTO operational_audit (id,kind,actor,created_at,data)
+                 VALUES ($1,'argo_sync_observed','fixture-release-operator',1795165200,$2)",
+                &[&id(&format!("{context}/release-sync")), &data.to_string()],
+            )?;
+        }
     }
     if scenario == "release-delivery" {
         let single = format!("registry.example/fixture/web@sha256:{}", "a".repeat(64));
@@ -261,6 +366,7 @@ fn blocked(stage: &str, note: &str) -> Value {
 fn rollout_result(suffix: &str, expected: &str, digest: &str) -> Value {
     let revision = "c".repeat(40);
     let mut result = json!({"stage":"Argo CD and Kubernetes","checked_at":TIME,"argo_application_namespace":"argocd",
+        "native_upstream":{"build_revision":revision,"build_number":8},
         "artifact":{"image":expected,"tag":format!("registry.example/web:{revision}"),"digests":[digest]},
         "checks":{
             "Bitbucket merge":{"detail":"b".repeat(40),"url":PR,"passed":true},
@@ -268,7 +374,10 @@ fn rollout_result(suffix: &str, expected: &str, digest: &str) -> Value {
             "Jenkins build":{"detail":"#8 succeeded","url":"https://jenkins.example/job/fixture/8/","passed":true},
             "Harbor image and rescan":{"detail":expected,"passed":true},
             "Infrastructure pin":{"detail":format!("argocd/web.yaml at {}","a".repeat(40)),"passed":true},
-            "Argo CD sync":{"detail":"web is synced and healthy","passed":true},
+            "Argo CD sync":{"detail":"web is synced and healthy","passed":true,"argo_source_revisions":[
+                {"position":1,"reference":"charts/web","revision":"d".repeat(40)},
+                {"position":2,"reference":"values","revision":revision},
+            ]},
         }
     });
     if suffix == "e" {
@@ -276,6 +385,10 @@ fn rollout_result(suffix: &str, expected: &str, digest: &str) -> Value {
         result["note"] = json!("Verified the release running in every ready replica.");
         result["checks"]["Kubernetes rollout"] = json!({
             "detail":"1/1 running the verified digest","ready":1,"expected":1,"unexpected":0,"passed":true,"issues":[],
+            "connection":"fixture-production-connection","connection_name":"Production Kubernetes",
+            "context":"fixture-production","namespace":"fixture","deployment":"web","container":"app",
+            "application":"web","application_namespace":"argocd","deployment_uid":"fixture-release-deployment",
+            "infrastructure_revision":"a".repeat(40),"infrastructure_manifest":"argocd/web.yaml",
         });
     } else {
         result["status"] = json!("waiting");

@@ -158,14 +158,26 @@ async fn save(
             ));
         }
         let data = json!({"origin":origin}).to_string();
-        let sql = "INSERT INTO operator_settings(id,data) VALUES ($1,$2)
-                   ON CONFLICT(id) DO UPDATE SET data=excluded.data";
+        let sql = "INSERT INTO operator_settings(id,data)
+                   SELECT $1,$2 WHERE $3 <> '' OR EXISTS(SELECT 1 FROM operator_settings WHERE id=$1)
+                   ON CONFLICT(id) DO UPDATE SET data=excluded.data
+                   WHERE operator_settings.data <> excluded.data";
+        let event = json!({"actor":user.actor(), "origin":origin});
+        let origin_value = origin.as_deref().unwrap_or_default();
         match db {
-            LocalDatabase::Sqlite(db) => {
-                db.execute(sql, [SETTING, &data])?;
+            LocalDatabase::Sqlite(mut db) => {
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if tx.execute(sql, [SETTING, &data, origin_value])? > 0 {
+                    super::account::audit(&tx, "public_origin.changed", event)?;
+                }
+                tx.commit()?;
             }
             LocalDatabase::Postgres(mut db) => {
-                db.execute(sql, &[&SETTING, &data])?;
+                let mut tx = db.transaction()?;
+                if tx.execute(sql, &[&SETTING, &data, &origin_value])? > 0 {
+                    super::account::postgres_account::audit(&mut tx, "public_origin.changed", event)?;
+                }
+                tx.commit()?;
             }
         }
         if super::local_host(&headers) || origin.as_deref() == verified(&headers) {

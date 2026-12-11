@@ -4,6 +4,7 @@ import { Pager, Resource } from './inventory.jsx';
 import { filteredListUrl } from './navigation.js';
 import { ConnectionEditorError } from './form-errors.jsx';
 import { TableScroll } from './table-scroll.jsx';
+import { InventoryPicker } from './inventory-picker.jsx';
 
 function Feedback({ action }) {
     const error = useRef(null);
@@ -179,8 +180,16 @@ export function Profile() {
     </>;
 }
 
-function UserForm({ account, roles, csrf, action, back }) {
+function UserForm({ account, roles, csrf, action, back, dockerHosts }) {
     const username = account?.username;
+    const [role, setRole] = useState(account?.role ?? 'viewer');
+    const [auditRepositories, setAuditRepositories] = useState(account?.audit_repository_labels ?? []);
+    const [auditEnabled, setAuditEnabled] = useState(Boolean(account?.audit_read || auditRepositories.length));
+    const [auditCoverage, setAuditCoverage] = useState(auditRepositories.length ? 'selected' : 'all');
+    const [auditVerification, setAuditVerification] = useState(Boolean(account?.audit_independent_verification));
+    const [dockerScope, setDockerScope] = useState(account?.docker_scope_labels ?? account?.docker_scope ?? null);
+    const [dockerHost, setDockerHost] = useState('');
+
     const panel = useRef(null);
     useLayoutEffect(() => panel.current?.focus(), []);
 
@@ -189,13 +198,35 @@ function UserForm({ account, roles, csrf, action, back }) {
         const form = event.currentTarget;
         const fields = new FormData(form);
         const name = username ?? fields.get('username');
+        const grantAudit = role === 'viewer' && auditEnabled;
         const saved = await action.run('/api/admin/users/' + encodeURIComponent(name), {
             method: 'PUT', csrf,
-            body: { role: fields.get('role'), password: fields.get('password'), disabled: fields.has('disabled'), mode: username ? 'edit' : 'create' },
+            body: {
+                role: fields.get('role'), password: fields.get('password'), disabled: fields.has('disabled'),
+                expected_account_revision: account?.edit_revision ?? undefined,
+                audit_read: grantAudit && auditCoverage === 'all',
+                audit_repositories: grantAudit && auditCoverage === 'selected' ? auditRepositories.map(entry => entry.id) : [],
+                audit_independent_verification: grantAudit && auditCoverage === 'selected' && auditVerification,
+                expected_audit_independent_verification: username ? Boolean(account.audit_independent_verification) : undefined,
+                expected_audit_read: username ? Boolean(account.audit_read) : undefined,
+                expected_audit_repositories: username ? (account.audit_repositories ?? []) : undefined,
+                docker_scope: role === 'operator' ? dockerScope?.map(({ repository, connection }) => ({ repository, connection })) ?? null : null,
+                expected_docker_scope: username ? account.docker_scope ?? null : undefined,
+                mode: username ? 'edit' : 'create',
+            },
         });
         if (saved) {
             if (username) form.elements.namedItem('password').value = '';
-            else form.reset();
+            else {
+                form.reset();
+                setRole('viewer');
+                setAuditEnabled(false);
+                setAuditVerification(false);
+                setAuditCoverage('all');
+                setAuditRepositories([]);
+                setDockerScope(null);
+                setDockerHost('');
+            }
         }
     }
 
@@ -203,18 +234,83 @@ function UserForm({ account, roles, csrf, action, back }) {
         <header><h2 id="user-editor-title">{username ? 'Edit ' + username : 'Add user'}</h2><a href={back}>Back to users</a></header>
         <form class="settings-content settings-form" method="post" onSubmit={save}>
             <Feedback action={action}/>
+            {action.errorCode === 'account_edit_stale' && <button type="button" class="button secondary"
+                onClick={() => location.reload()}>Reload user</button>}
             <fieldset class="settings-form settings-action-fields" disabled={action.busy}>
                 {!username && <label>Username<input name="username" required pattern={'[a-zA-Z0-9][a-zA-Z0-9._\\-]{1,39}'} autoComplete="off"/></label>}
-                <label>Role<select name="role">
+                <label>Role<select name="role" value={role} onChange={event => setRole(event.currentTarget.value)}>
                     {Object.entries(roles).filter(([role]) => !account?.bootstrap || role === 'admin')
-                        .map(([role, label]) => <option key={role} value={role} selected={role === (account?.role ?? 'viewer')}>{label}</option>)}
+                        .map(([role, label]) => <option key={role} value={role}>{label}</option>)}
                 </select></label>
+                {role === 'viewer' && <>
+                    <label class="check-filter">
+                        <input type="checkbox" checked={auditEnabled} onChange={event => setAuditEnabled(event.currentTarget.checked)}/>
+                        View and export operational audit
+                    </label>
+                    {auditEnabled && <>
+                        <label>Audit coverage<select value={auditCoverage} onChange={event => setAuditCoverage(event.currentTarget.value)}>
+                            <option value="all">Installation-wide</option>
+                            <option value="selected">Selected repositories</option>
+                        </select></label>
+                        {auditCoverage === 'selected' && <fieldset>
+                            <legend>Repositories for audit</legend>
+                            <p>Includes approvals and direct scans for the selected repositories. The account keeps its usual Viewer access to inventory, findings, and remediation pages.</p>
+                            <label class="check-filter">
+                                <input type="checkbox" checked={auditVerification} onChange={event => setAuditVerification(event.currentTarget.checked)}/>
+                                Include independent verification evidence
+                            </label>
+                            {auditRepositories.length > 0 && <ul>
+                                {auditRepositories.map(entry => <li class="anywhere" key={entry.id}>
+                                    {entry.name ?? 'Unavailable repository'} · <code title={entry.id}>{entry.id.slice(0, 7)}</code>{' '}
+                                    <button type="button" class="button secondary"
+                                        aria-label={'Remove ' + (entry.name ?? entry.id.slice(0, 7)) + ' from audit grant'}
+                                        onClick={() => setAuditRepositories(rows => rows.filter(row => row.id !== entry.id))}>Remove</button>
+                                </li>)}
+                            </ul>}
+                            {auditRepositories.length < 25 && <InventoryPicker url="/api/settings/inventory-picker" scope="repository"
+                                label="repository for audit" items="repositories" onSelect={entry => {
+                                    setAuditRepositories(rows => rows.some(row => row.id === entry.id) ? rows : [...rows, entry]);
+                                }}/>}
+                        </fieldset>}
+                    </>}
+                </>}
+                {role === 'operator' && <fieldset>
+                    <legend>Docker deployment access</legend>
+                    <label class="check-filter">
+                        <input type="checkbox" checked={dockerScope !== null}
+                            onChange={event => setDockerScope(event.currentTarget.checked ? [] : null)}/>
+                        Restrict staging and verification to selected repository and host pairs
+                    </label>
+                    {dockerScope !== null && <>
+                        {dockerScope.length === 0 && <p>This Operator has no Docker deployment grants.</p>}
+                        {dockerScope.length > 0 && <ul>
+                            {dockerScope.map(grant => <li key={grant.repository + ':' + grant.connection} class="anywhere">
+                                {grant.name ?? grant.repository.slice(0, 7)} · {dockerHosts.find(host => host.id === grant.connection)?.name ?? grant.connection.slice(0, 7)}{' '}
+                                <button type="button" class="button secondary"
+                                    aria-label={'Remove Docker grant for ' + (grant.name ?? grant.repository.slice(0, 7))}
+                                    onClick={() => setDockerScope(rows => rows.filter(row =>
+                                        row.repository !== grant.repository || row.connection !== grant.connection))
+                                    }>Remove Docker grant</button>
+                            </li>)}
+                        </ul>}
+                        {dockerScope.length < 25 && <label>Docker host for grant<select value={dockerHost}
+                            onChange={event => setDockerHost(event.currentTarget.value)}>
+                            <option value="">Choose a saved Docker host</option>
+                            {dockerHosts.map(host => <option key={host.id} value={host.id}>{host.name}</option>)}
+                        </select></label>}
+                        {dockerScope.length < 25 && dockerHost && <InventoryPicker url="/api/settings/inventory-picker" scope="repository"
+                            label="repository for Docker grant" items="repositories" onSelect={entry => {
+                                setDockerScope(rows => rows.some(row => row.repository === entry.id && row.connection === dockerHost)
+                                    ? rows : [...rows, { repository: entry.id, connection: dockerHost, name: entry.name }]);
+                            }}/>}
+                    </>}
+                </fieldset>}
                 <label>{username ? 'Reset password' : 'Password'}
                     <input name="password" type="password" minLength={12} maxLength={72} required={!username} autocomplete="new-password"/>
                 </label>
                 {username && !account.bootstrap && <label class="check-filter"><input name="disabled" type="checkbox" defaultChecked={account.disabled}/> Disabled</label>}
                 <div class="actions">
-                    <button class="button">{username ? 'Save user' : 'Create user'}</button>
+                    <button class="button" disabled={role === 'viewer' && auditEnabled && auditCoverage === 'selected' && !auditRepositories.length}>{username ? 'Save user' : 'Create user'}</button>
                     {username && <button type="button" class="button secondary"
                         onClick={() => action.run('/api/admin/users/' + encodeURIComponent(username) + '/revoke-sessions', { method: 'POST', csrf })}>Revoke sessions</button>}
                 </div>
@@ -324,7 +420,7 @@ export function Users() {
             exact: exactSearch ? '1' : '', page: data.page > 1 ? data.page : '',
         };
         const back = filteredListUrl(usersUrl, filters, userAnchor((!add && data.selected?.username) || selected));
-        if (add || data.selected) return <UserForm account={add ? null : data.selected} roles={data.roles} csrf={data.csrf} action={action} back={back}/>;
+        if (add || data.selected) return <UserForm key={add ? "add" : data.selected.username + ':' + data.selected.edit_revision} account={add ? null : data.selected} roles={data.roles} csrf={data.csrf} action={action} back={back} dockerHosts={data.docker_host_options ?? []}/>;
         if (edit) return <p class="notice" role="alert">This user is no longer available. <a href={back}>Back to users</a></p>;
         return <UserDirectory data={data} filters={filters} selected={selected} exactSearch={exactSearch} focusDirectory={anchor === usersAnchor}/>;
     }}</Resource>;

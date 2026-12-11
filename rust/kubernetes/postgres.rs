@@ -76,6 +76,15 @@ pub(crate) fn export_manifest(
         .read_only(true)
         .start()?;
     let evidence = staged_evidence(&mut snapshot, id, image)?;
+    validate_staged_export_connection(&evidence, |connection| {
+        Ok(snapshot
+            .query_opt(
+                "SELECT data FROM inventory_connections WHERE id=$1 AND kind='cluster'",
+                &[&connection],
+            )?
+            .map(|row| row.try_get(0))
+            .transpose()?)
+    })?;
     snapshot.commit()?;
     render_staged_manifest(evidence, source, container, image)
 }
@@ -86,6 +95,16 @@ fn staged_plan(
     connection: &str,
     scope: [&str; 4],
 ) -> Result<Result<Plan, Outcome>, Error> {
+    staged_selection(db, id, connection, scope, true)
+}
+
+fn staged_selection(
+    db: &mut impl GenericClient,
+    id: &str,
+    connection: &str,
+    scope: [&str; 4],
+    require_authorization: bool,
+) -> Result<Result<Plan, Outcome>, Error> {
     let evidence = staged_evidence(db, id, scope[3])?;
     let raw = db.query_opt(
         "SELECT data FROM inventory_connections WHERE id=$1 AND kind='cluster'",
@@ -95,6 +114,7 @@ fn staged_plan(
         evidence,
         raw.as_ref().map(|row| row.try_get(0)).transpose()?,
         scope,
+        require_authorization.then_some(connection),
         |namespace_id| {
             Ok(db
                 .query_one(
@@ -104,6 +124,59 @@ fn staged_plan(
                 .try_get(0)?)
         },
     )
+}
+
+pub(crate) fn authorize_staged(
+    db: &mut Client,
+    id: &str,
+    form: &StagedTargetForm,
+    actor: &str,
+) -> Result<Outcome, Error> {
+    let mut tx = db.transaction()?;
+    tx.query_opt("SELECT id FROM changes WHERE id=$1 FOR UPDATE", &[&id])?;
+    if form.revokes() {
+        let (data, record) = match revocation_change(load_change(&mut tx, id)?, form, actor)? {
+            Ok(result) => result,
+            Err(outcome) => return Ok(outcome),
+        };
+        tx.execute("UPDATE changes SET data=$2 WHERE id=$1", &[&id, &data])?;
+        event(&mut tx, id, STAGED_TARGET_REVOKED, record)?;
+        tx.commit()?;
+        return Ok(Outcome::Verified);
+    }
+    if tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM rollout_schedules WHERE id=$1 AND status=$2)",
+            &[&id, &crate::rollout_schedule::PENDING],
+        )?
+        .try_get::<_, bool>(0)?
+    {
+        return Ok(Outcome::Held {
+            reason: "Cancel the scheduled Docker rollout before authorizing a Kubernetes target.",
+        });
+    }
+    tx.query_opt(
+        "SELECT id FROM inventory_connections WHERE id=$1 FOR SHARE",
+        &[&form.connection],
+    )?;
+    let plan = match staged_selection(&mut tx, id, &form.connection, form.scope(), false)? {
+        Ok(plan) => plan,
+        Err(outcome) => return Ok(outcome),
+    };
+    let Some(cluster) = cluster(&mut tx, &form.connection, &plan.target)? else {
+        return Ok(Outcome::Held {
+            reason: SCOPE_REJECTED_REASON,
+        });
+    };
+    let Some((data, record)) = authorization_change(&plan, &cluster, form, actor)? else {
+        return Ok(Outcome::Held {
+            reason: "The staged change has changed. Refresh and review the target again.",
+        });
+    };
+    tx.execute("UPDATE changes SET data=$2 WHERE id=$1", &[&id, &data])?;
+    event(&mut tx, id, STAGED_TARGET_AUTHORIZED, record)?;
+    tx.commit()?;
+    Ok(Outcome::Verified)
 }
 
 pub(crate) fn connections(db: &mut Client, id: &str) -> Result<Vec<Value>, Error> {
@@ -117,10 +190,10 @@ pub(crate) fn connections(db: &mut Client, id: &str) -> Result<Vec<Value>, Error
     )?;
     let mut options = Vec::new();
     for row in rows {
+        let id: String = row.try_get(0)?;
         let data = serde_json::from_str(row.try_get(2)?)?;
-        if connection_auth(&data, &plan.target).is_some() {
-            options
-                .push(json!({"id":row.try_get::<_,String>(0)?,"name":row.try_get::<_,String>(1)?}));
+        if rollout_connection_eligible(&plan, &id, &data)? {
+            options.push(json!({"id":id,"name":row.try_get::<_,String>(1)?}));
         }
     }
     Ok(options)
@@ -151,8 +224,13 @@ fn cluster(
     }))
 }
 
-pub(crate) fn verify(db: &mut Client, id: &str, connection: &str) -> Result<Outcome, Error> {
-    verify_target(db, id, connection, None)
+pub(crate) fn verify(
+    db: &mut Client,
+    id: &str,
+    connection: &str,
+    actor: &str,
+) -> Result<Outcome, Error> {
+    verify_target(db, id, connection, None, actor, None)
 }
 
 pub(crate) fn verify_staged(
@@ -161,7 +239,17 @@ pub(crate) fn verify_staged(
     connection: &str,
     scope: [&str; 4],
 ) -> Result<Outcome, Error> {
-    verify_target(db, id, connection, Some(scope))
+    verify_staged_as(db, id, connection, scope, "Local CLI")
+}
+
+pub(crate) fn verify_staged_as(
+    db: &mut Client,
+    id: &str,
+    connection: &str,
+    scope: [&str; 4],
+    actor: &str,
+) -> Result<Outcome, Error> {
+    verify_target(db, id, connection, Some(scope), actor, None)
 }
 
 fn verify_target(
@@ -169,6 +257,8 @@ fn verify_target(
     id: &str,
     connection: &str,
     scope: Option<[&str; 4]>,
+    actor: &str,
+    job: Option<&crate::postgres_worker::Job>,
 ) -> Result<Outcome, Error> {
     fn load(
         db: &mut impl GenericClient,
@@ -186,38 +276,106 @@ fn verify_target(
         Ok(plan) => plan,
         Err(outcome) => return Ok(outcome),
     };
-    let Some(selected) = cluster(db, connection, &approved.target)? else {
-        return Ok(Outcome::Held {
-            reason: "Choose a Kubernetes connection for the traced context and namespace.",
-        });
-    };
-    let evidence = scoped_config_with(&approved.target.context, &selected.auth, |reference| {
-        crate::secrets::bundle_postgres(db, reference)
-    })
-    .and_then(|scratch| inspect_config(&approved.target, scratch.path()));
+    let selected = cluster(db, connection, &approved.target)?;
+    let request = selected
+        .as_ref()
+        .map(|cluster| placed_request(&approved, cluster, id, actor, scope))
+        .transpose()?
+        .flatten();
+    if let Some(job) = job {
+        if !route_matches(&job.payload, job.transport(), request.as_ref()) {
+            return Ok(Outcome::Held {
+                reason: ROUTE_CHANGED,
+            });
+        }
+    } else if let Some((transport, payload)) = request {
+        let mut tx = db.transaction()?;
+        tx.query_opt("SELECT id FROM changes WHERE id=$1 FOR UPDATE", &[&id])?;
+        tx.query_opt(
+            "SELECT id FROM inventory_connections WHERE id=$1 AND kind='cluster' FOR SHARE",
+            &[&connection],
+        )?;
+        if load(&mut tx, id, connection, scope)?.ok().as_ref() != Some(&approved)
+            || cluster(&mut tx, connection, &approved.target)? != selected
+        {
+            return Ok(Outcome::Held {
+                reason: ROUTE_CHANGED,
+            });
+        }
+        let job = match pending_job(
+            &crate::database::read::Connection::borrowed_transaction(&mut tx),
+            &transport,
+            &payload,
+        )? {
+            Some(id) => id,
+            None => crate::queue::enqueue_postgres(
+                &mut tx,
+                &transport,
+                ROLLOUT_JOB,
+                &payload.to_string(),
+                crate::worker::now(),
+            )?,
+        };
+        tx.commit()?;
+        return Ok(Outcome::Queued { job });
+    }
+    let evidence = selected.as_ref().map(|selected| {
+        inspect_approved_with(
+            &approved,
+            selected,
+            |context, auth| {
+                scoped_config_with(context, auth, |reference| {
+                    crate::secrets::bundle_postgres(db, reference)
+                })
+            },
+            read_argo_application,
+            inspect_config,
+        )
+    });
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::Serializable)
         .start()?;
     tx.query_opt("SELECT id FROM changes WHERE id=$1 FOR UPDATE", &[&id])?;
-    tx.query_opt(
-        "SELECT id FROM inventory_connections WHERE id=$1 AND kind='cluster' FOR SHARE",
+    let connection_row = tx.query_opt(
+        "SELECT name FROM inventory_connections WHERE id=$1 AND kind='cluster' FOR SHARE",
         &[&connection],
     )?;
     if load(&mut tx, id, connection, scope)?.as_ref().ok() != Some(&approved)
-        || cluster(&mut tx, connection, &approved.target)?.as_ref() != Some(&selected)
+        || cluster(&mut tx, connection, &approved.target)? != selected
     {
         return Ok(Outcome::Held {
             reason: "The approved remediation or Kubernetes connection changed during verification.",
         });
     }
+    let Some((selected, evidence)) = selected.zip(evidence) else {
+        if let Some(row) = connection_row {
+            let name: String = row.try_get(0)?;
+            event(
+                &mut tx,
+                id,
+                SCOPE_REJECTED,
+                scope_rejection(&approved.target, connection, &name, actor),
+            )?;
+        }
+        tx.commit()?;
+        return Ok(Outcome::Held {
+            reason: SCOPE_REJECTED_REASON,
+        });
+    };
     let outcome = match evidence {
         Err(reason) => {
             event(
                 &mut tx,
                 id,
                 "rollout_unavailable",
-                json!({"connection":selected.id,"connection_name":selected.name,"note":reason}),
+                runtime_unavailable(
+                    &approved,
+                    &selected,
+                    reason,
+                    actor,
+                    job.map(|job| &job.payload),
+                ),
             )?;
             Outcome::Unavailable { reason }
         }
@@ -230,7 +388,13 @@ fn verify_target(
                 } else {
                     "check"
                 },
-                runtime_record(&approved, &selected, &evidence)?,
+                runtime_record(
+                    &approved,
+                    &selected,
+                    &evidence,
+                    actor,
+                    job.map(|job| &job.payload),
+                )?,
             )?;
             if evidence.passed {
                 let mut data: Value = serde_json::from_str(&approved.raw)?;
@@ -252,6 +416,40 @@ fn verify_target(
             }
         }
     };
+    if let Some(job) = job
+        && !job.finish(&mut tx, crate::worker::now(), job_failure(&outcome))?
+    {
+        return Ok(Outcome::Held { reason: LEASE_LOST });
+    }
     tx.commit()?;
     Ok(outcome)
+}
+
+pub(crate) fn process_rollout(
+    db: &mut Client,
+    job: &crate::postgres_worker::Job,
+) -> Result<&'static str, Error> {
+    let id = job.payload["id"].as_str().ok_or("Missing remediation")?;
+    let connection = job.payload["connection_id"]
+        .as_str()
+        .ok_or("Missing Kubernetes connection")?;
+    let actor = job.payload["actor"]
+        .as_str()
+        .ok_or("Missing verification requester")?;
+    let scope = queued_scope(&job.payload)?;
+    let outcome = verify_target(db, id, connection, scope, actor, Some(job))?;
+    if let Outcome::Held { reason: LEASE_LOST } = outcome {
+        return Ok("lease_lost");
+    }
+    if matches!(outcome, Outcome::Held { .. } | Outcome::Missing) {
+        let mut tx = db.transaction()?;
+        let done = job.finish(&mut tx, crate::worker::now(), job_failure(&outcome))?;
+        tx.commit()?;
+        return Ok(if done { "failed" } else { "lease_lost" });
+    }
+    Ok(if outcome == Outcome::Verified {
+        "complete"
+    } else {
+        "failed"
+    })
 }

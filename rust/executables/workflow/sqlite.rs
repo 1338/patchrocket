@@ -146,7 +146,14 @@ pub(crate) fn enqueue(
             record.to_string()
         ],
     )?;
-    queue::enqueue(tx, "jobs", KIND, &json!({"id":attempt}), now())?;
+    let mut payload = json!({"id":attempt});
+    let transport = crate::asset_schedules::place_repository_job(
+        &crate::database::read::Connection::Sqlite(tx),
+        text(&registered.profile, "repository"),
+        &mut payload,
+        false,
+    )?;
+    queue::enqueue(tx, &transport, KIND, &payload, now())?;
     event(
         tx,
         &attempt,
@@ -200,6 +207,12 @@ pub(crate) fn process(db: &mut Connection, job: &ClaimedJob) -> Result<&'static 
     }
     let mut data = serde_json::from_str(&raw)?;
     let inputs = registration(&tx, &asset, &data)?;
+    let placed = crate::asset_schedules::repository_job_matches(
+        &crate::database::read::Connection::Sqlite(&tx),
+        &asset,
+        &job.payload,
+        job.transport(),
+    )?;
     transition(
         &tx,
         id,
@@ -208,8 +221,13 @@ pub(crate) fn process(db: &mut Connection, job: &ClaimedJob) -> Result<&'static 
     )?;
     tx.commit()?;
 
-    let output = inputs.as_ref().map_or_else(
-        || Err((SOURCE_CHECK.into(), CHANGED)),
+    let output = inputs.as_ref().filter(|_| placed).map_or_else(
+        || {
+            Err((
+                SOURCE_CHECK.into(),
+                if placed { CHANGED } else { WORKER_CHANGED },
+            ))
+        },
         |registered| {
             let hash = registered
                 .observe_with(|reference| crate::secrets::bundle(db, reference))
@@ -367,7 +385,11 @@ pub(crate) fn download(db: &Connection, id: &str) -> Result<Option<(String, Vec<
     }))
 }
 
-pub(crate) fn verify_installation(db: &mut Connection, id: &str) -> Result<Installation, Error> {
+pub(crate) fn verify_installation(
+    db: &mut Connection,
+    id: &str,
+    actor: &str,
+) -> Result<Installation, Error> {
     let row: Option<(String, String, String)> = db
         .query_row(
             "SELECT asset_id,status,data FROM changes WHERE id=?1 AND strategy='standalone-binary'
@@ -405,7 +427,7 @@ pub(crate) fn verify_installation(db: &mut Connection, id: &str) -> Result<Insta
                 &tx,
                 id,
                 "binary_installation_unavailable",
-                json!({"note":problem.message}),
+                json!({"note":problem.message,"actor":actor}),
             )?;
             tx.commit()?;
             return Ok(Installation::Held(problem.message));
@@ -416,7 +438,8 @@ pub(crate) fn verify_installation(db: &mut Connection, id: &str) -> Result<Insta
         &tx,
         id,
         "check",
-        json!({"label":HOST_CHECK,"passed":matches,"round":0,"log":actual}),
+        json!({"label":HOST_CHECK,"passed":matches,"round":0,"log":actual,
+            "phase":"binary_installation","actor":actor}),
     )?;
     if !matches {
         tx.commit()?;
@@ -455,6 +478,7 @@ pub(crate) fn verify_independent(
     asset: &str,
     raw: &str,
     data: &Value,
+    audit: crate::independent::VerificationAudit<'_>,
 ) -> Result<crate::independent::Outcome, Error> {
     use crate::independent::Outcome;
     let Some(registered) = registration(db, asset, data)? else {
@@ -488,7 +512,7 @@ pub(crate) fn verify_independent(
         &tx,
         id,
         "independent",
-        json!({"passed":passed,"patch_sha256":data["patch_sha256"],"binary_sha256":data["binary_sha256"]}),
+        audit.annotate(json!({"passed":passed,"patch_sha256":data["patch_sha256"],"binary_sha256":data["binary_sha256"]})),
     )?;
     tx.commit()?;
     Ok(if passed {

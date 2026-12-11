@@ -267,7 +267,7 @@ impl Form {
         } else if self.fixed.is_empty() {
             "A supported preparation needs an active finding with a fixed version and a scanned local repository."
         } else {
-            "Infrastructure preparation needs a current deployment trace and a different digest from the same upstream repository."
+            "Choose a different image from the same repository and a current deployment trace. Use a full commit tag for Argo Helm or a SHA-256 digest for other infrastructure targets."
         }
     }
 
@@ -354,10 +354,14 @@ pub(crate) fn enqueue(
          VALUES ($1,$2,$3,'queued',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00','docker-base',$4)",
         &[&id,&target.source.repository,&finding,&snapshot.to_string()],
     )?;
-    tx.execute(
-        "INSERT INTO rust_jobs(queue_name,kind,payload,available_at) VALUES ('jobs',$1,$2,$3)",
-        &[&KIND, &json!({"id":id}).to_string(), &now()],
+    let mut payload = json!({"id":id});
+    let transport = crate::asset_schedules::place_repository_job(
+        &ReadConnection::borrowed_generic(tx),
+        &target.source.repository,
+        &mut payload,
+        true,
     )?;
+    crate::queue::enqueue_postgres(tx, &transport, KIND, &payload.to_string(), now())?;
     event(
         tx,
         &id,
@@ -527,6 +531,12 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
     let raw: String = row.try_get(2)?;
     let mut data: Value = serde_json::from_str(&raw)?;
     let inputs = snapshot(&mut tx, &finding, &asset, &data)?;
+    let placed = crate::asset_schedules::repository_job_matches(
+        &ReadConnection::borrowed_generic(&mut tx),
+        &asset,
+        &job.payload,
+        job.transport(),
+    )?;
     transition(
         &mut tx,
         id,
@@ -535,9 +545,13 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
     )?;
     tx.commit()?;
 
-    let output = inputs.map_or(Err(STALE), |(target, inputs)| {
-        build_selected(db, &target, &inputs)
-    });
+    let output = if placed {
+        inputs.map_or(Err(STALE), |(target, inputs)| {
+            build_selected(db, &target, &inputs)
+        })
+    } else {
+        Err(WORKER_CHANGED)
+    };
     let mut tx = db
         .build_transaction()
         .isolation_level(IsolationLevel::Serializable)

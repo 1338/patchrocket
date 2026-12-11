@@ -18,6 +18,8 @@ pub(crate) const KIND: &str = "discover-docker-host";
 pub(crate) const SSH_KIND: &str = "discover-ssh-docker";
 pub(crate) const PATH: &str = "/settings/docker-hosts";
 const MAX_CONTAINERS: usize = 2048;
+const CONTAINER_LIMIT_MESSAGE: &str =
+    "Use a narrower label filter to discover up to 2,048 containers at a time.";
 
 #[derive(Default, Deserialize)]
 pub(crate) struct Form {
@@ -31,6 +33,10 @@ pub(crate) struct Form {
     pub(crate) target: String,
     #[serde(default)]
     pub(crate) repository: String,
+    #[serde(default)]
+    pub(crate) inventory_worker: Option<String>,
+    #[serde(skip)]
+    pub(crate) actor: Option<String>,
     pub(crate) action: String,
     pub(crate) _token: String,
 }
@@ -50,12 +56,41 @@ pub(crate) fn settings(db: &Connection<'_>, edit: Option<&str>) -> Result<Value,
                 None => Value::Null,
             };
             Ok(json!({"id":row.get::<_,String>(0)?,"name":row.get::<_,String>(1)?,
-                "context":data["context"],"target":data["target"],"repository":source,
+                "context":data["context"],"target":data["target"],"repository":source,"inventory_worker":data["inventory_worker"],
                 "status":data["status"],"busy":busy(&data,worker::now()),"result":data["result"],"asset":data["last_discovery"]["asset_id"]}))
         },
     )?;
     let editing = edit.and_then(|id| rows.iter().find(|row| row["id"] == id));
-    Ok(json!({"rows":rows,"editing":editing}))
+    Ok(json!({"rows":rows,"editing":editing,"check_workers":crate::queue::installations(db)?}))
+}
+
+fn placement_change(
+    db: &Connection<'_>,
+    form: &Form,
+    id: &str,
+    data: &mut Value,
+) -> Result<Option<String>, Error> {
+    let Some(selected) = form.inventory_worker.as_deref() else {
+        return Ok(None);
+    };
+    let selected = (!selected.is_empty()).then_some(selected);
+    let previous = data["inventory_worker"].clone();
+    match crate::queue::repository_placement_feedback(db, id, &previous, selected)? {
+        Some("inventory-worker-busy") => {
+            return Err(
+                "Wait for queued or running Docker work before changing its worker.".into(),
+            );
+        }
+        Some(_) => return Err("Choose a recently connected Docker worker.".into()),
+        None => {}
+    }
+    data["inventory_worker"] = json!(selected);
+    Ok((previous != data["inventory_worker"]).then(|| {
+        json!({
+            "connection":id,"name":form.name.trim(),"before":previous,"after":selected
+        })
+        .to_string()
+    }))
 }
 
 pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result<String, Error> {
@@ -83,6 +118,12 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
                 |row| row.get(0),
             )?)
         })?;
+        if let Some(record) = placement_change(&Connection::Sqlite(tx), form, &id, &mut data)? {
+            tx.execute(
+                "INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES (?1,'docker_inventory_worker',?2,?3,?4)",
+                params![connections::random_id()?, &form.actor, at, record],
+            )?;
+        }
         tx.execute(
             "INSERT INTO inventory_connections(id,kind,name,data) VALUES (?1,'docker',?2,?3)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name,data=excluded.data WHERE inventory_connections.kind='docker'",
@@ -123,6 +164,14 @@ pub(crate) fn save(tx: &mut Transaction<'_>, form: &Form) -> Result<String, Erro
                 )?
                 .is_some())
         })?;
+        if let Some(record) =
+            placement_change(&Connection::borrowed_transaction(tx), form, &id, &mut data)?
+        {
+            tx.execute(
+                "INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES ($1,'docker_inventory_worker',$2,$3,$4)",
+                &[&connections::random_id()?, &form.actor, &at, &record],
+            )?;
+        }
         tx.execute(
             "INSERT INTO inventory_connections(id,kind,name,data) VALUES ($1,'docker',$2,$3)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name,data=excluded.data WHERE inventory_connections.kind='docker'",
@@ -237,6 +286,7 @@ struct Image {
 
 pub(crate) struct Snapshot {
     context: String,
+    daemon_id: Option<String>,
     local: bool,
     ssh_host: Option<String>,
     label: String,
@@ -271,14 +321,33 @@ pub(crate) fn collect(settings: &Value) -> Result<Snapshot, &'static str> {
         Some(context) => context.to_owned(),
         None => {
             let bytes = deployment::docker(&["context", "show"], 4096)?;
-            std::str::from_utf8(&bytes)
+            let context = std::str::from_utf8(&bytes)
                 .map_err(|_| "Docker returned an invalid context name.")?
-                .trim()
-                .to_owned()
+                .trim();
+            if context == "default"
+                && std::env::var_os("DOCKER_HOST").is_some_and(|host| !host.is_empty())
+            {
+                return Err(
+                    "The worker has a DOCKER_HOST override. Select an explicit Docker context in this connection before discovery.",
+                );
+            }
+            context.to_owned()
         }
     };
     if !valid_context(&context) {
         return Err("The Docker context name is invalid.");
+    }
+    let context_name = deployment::docker(
+        &["--context", &context, "context", "inspect", "--format", "{{.Name}}", "--", &context],
+        4096,
+    )
+    .map_err(|error| match error {
+        deployment::DOCKER_INSPECTION_FAILED =>
+            "The worker could not read the Docker context. Check the context name and the worker’s Docker configuration.",
+        _ => error,
+    })?;
+    if std::str::from_utf8(&context_name).map(str::trim) != Ok(context.as_str()) {
+        return Err("Docker returned a different context from the one requested.");
     }
 
     let mut list = vec![
@@ -294,13 +363,18 @@ pub(crate) fn collect(settings: &Value) -> Result<Snapshot, &'static str> {
     if !label.is_empty() {
         list.extend(["--filter", &filter]);
     }
-    let output = deployment::docker(&list, ((MAX_CONTAINERS + 1) * 65) as u64)?;
+    let output = deployment::docker(&list, ((MAX_CONTAINERS + 1) * 65) as u64).map_err(|error| match error {
+        deployment::DOCKER_OUTPUT_LIMIT => CONTAINER_LIMIT_MESSAGE,
+        deployment::DOCKER_INSPECTION_FAILED =>
+            "The worker could not list containers in the Docker context. Check daemon availability and the worker’s access.",
+        _ => error,
+    })?;
     let ids = std::str::from_utf8(&output)
         .map_err(|_| "Docker returned invalid container IDs.")?
         .split_whitespace()
         .collect::<BTreeSet<_>>();
     if ids.len() > MAX_CONTAINERS {
-        return Err("Use a narrower label filter to discover up to 2,048 containers at a time.");
+        return Err(CONTAINER_LIMIT_MESSAGE);
     }
     if ids.iter().any(|id| !asset_id(id)) {
         return Err("Docker returned a noncanonical container ID.");
@@ -334,10 +408,12 @@ pub(crate) fn collect(settings: &Value) -> Result<Snapshot, &'static str> {
     {
         return Err("The Docker image snapshot changed during discovery. Try again.");
     }
+    let daemon = deployment::docker_daemon_id(["--context", &context])?;
     Ok(Snapshot {
         local: deployment::docker_host_in(Some(&context)).is_ok(),
         ssh_host: None,
         context,
+        daemon_id: Some(daemon),
         label: label.to_owned(),
         repository: settings["repository"]
             .as_str()
@@ -373,6 +449,10 @@ fn collect_ssh_with(
 ) -> Result<Snapshot, &'static str> {
     if !crate::delivery_discovery::enabled(&settings["docker_inventory"]) {
         return Err("Enable Docker inventory for this Linux host in Settings.");
+    }
+    let (_, _, port) = crate::linux_hosts::ssh_settings(bundle, &settings["port"])?;
+    if settings["last_discovery"]["asset_id"] != crate::linux_hosts::ssh_asset_id(target, port) {
+        return Err("Collect Linux inventory for this SSH host first.");
     }
     let docker = if crate::delivery_discovery::enabled(&settings["docker_sudo"]) {
         "sudo -n -- docker"
@@ -440,7 +520,8 @@ printf 'END\n'
         return Err(INVALID);
     }
     Ok(Snapshot {
-        context: format!("ssh/{target}"),
+        context: format!("ssh/{}", crate::linux_hosts::ssh_identity(target, port)),
+        daemon_id: None,
         ssh_host: Some(target.to_owned()),
         local: false,
         label: String::new(),
@@ -546,11 +627,16 @@ fn record_with(
     at: &str,
 ) -> Result<(String, usize), Error> {
     let context = snapshot.context.as_str();
-    let host = identity("docker", context);
+    let scope = snapshot
+        .daemon_id
+        .as_ref()
+        .map(|daemon| format!("{context}/{daemon}"));
+    let scope = scope.as_deref().unwrap_or(context);
+    let host = identity("docker", scope);
     let linux = snapshot
         .ssh_host
         .as_ref()
-        .map(|target| identity("linux", &format!("ssh/{target}")));
+        .map(|_| identity("linux", context));
     if let Some(linux) = linux.as_deref()
         && !store.exists(linux, "linux")?
     {
@@ -564,14 +650,14 @@ fn record_with(
         "docker",
         snapshot.ssh_host.as_deref().unwrap_or(context),
         at,
-        json!({"context":context,"scope":snapshot.label}),
+        json!({"context":context,"scope":snapshot.label,"daemon_id":snapshot.daemon_id}),
     )?;
     if let Some(linux) = linux.as_deref() {
         store.link(linux, &host, "HOSTS", at)?;
     }
     let mut recorded = BTreeSet::new();
     for container in &snapshot.containers {
-        let id = identity("container", &format!("{context}/{}", container.id));
+        let id = identity("container", &format!("{scope}/{}", container.id));
         let image = snapshot
             .images
             .get(&container.image)
@@ -594,16 +680,20 @@ fn record_with(
             data["reference"] = json!(reference);
             if snapshot.local {
                 data["docker_context"] = json!(context);
+                data["docker_daemon_id"] = json!(snapshot.daemon_id);
             }
             store.asset(&image_id, "image", reference, at, data)?;
             if !snapshot.repository.is_empty() {
                 store.link(&image_id, &snapshot.repository, "BUILT_FROM", at)?;
             }
         }
-        let mut container_data = json!({"container":container.id,"context":context,"image":digest,
+        let mut container_data = json!({"container":container.id,"context":context,"daemon_id":snapshot.daemon_id,"image":digest,
             "reference":container.reference,"running":container.running,"health":container.health,"service":container.service});
-        if let Some(target) = &snapshot.ssh_host {
-            container_data["scope"] = json!(format!("SSH Docker/{target}"));
+        if snapshot.ssh_host.is_some() {
+            container_data["scope"] = json!(format!(
+                "SSH Docker/{}",
+                context.strip_prefix("ssh/").unwrap_or(context)
+            ));
         }
         store.asset(
             &id,
@@ -692,4 +782,74 @@ impl Store<'_, '_> {
 
 fn identity(kind: &str, key: &str) -> String {
     format!("{:x}", Sha256::digest(format!("{kind}/{key}").as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_equal_contexts_on_distinct_daemons_separate() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("schema.sql")).unwrap();
+        let tx = db.transaction().unwrap();
+        let at = "2026-01-03T00:00:00+00:00";
+        let legacy = identity("docker", "default");
+        let mut store = Store::Sqlite(&tx);
+        store
+            .asset(
+                &legacy,
+                "docker",
+                "default",
+                at,
+                json!({"context":"default"}),
+            )
+            .unwrap();
+        let container_id = "1".repeat(64);
+        let digest = format!("sha256:{}", "2".repeat(64));
+        let collect = |daemon: &str| Snapshot {
+            context: "default".into(),
+            daemon_id: Some(daemon.into()),
+            local: true,
+            ssh_host: None,
+            label: String::new(),
+            repository: String::new(),
+            containers: vec![Container {
+                id: container_id.clone(),
+                name: "same-container".into(),
+                image: digest.clone(),
+                reference: "example.test/app:latest".into(),
+                running: true,
+                health: None,
+                service: None,
+            }],
+            images: BTreeMap::from([(
+                digest.clone(),
+                Image {
+                    digest: digest.clone(),
+                    repo_digests: None,
+                    labels: json!({}),
+                },
+            )]),
+        };
+        let (first, _) = record_sqlite(&tx, collect("daemon-one"), at).unwrap();
+        let (second, _) = record_sqlite(&tx, collect("daemon-two"), at).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, legacy);
+        assert_ne!(second, legacy);
+        assert_eq!(
+            record_sqlite(&tx, collect("daemon-one"), at).unwrap().0,
+            first
+        );
+        assert!(Store::Sqlite(&tx).exists(&legacy, "docker").unwrap());
+        let target = |host: &str| -> String {
+            tx.query_row(
+                "SELECT target_id FROM asset_links WHERE source_id=?1 AND kind='HOSTS'",
+                [host],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_ne!(target(&first), target(&second));
+    }
 }

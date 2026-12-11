@@ -55,6 +55,7 @@ pub struct TableReport {
 #[derive(Clone, Copy)]
 enum Column {
     Text(&'static str),
+    TextWithLegacyDefault(&'static str),
     Integer(&'static str),
     Blob(&'static str),
 }
@@ -62,13 +63,19 @@ enum Column {
 impl Column {
     fn name(self) -> &'static str {
         match self {
-            Self::Text(name) | Self::Integer(name) | Self::Blob(name) => name,
+            Self::Text(name)
+            | Self::TextWithLegacyDefault(name)
+            | Self::Integer(name)
+            | Self::Blob(name) => name,
         }
     }
 
     fn pg_expression(self) -> String {
         match self {
             Self::Text(name) => format!("CAST({name} AS TEXT)"),
+            Self::TextWithLegacyDefault(name) => {
+                format!("COALESCE(to_jsonb(source_row)->>'{name}', '')")
+            }
             Self::Integer(name) => format!("CAST({name} AS BIGINT)"),
             Self::Blob(name) => format!("CAST({name} AS BYTEA)"),
         }
@@ -76,7 +83,7 @@ impl Column {
 
     fn read(self, row: &postgres::Row, index: usize) -> Result<Value, postgres::Error> {
         match self {
-            Self::Text(_) => row.try_get(index).map(Value::Text),
+            Self::Text(_) | Self::TextWithLegacyDefault(_) => row.try_get(index).map(Value::Text),
             Self::Integer(_) => row.try_get(index).map(Value::Integer),
             Self::Blob(_) => row.try_get(index).map(Value::Blob),
         }
@@ -112,7 +119,7 @@ impl Table {
             .map(|column| column.pg_expression())
             .collect::<Vec<_>>()
             .join(", ");
-        format!("SELECT {expressions} FROM {}", self.name)
+        format!("SELECT {expressions} FROM {} AS source_row", self.name)
     }
 }
 
@@ -136,6 +143,17 @@ const TABLES: &[Table] = &[
         ],
         3,
         true,
+    ),
+    Table::new(
+        "provisioning_link_files",
+        &[
+            T("asset_id"),
+            T("repository_id"),
+            T("path"),
+            Column::TextWithLegacyDefault("revision"),
+        ],
+        2,
+        false,
     ),
     Table::new(
         "findings",
@@ -195,6 +213,24 @@ const TABLES: &[Table] = &[
         false,
     ),
     Table::new("approval_policies", &[T("id"), T("data")], 1, false),
+    Table::new(
+        "approval_policy_history",
+        &[
+            T("repository_id"),
+            I("revision"),
+            I("saved_at"),
+            T("actor"),
+            T("data"),
+        ],
+        2,
+        false,
+    ),
+    Table::new(
+        "operational_audit",
+        &[T("id"), T("kind"), T("actor"), I("created_at"), T("data")],
+        1,
+        false,
+    ),
     Table::new(
         "rollout_schedules",
         &[

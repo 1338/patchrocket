@@ -53,6 +53,7 @@ struct Container {
     name: String,
     image: String,
     reference: String,
+    declared_image: Option<String>,
     running: bool,
     ready: bool,
 }
@@ -75,12 +76,13 @@ pub fn collect(db: &Connection, settings: &Value) -> Result<Inventory, &'static 
                 private,
                 cli,
                 |reference| crate::secrets::bundle(db, reference),
-                |inventory, namespace, applications| {
+                |inventory, namespace, applications, build_trace| {
                     trace::collect(
                         trace::TraceDb::Sqlite(db),
                         inventory,
                         namespace,
                         applications,
+                        build_trace,
                     )
                 },
             )
@@ -105,12 +107,13 @@ pub(crate) fn collect_postgres(
                 private,
                 cli,
                 bundle,
-                |inventory, namespace, applications| {
+                |inventory, namespace, applications, build_trace| {
                     trace::collect(
                         trace::TraceDb::Postgres(&mut db.borrow_mut()),
                         inventory,
                         namespace,
                         applications,
+                        build_trace,
                     )
                 },
             )
@@ -124,18 +127,26 @@ fn collect_trace(
     private: &tempfile::TempDir,
     cli: &Reader,
     bundle: impl Fn(&str) -> Result<Value, crate::secrets::Error>,
-    collect: impl FnOnce(&Inventory, Option<&str>, Vec<Value>) -> Result<trace::Trace, &'static str>,
+    collect: impl FnOnce(
+        &Inventory,
+        Option<&str>,
+        Vec<Value>,
+        bool,
+    ) -> Result<trace::Trace, &'static str>,
 ) -> Result<trace::Trace, &'static str> {
-    if settings["build_trace"] == "static" {
-        return collect(inventory, None, Vec::new());
+    let mode = &settings["build_trace"];
+    if mode == "static" {
+        return collect(inventory, None, Vec::new(), true);
     }
-    if settings["build_trace"] != true {
-        return Ok(trace::Trace::default());
-    }
-    let namespace = settings["argo_namespace"]
+    let Some(namespace) = settings["argo_namespace"]
         .as_str()
         .filter(|name| dns_label(name))
-        .ok_or("Choose the Argo CD Application namespace in Settings.")?;
+    else {
+        return match mode {
+            Value::Bool(true) => Err("Choose the Argo CD Application namespace in Settings."),
+            _ => Ok(trace::Trace::default()),
+        };
+    };
     let auth = settings["argo_credential"]
         .as_str()
         .filter(|reference| !reference.is_empty());
@@ -165,7 +176,7 @@ fn collect_trace(
             "Argo CD Applications",
         )?
     };
-    collect(inventory, Some(namespace), applications)
+    collect(inventory, Some(namespace), applications, mode == true)
 }
 
 fn valid_context(value: &str) -> bool {
@@ -595,11 +606,20 @@ fn pod(object: &Value) -> Result<Pod, &'static str> {
             .as_str()
             .filter(|image| valid_image_reference(image))
             .unwrap_or(image);
+        let declared_image = object["spec"]["containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|container| container["name"] == name)
+            .and_then(|container| container["image"].as_str())
+            .filter(|image| valid_image_reference(image))
+            .map(str::to_owned);
         let running = present && status["state"]["running"].is_object();
         observed.push(Container {
             name: name.to_owned(),
             image: image.to_owned(),
             reference: reference.to_owned(),
+            declared_image,
             running,
             ready: running && status["ready"] == true,
         });
@@ -841,6 +861,7 @@ fn record_namespace(
                 json!({
                     "running":container.running,"ready":container.ready,"image":container.image,
                     "reference":container.reference,"scope":scope,"discovery_state":"observed",
+                    "declared_image":container.declared_image,
                 }),
             )?;
             db.remove_other_links(&container_id, &image, false)?;
@@ -1104,6 +1125,7 @@ mod tests {
             "kind":"Pod","metadata":{"name":"app-pod","uid":"pod","namespace":NS,"ownerReferences":[
                 {"controller":true,"kind":"ReplicaSet","uid":"replica"}
             ]},
+            "spec":{"containers":[{"name":"web","image":IMAGE}]},
             "status":{"phase":"Running","containerStatuses":[
                 {"name":"web","imageID":format!("docker-pullable://{IMAGE}"),"image":"registry.example/team/app:latest",
                     "ready":true,"state":{"running":{}}},
@@ -1167,7 +1189,7 @@ mod tests {
         for (source, target, kind) in [
             (workload, pod.clone(), "HOSTS"),
             (pod, container.clone(), "HOSTS"),
-            (container, image.clone(), "RUNS"),
+            (container.clone(), image.clone(), "RUNS"),
         ] {
             assert!(db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM asset_links WHERE source_id=?1 AND target_id=?2 AND kind=?3)",
@@ -1175,6 +1197,7 @@ mod tests {
             ).unwrap());
         }
         assert_eq!(existing(&db, &image).unwrap()["scan_source"], "Trivy");
+        assert_eq!(existing(&db, &container).unwrap()["declared_image"], IMAGE);
         assert_eq!(existing(&db, "prior").unwrap()["discovery_state"], "absent");
         assert_eq!(existing(&db, "prior").unwrap()["running"], false);
         assert_eq!(existing(&db, "outside").unwrap()["running"], true);

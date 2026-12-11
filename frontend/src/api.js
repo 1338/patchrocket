@@ -37,7 +37,9 @@ export async function api(path, { method = 'GET', csrf, body, signal, preserveDr
         const error = new Error(typeof data?.error === 'string' ? data.error : 'PatchRocket could not complete the request.');
         error.status = response.status;
         if (typeof data?.field === 'string') error.field = data.field;
+        if (response.status === 422 && /^[a-f0-9]{32}$/.test(data?.audit_id)) error.auditId = data.audit_id;
         if (response.status === 403 && ['csrf_expired', 'profile_confirmation_required'].includes(data?.code)) error.code = data.code;
+        if (response.status === 409 && data?.code === 'account_edit_stale') error.code = data.code;
         if (response.status === 422 && data?.code === 'release_tracking_settings_conflict') error.code = data.code;
         throw error;
     }
@@ -108,18 +110,24 @@ export async function connectionCheck(path, { resumeUrl, ...options }, onStatus)
     }
 }
 
-export function scheduleVisibleRefresh(delay, refresh) {
-    const refreshAt = performance.now() + delay;
+export function scheduleVisibleRefresh(delay, refresh, { refreshOnReconnect = false } = {}) {
+    let refreshAt = performance.now() + delay;
     let timer;
 
     function cancel() {
         clearTimeout(timer);
         document.removeEventListener('visibilitychange', schedule);
+        window.removeEventListener('online', reconnect);
+    }
+
+    function reconnect() {
+        refreshAt = performance.now();
+        schedule();
     }
 
     function schedule() {
         clearTimeout(timer);
-        if (document.hidden) return;
+        if (document.hidden || (refreshOnReconnect && !navigator.onLine)) return;
         const remaining = refreshAt - performance.now();
         if (remaining > 0) {
             timer = setTimeout(schedule, remaining);
@@ -130,13 +138,14 @@ export function scheduleVisibleRefresh(delay, refresh) {
     }
 
     document.addEventListener('visibilitychange', schedule);
+    if (refreshOnReconnect) window.addEventListener('online', reconnect);
     schedule();
     return cancel;
 }
 
 export function useResource(path, {
     enabled = true, refreshInterval, keepPreviousData = Boolean(refreshInterval), validate, refreshWhile, initialData, load = api,
-    preserveDraftOnRefresh = false,
+    preserveDraftOnRefresh = false, refreshOnReconnect = false,
 } = {}) {
     const [state, setState] = useState(() => initialData === undefined ? {} : { path, revision: -1, data: initialData });
     const [revision, setRevision] = useState(0);
@@ -182,7 +191,8 @@ export function useResource(path, {
         ).finally(() => {
             clearTimeout(requestTimeout);
             if (refreshInterval && !disposed && !signInRequired && (!refreshWhile || refreshWhile(lastSuccessful))) {
-                cancelRefresh = scheduleVisibleRefresh(refreshInterval, reload);
+                const delay = typeof refreshInterval === 'function' ? refreshInterval(lastSuccessful) : refreshInterval;
+                cancelRefresh = scheduleVisibleRefresh(delay, reload, { refreshOnReconnect });
             }
         });
 
@@ -192,7 +202,7 @@ export function useResource(path, {
             cancelRefresh?.();
             controller.abort();
         };
-    }, [path, enabled, revision, refreshInterval, keepPreviousData, preserveDraftOnRefresh, reload, validate, refreshWhile, load]);
+    }, [path, enabled, revision, refreshInterval, keepPreviousData, preserveDraftOnRefresh, refreshOnReconnect, reload, validate, refreshWhile, load]);
 
     return {
         data: samePath && (!pending || keepPreviousData) ? state.data : undefined,

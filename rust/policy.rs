@@ -48,6 +48,10 @@ const INDEPENDENT_VERIFICATION_REQUIRED: ApprovalHold = ApprovalHold {
 };
 
 impl ApprovalPolicy {
+    pub(crate) fn requires_independent_verification(&self) -> bool {
+        self.independent
+    }
+
     pub fn hold<E>(
         &self,
         strategy: &str,

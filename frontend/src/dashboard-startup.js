@@ -24,6 +24,7 @@
         if (message.isConnected) message.textContent = 'The dashboard is taking longer than expected to load.';
     }, 5000);
     document.addEventListener('DOMContentLoaded', () => {
+        if (message.closest('#dashboard-loading')?.dataset.routeLoading) return;
         clearTimeout(slow);
         if (message.isConnected) message.textContent = 'The dashboard could not start.';
     }, { once: true });

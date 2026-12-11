@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) const AUDIT_EVENT: &str = "release_polling_settings_saved";
 
 #[derive(Deserialize)]
 pub struct Form {
@@ -131,14 +132,18 @@ fn tracker_data(
     Ok(json!({"rows":entries,"editing":editing,"repositories":repositories,"clusters":clusters}))
 }
 
-pub fn save(db: &mut Connection, form: &Form) -> Result<(), Error> {
+pub fn save(db: &mut Connection, form: &Form, actor: &str) -> Result<(), Error> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    save_sqlite(&tx, form)?;
+    save_sqlite(&tx, form, actor)?;
     tx.commit()?;
     Ok(())
 }
 
-pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result<bool, Error> {
+pub(crate) fn save_sqlite(
+    tx: &rusqlite::Transaction<'_>,
+    form: &Form,
+    actor: &str,
+) -> Result<bool, Error> {
     let row = tx
         .query_row(&format!("{SELECT} AND c.id=?1"), [&form.change], |row| {
             Ok((
@@ -151,7 +156,7 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
         })
         .optional()?;
     let now = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
-    if let Some((next_at, record)) = configuration(form, row, now, |kind, id| {
+    if let Some((next_at, mut record)) = configuration(form, row, now, |kind, id| {
         Ok(tx
             .query_row(
                 "SELECT data FROM inventory_connections WHERE kind=?1 AND id=?2",
@@ -160,8 +165,24 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
             )
             .optional()?)
     })? {
+        let canceled_jobs = if next_at == 0 {
+            crate::release_poll::cancel_unclaimed(tx, &form.change)?
+        } else {
+            Vec::new()
+        };
+        if next_at == 0
+            && let Some(result) = crate::release_poll::cancel_request(&mut record, actor)
+        {
+            crate::preparation::event(tx, &form.change, "release_tracking", result)?;
+        }
         tx.execute("INSERT INTO release_tracking(id,next_at,lease_until,data) VALUES (?1,?2,0,?3)
-            ON CONFLICT(id) DO UPDATE SET next_at=excluded.next_at,lease_until=0,data=excluded.data",params![form.change,next_at,record])?;
+            ON CONFLICT(id) DO UPDATE SET next_at=excluded.next_at,lease_until=0,data=excluded.data",params![form.change,next_at,record.to_string()])?;
+        crate::preparation::event(
+            tx,
+            &form.change,
+            AUDIT_EVENT,
+            json!({"actor":actor,"scheduled":next_at > 0,"canceled_jobs":canceled_jobs}),
+        )?;
         return Ok(true);
     }
     Ok(false)
@@ -180,7 +201,7 @@ fn configuration(
     row: Option<TrackerConfig>,
     now: i64,
     mut lookup: impl FnMut(&str, &str) -> Result<Option<String>, Error>,
-) -> Result<Option<(i64, String)>, Error> {
+) -> Result<Option<(i64, Value)>, Error> {
     let bitbucket = form.bitbucket_credential.trim();
     let jenkins = form.jenkins_credential.trim();
     let registry = form.registry_credential.trim();
@@ -286,6 +307,7 @@ fn configuration(
         || record["native"] != true
         || scheduled != existing_next.is_some_and(|next| next > 0)
     {
+        record.as_object_mut().unwrap().remove("poll_hold");
         record["native"] = json!(true);
         record["settings"]["bitbucket_credential"] = json!(bitbucket);
         record["settings"]["jenkins_job"] = json!(job);
@@ -312,7 +334,7 @@ fn configuration(
         } else {
             0
         };
-        return Ok(Some((next_at, record.to_string())));
+        return Ok(Some((next_at, record)));
     }
     Ok(None)
 }
@@ -354,6 +376,7 @@ pub(crate) fn data_postgres(db: &mut postgres::Client, edit: Option<&str>) -> Re
 pub(crate) fn save_postgres(
     tx: &mut postgres::Transaction<'_>,
     form: &Form,
+    actor: &str,
 ) -> Result<bool, Error> {
     tx.query_opt(
         "SELECT id FROM changes WHERE id=$1 FOR UPDATE",
@@ -375,17 +398,35 @@ pub(crate) fn save_postgres(
             ))
         })
         .transpose()?;
-    if let Some((next_at, record)) = configuration(form, row, crate::worker::now(), |kind, id| {
-        Ok(tx
-            .query_opt(
-                "SELECT data FROM inventory_connections WHERE kind=$1 AND id=$2",
-                &[&kind, &id],
-            )?
-            .map(|row| row.try_get(0))
-            .transpose()?)
-    })? {
+    if let Some((next_at, mut record)) =
+        configuration(form, row, crate::worker::now(), |kind, id| {
+            Ok(tx
+                .query_opt(
+                    "SELECT data FROM inventory_connections WHERE kind=$1 AND id=$2",
+                    &[&kind, &id],
+                )?
+                .map(|row| row.try_get(0))
+                .transpose()?)
+        })?
+    {
+        let canceled_jobs = if next_at == 0 {
+            crate::release_poll::postgres::cancel_unclaimed(tx, &form.change)?
+        } else {
+            Vec::new()
+        };
+        if next_at == 0
+            && let Some(result) = crate::release_poll::cancel_request(&mut record, actor)
+        {
+            crate::preparation::postgres::event(tx, &form.change, "release_tracking", result)?;
+        }
         tx.execute("INSERT INTO release_tracking(id,next_at,lease_until,data) VALUES ($1,$2,0,$3)
-            ON CONFLICT(id) DO UPDATE SET next_at=excluded.next_at,lease_until=0,data=excluded.data",&[&form.change,&next_at,&record])?;
+            ON CONFLICT(id) DO UPDATE SET next_at=excluded.next_at,lease_until=0,data=excluded.data",&[&form.change,&next_at,&record.to_string()])?;
+        crate::preparation::postgres::event(
+            tx,
+            &form.change,
+            AUDIT_EVENT,
+            json!({"actor":actor,"scheduled":next_at > 0,"canceled_jobs":canceled_jobs}),
+        )?;
         return Ok(true);
     }
     Ok(false)
@@ -399,6 +440,7 @@ mod tests {
     fn edits_only_the_native_polling_inputs_and_keeps_a_paused_tracker_paused() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(include_str!("schema.sql")).unwrap();
+        db.execute_batch(crate::queue::SCHEMA).unwrap();
         let change = "a".repeat(24);
         db.execute("INSERT INTO changes VALUES (?1,'repo','finding','approved','time','docker-base',?2)",
             params![change,json!({"source_url":"https://bitbucket.org/team/source.git","image_verification":{"digest":"sha256:example"}}).to_string()]).unwrap();
@@ -439,7 +481,7 @@ mod tests {
             preserve_schedule: false,
             _token: String::new(),
         };
-        save(&mut db, &form).unwrap();
+        save(&mut db, &form, "fixture-admin").unwrap();
         let (next, raw): (i64, String) = db
             .query_row(
                 "SELECT next_at,data FROM release_tracking WHERE id=?1",
@@ -471,7 +513,7 @@ mod tests {
             namespace: Some("prod".into()),
             ..form
         };
-        save(&mut db, &form).unwrap();
+        save(&mut db, &form, "fixture-admin").unwrap();
         let settings = data(&db, Some(&change)).unwrap();
         assert_eq!(settings["editing"]["infra_connection"], "infra");
         assert_eq!(settings["editing"]["infra_file"], "apps/app.yaml");

@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 pub(crate) const KIND: &str = "check-kubernetes-connection";
+pub(crate) const POOL_KIND: &str = "check-pool-repository";
+pub(crate) const POOL_CLUSTER_KIND: &str = "check-pool-kubernetes";
+pub(crate) const POOL_CLUSTER_AUDIT: &str = "worker_pool_cluster_access_check";
 
 use axum::{
     Json,
@@ -56,6 +59,7 @@ const WORKLOADS: [(&str, &str); 5] = [
 ];
 
 pub(crate) fn enqueue(tx: &mut Transaction<'_>, id: &str, actor: &str) -> Result<String, Error> {
+    crate::worker_pools::lock_catalog(tx)?;
     let Some(mut settings) = connection(tx, id)? else {
         return Err("Choose a saved Kubernetes connection.".into());
     };
@@ -73,10 +77,17 @@ pub(crate) fn enqueue(tx: &mut Transaction<'_>, id: &str, actor: &str) -> Result
     {
         return Ok(last.into());
     }
-    let data = json!({"connection":id,"fingerprint":fingerprint(&settings),
-        "actor":actor,"action":"test","input":{"target":settings["target"]}});
+    let data = cluster_check_record(
+        &crate::database::read::Connection::borrowed_generic(tx),
+        id,
+        &settings,
+        "test",
+        actor,
+    )?;
+    let pool = data["worker_pool"].clone();
     let check = enqueue_record(tx, data, now)?;
-    settings["last_connection_check"] = json!({"id":check,"status":"queued","queued_at":now});
+    settings["last_connection_check"] =
+        json!({"id":check,"status":"queued","queued_at":now,"worker_pool":pool});
     tx.execute(
         "UPDATE inventory_connections SET data=$2 WHERE id=$1",
         &[&id, &settings.to_string()],
@@ -86,6 +97,9 @@ pub(crate) fn enqueue(tx: &mut Transaction<'_>, id: &str, actor: &str) -> Result
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Lookup {
+    pub(crate) connection: Option<String>,
+    pub(crate) worker_installation: Option<String>,
+    pub(crate) worker_pool: Option<String>,
     #[serde(default)]
     credential_mode: String,
     #[serde(default)]
@@ -94,11 +108,37 @@ pub(crate) struct Lookup {
     target: String,
     #[serde(default)]
     subdirectory: String,
+    #[serde(default)]
+    branch: String,
 }
 
 impl Lookup {
+    pub(crate) fn saved_repository_selection(
+        &self,
+        db: &crate::database::read::Connection<'_>,
+    ) -> Result<Value, Error> {
+        let id = self
+            .connection
+            .as_deref()
+            .filter(|id| crate::onboarding::allowed_id(id))
+            .ok_or("Choose a saved repository connection.")?;
+        let raw: String = db
+            .one(
+                "SELECT data FROM inventory_connections WHERE id=? AND kind='repository'",
+                &[&id],
+                |row| row.get(0),
+            )?
+            .ok_or("The saved repository connection is unavailable.")?;
+        access_selection("repository", &serde_json::from_str(&raw)?)
+    }
+
     pub(crate) fn repository_selection(&self) -> Result<Value, Error> {
-        repository_selection(self.target.trim(), &self.subdirectory, &self.credential)
+        repository_selection(
+            self.target.trim(),
+            &self.subdirectory,
+            &self.credential,
+            &self.branch,
+        )
     }
 }
 
@@ -107,12 +147,15 @@ pub(crate) fn enqueue_sqlite(
     action: &str,
     selection: Value,
     actor: &str,
+    saved_repository: Option<&str>,
+    installation: Option<&str>,
 ) -> Result<String, Error> {
+    let installation = installation.or(selection["inventory_worker"].as_str());
     enqueue_sqlite_record(
         db,
         json!({"actor":actor,"action":action,
         "input":{"target":selection["target"]},"selection":selection,
-        "selection_fingerprint":selection_fingerprint(&selection)}),
+        "saved_repository":saved_repository,"worker_installation":installation,"selection_fingerprint":selection_fingerprint(&selection)}),
     )
 }
 
@@ -149,12 +192,17 @@ pub(crate) fn enqueue_sqlite_cluster(
     {
         return Ok(id.into());
     }
-    let id = enqueue_sqlite_record(
-        db,
-        json!({"actor":actor,"action":"cluster",
-        "connection":connection,"fingerprint":fingerprint(&settings),"input":{"target":settings["target"]}}),
+    let data = cluster_check_record(
+        &crate::database::read::Connection::Sqlite(db),
+        connection,
+        &settings,
+        "cluster",
+        actor,
     )?;
-    settings["last_connection_check"] = json!({"id":id,"status":"queued","queued_at":now});
+    let pool = data["worker_pool"].clone();
+    let id = enqueue_sqlite_record(db, data)?;
+    settings["last_connection_check"] =
+        json!({"id":id,"status":"queued","queued_at":now,"worker_pool":pool});
     db.execute(
         "UPDATE inventory_connections SET data=?2 WHERE id=?1",
         rusqlite::params![connection, settings.to_string()],
@@ -174,7 +222,129 @@ fn sqlite_connection(db: &rusqlite::Connection, id: &str) -> Result<Option<Value
     Ok(row.as_deref().map(serde_json::from_str).transpose()?)
 }
 
-fn enqueue_sqlite_record(db: &rusqlite::Connection, mut data: Value) -> Result<String, Error> {
+fn check_payload(id: &str, data: &Value) -> Value {
+    json!({"check":id,"connection_id":data["connection"].as_str().or(data["saved_repository"].as_str())})
+}
+
+fn cluster_check_record(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+    settings: &Value,
+    action: &str,
+    actor: &str,
+) -> Result<Value, Error> {
+    let mut record = json!({"actor":actor,"action":action,"connection":id,
+        "worker_installation":settings["inventory_worker"],"fingerprint":fingerprint(settings),
+        "input":{"target":settings["target"]}});
+    if let Some(pool) = settings["scheduled_worker_pool"].as_str() {
+        let name = crate::worker_pools::pool_name(db, pool)?
+            .ok_or("Choose a saved Kubernetes inventory pool.")?;
+        record["worker_pool"] = json!(pool);
+        record["worker_pool_name"] = json!(name);
+        record["worker_installation"] = Value::Null;
+    }
+    Ok(record)
+}
+
+fn check_route(data: &Value) -> (&'static str, String) {
+    match data["worker_pool"].as_str() {
+        Some(id) => (
+            if data["connection"].is_string() {
+                POOL_CLUSTER_KIND
+            } else {
+                POOL_KIND
+            },
+            crate::worker_pools::transport(id),
+        ),
+        None => (
+            KIND,
+            crate::queue::repository_queue(data["worker_installation"].as_str()),
+        ),
+    }
+}
+
+pub(crate) fn pool_repository_record(
+    db: &crate::database::read::Connection<'_>,
+    form: &Lookup,
+    action: &str,
+    actor: &str,
+) -> Result<Value, Error> {
+    let Some(pool) = form.worker_pool.as_deref() else {
+        return Err("Choose a saved worker pool.".into());
+    };
+    if action != "repository" || form.connection.is_none() || form.worker_installation.is_some() {
+        return Err("Choose one worker pool for a saved repository access check.".into());
+    }
+    let name = crate::worker_pools::pool_name(db, pool)?.ok_or("Choose a saved worker pool.")?;
+    let selection = form.saved_repository_selection(db)?;
+    Ok(json!({
+        "actor":actor,"action":"repository","input":{"target":selection["target"]},
+        "saved_repository":form.connection,"selection":selection,
+        "selection_fingerprint":selection_fingerprint(&selection),
+        "worker_pool":pool,"worker_pool_name":name
+    }))
+}
+
+fn pool_source_current(
+    db: &crate::database::read::Connection<'_>,
+    data: &Value,
+) -> Result<bool, Error> {
+    if let Some(id) = data["connection"].as_str() {
+        let current = db.one(
+            "SELECT data FROM inventory_connections WHERE id=?1 AND kind='cluster'",
+            &[&id],
+            |row| row.get::<_, String>(0),
+        )?;
+        let Some(raw) = current else {
+            return Ok(false);
+        };
+        let settings: Value = serde_json::from_str(&raw)?;
+        return Ok(data["worker_pool"] == settings["scheduled_worker_pool"]
+            && data["fingerprint"] == fingerprint(&settings));
+    }
+    let Some(id) = data["saved_repository"].as_str() else {
+        return Ok(false);
+    };
+    let raw = db.one(
+        "SELECT data FROM inventory_connections WHERE id=?1 AND kind='repository'",
+        &[&id],
+        |row| row.get::<_, String>(0),
+    )?;
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let settings = serde_json::from_str(&raw)?;
+    Ok(access_selection("repository", &settings)
+        .is_ok_and(|selection| data["selection_fingerprint"] == selection_fingerprint(&selection)))
+}
+
+fn pool_check_current(
+    db: &crate::database::read::Connection<'_>,
+    data: &Value,
+    transport: &str,
+    installation: Option<&str>,
+) -> Result<bool, Error> {
+    let (Some(pool), Some(installation)) = (data["worker_pool"].as_str(), installation) else {
+        return Ok(false);
+    };
+    Ok(crate::worker_pools::transport(pool) == transport
+        && crate::worker_pools::member_transport(db, installation)?.as_deref() == Some(transport)
+        && pool_source_current(db, data)?)
+}
+
+fn pool_audit(data: &Value, id: &str) -> Value {
+    json!({
+        "check":id,"pool":data["worker_pool"],"name":data["worker_pool_name"],
+        "connection":data["connection"].as_str().or(data["saved_repository"].as_str()),"worker_installation":data["worker_installation"],
+        "passed":data["result"]["passed"],"revision":data["result"]["revision"],
+        "permissions":data["result"]["permissions"],
+    })
+}
+
+pub(crate) fn enqueue_sqlite_record(
+    db: &rusqlite::Connection,
+    mut data: Value,
+) -> Result<String, Error> {
     let id = crate::connections::random_id()?;
     let now = crate::worker::now();
     data["native"] = json!(true);
@@ -191,7 +361,8 @@ fn enqueue_sqlite_record(db: &rusqlite::Connection, mut data: Value) -> Result<S
         "INSERT INTO operator_settings(id,data) VALUES (?1,?2)",
         rusqlite::params![format!("kube-check:{id}"), data.to_string()],
     )?;
-    crate::queue::enqueue(db, "jobs", KIND, &json!({"check":id}), now)?;
+    let (kind, queue) = check_route(&data);
+    crate::queue::enqueue(db, &queue, kind, &check_payload(&id, &data), now)?;
     Ok(id)
 }
 
@@ -235,6 +406,7 @@ pub(crate) fn sqlite_status(
 pub(crate) fn process_sqlite(
     db: &mut rusqlite::Connection,
     job: &crate::queue::ClaimedJob,
+    installation: Option<&str>,
 ) -> Result<&'static str, Error> {
     use rusqlite::{TransactionBehavior::Immediate, params};
     let id = job.payload["check"].as_str().unwrap_or_default();
@@ -251,6 +423,17 @@ pub(crate) fn process_sqlite(
     if !job.renew(&start, now, crate::worker::LEASE_SECONDS)? {
         return Ok("lease_lost");
     }
+    let pooled = matches!(job.kind.as_str(), POOL_KIND | POOL_CLUSTER_KIND);
+    let pool_current = !pooled
+        || pool_check_current(
+            &crate::database::read::Connection::Sqlite(&start),
+            &data,
+            job.transport(),
+            installation,
+        )?;
+    if pooled {
+        data["worker_installation"] = json!(installation);
+    }
     let connection = data["connection"].as_str().map(str::to_owned);
     let saved = match &connection {
         Some(id) => {
@@ -264,7 +447,9 @@ pub(crate) fn process_sqlite(
         params![key, data.to_string()],
     )?;
     start.commit()?;
-    let mut report = if connection.is_some() {
+    let mut report = if !pool_current {
+        Err(CHANGED)
+    } else if connection.is_some() {
         match saved {
             Some(settings) => {
                 probe_with(&settings, |reference| crate::secrets::bundle(db, reference))
@@ -281,6 +466,9 @@ pub(crate) fn process_sqlite(
     let finish = db.transaction_with_behavior(Immediate)?;
     let now = crate::worker::now();
     let mut saved = None;
+    if pooled && !pool_source_current(&crate::database::read::Connection::Sqlite(&finish), &data)? {
+        report = Err(CHANGED);
+    }
     if let Some(id) = &connection {
         saved = sqlite_connection(&finish, id)?.filter(|settings| current(settings, &data, &key));
         if saved.is_none() {
@@ -321,6 +509,23 @@ pub(crate) fn process_sqlite(
         "UPDATE operator_settings SET data=?2 WHERE id=?1",
         params![key, data.to_string()],
     )?;
+    if pooled {
+        finish.execute(
+            "INSERT INTO operational_audit(id,kind,actor,created_at,data)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![
+                crate::auth::random_hex::<16>()?,
+                if job.kind == POOL_CLUSTER_KIND {
+                    POOL_CLUSTER_AUDIT
+                } else {
+                    "worker_pool_access_check"
+                },
+                data["actor"].as_str(),
+                now,
+                pool_audit(&data, id).to_string()
+            ],
+        )?;
+    }
     finish.commit()?;
     Ok(if passed { "complete" } else { "failed" })
 }
@@ -332,7 +537,14 @@ pub(crate) fn enqueue_lookup(
     actor: &str,
 ) -> Result<String, Error> {
     let selection = form.selection(action)?;
-    enqueue_selection(tx, action, selection, actor)
+    enqueue_selection(
+        tx,
+        action,
+        selection,
+        actor,
+        None,
+        form.worker_installation.as_deref(),
+    )
 }
 
 impl Lookup {
@@ -358,14 +570,19 @@ fn repository_selection(
     target: &str,
     subdirectory: &str,
     credential: &str,
+    branch: &str,
 ) -> Result<Value, Error> {
     let remote = crate::remote_git::origin(target).is_some();
     let credential = credential.trim();
     let scope = subdirectory.trim();
+    let branch = branch.trim();
+    if !branch.is_empty() && (!remote || !crate::remote_git::valid_tracking_branch(branch)) {
+        return Err("Enter a valid branch for the HTTPS repository.".into());
+    }
     if target.len() > 4096
         || target.chars().any(char::is_control)
         || !(std::path::Path::new(target).is_absolute()
-            || remote && crate::secrets::valid_reference(credential))
+            || remote && (credential.is_empty() || crate::secrets::valid_reference(credential)))
         || scope.len() > 500
         || !scope.is_empty()
             && !scope.split('/').all(|segment| {
@@ -375,9 +592,14 @@ fn repository_selection(
                         .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
             })
     {
-        return Err("Enter a valid repository, committed directory and managed credential for HTTPS access.".into());
+        return Err("Enter a valid repository and committed directory. Use a valid managed reference if you supply a credential.".into());
     }
-    Ok(json!({"target":target,"subdirectory":scope,"credential":remote.then_some(credential)}))
+    let mut selection =
+        json!({"target":target,"subdirectory":scope,"credential":remote.then_some(credential)});
+    if !branch.is_empty() {
+        selection["branch"] = json!(branch);
+    }
+    Ok(selection)
 }
 
 pub(crate) fn access_selection(kind: &str, fields: &Value) -> Result<Value, Error> {
@@ -385,7 +607,12 @@ pub(crate) fn access_selection(kind: &str, fields: &Value) -> Result<Value, Erro
     let target = get("target");
     let credential = get("credential");
     if kind == "repository" {
-        return repository_selection(target, get("subdirectory"), credential);
+        let mut selection =
+            repository_selection(target, get("subdirectory"), credential, get("branch"))?;
+        if let Some(worker) = fields["inventory_worker"].as_str() {
+            selection["inventory_worker"] = json!(worker);
+        }
+        return Ok(selection);
     }
     let mode = fields["credential_mode"]
         .as_str()
@@ -410,13 +637,54 @@ pub(crate) fn enqueue_selection(
     action: &str,
     selection: Value,
     actor: &str,
+    saved_repository: Option<&str>,
+    installation: Option<&str>,
 ) -> Result<String, Error> {
+    let installation = installation.or(selection["inventory_worker"].as_str());
     enqueue_record(
         tx,
         json!({"actor":actor,"action":action,"input":{"target":selection["target"]},"selection":selection,
-            "selection_fingerprint":selection_fingerprint(&selection)}),
+            "saved_repository":saved_repository,"worker_installation":installation,"selection_fingerprint":selection_fingerprint(&selection)}),
         crate::worker::now(),
     )
+}
+
+pub(crate) fn saved_repository_check(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+    settings: &Value,
+    now: i64,
+) -> Result<Option<Value>, Error> {
+    let Ok(selection) = access_selection("repository", settings) else {
+        return Ok(None);
+    };
+    let fingerprint = selection_fingerprint(&selection);
+    let latest = db.one(
+        "SELECT id,data FROM operator_settings WHERE id LIKE 'kube-check:%'
+         AND json_extract(data, '$.saved_repository') = ?1
+         AND json_extract(data, '$.selection_fingerprint') = ?2
+         ORDER BY CAST(json_extract(data, '$.queued_at') AS BIGINT) DESC, id DESC LIMIT 1",
+        &[&id, &fingerprint],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let Some((key, raw)) = latest else {
+        return Ok(None);
+    };
+    let record: Value = serde_json::from_str(&raw)?;
+    if record["expires"]
+        .as_i64()
+        .is_none_or(|expires| expires <= now)
+    {
+        return Ok(None);
+    }
+    let check = key.strip_prefix("kube-check:").unwrap_or_default();
+    if check.len() != 32 || !crate::onboarding::allowed_id(check) {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"id":check,"status":record["status"],"passed":record["result"]["passed"],
+        "message":record["result"]["message"],"revision":record["result"]["revision"]}),
+    ))
 }
 
 fn selection_fingerprint(selection: &Value) -> String {
@@ -452,10 +720,14 @@ fn matches_selection(data: &Value, action: &str, selection: &Value) -> bool {
         && data["selection_fingerprint"] == selection_fingerprint(selection)
 }
 
-fn enqueue_record(tx: &mut Transaction<'_>, mut data: Value, now: i64) -> Result<String, Error> {
+pub(crate) fn enqueue_record(
+    tx: &mut Transaction<'_>,
+    mut data: Value,
+    now: i64,
+) -> Result<String, Error> {
     let check = crate::connections::random_id()?;
     let key = format!("kube-check:{check}");
-    let payload = json!({"check":check}).to_string();
+    let payload = check_payload(&check, &data).to_string();
     data["native"] = json!(true);
     data["status"] = json!("queued");
     data["queued_at"] = json!(now);
@@ -470,20 +742,23 @@ fn enqueue_record(tx: &mut Transaction<'_>, mut data: Value, now: i64) -> Result
         "INSERT INTO operator_settings(id,data) VALUES ($1,$2)",
         &[&key, &data.to_string()],
     )?;
-    tx.execute(
-        "INSERT INTO rust_jobs(queue_name,kind,payload,available_at) VALUES ('jobs',$1,$2,$3)",
-        &[&KIND, &payload, &now],
-    )?;
+    let (kind, queue) = check_route(&data);
+    crate::queue::enqueue_postgres(tx, &queue, kind, &payload, now)?;
     Ok(check)
 }
 
 pub(crate) fn process(
     db: &mut Client,
     job: &crate::postgres_worker::Job,
+    installation: &str,
 ) -> Result<&'static str, Error> {
     let id = job.payload["check"].as_str().unwrap_or_default();
     let key = format!("kube-check:{id}");
     let mut tx = db.transaction()?;
+    let pooled = job.transport().starts_with("worker-pool:");
+    if pooled {
+        crate::worker_pools::lock_catalog(&mut tx)?;
+    }
     let row = tx.query_opt(
         "SELECT data FROM operator_settings WHERE id=$1 FOR UPDATE",
         &[&key],
@@ -506,6 +781,16 @@ pub(crate) fn process(
     if !job.renew(&mut tx, now)? {
         return Ok("lease_lost");
     }
+    let pool_current = !pooled
+        || pool_check_current(
+            &crate::database::read::Connection::borrowed_generic(&mut tx),
+            &data,
+            job.transport(),
+            Some(installation),
+        )?;
+    if pooled {
+        data["worker_installation"] = json!(installation);
+    }
     if matches!(
         data["action"].as_str(),
         Some("contexts" | "namespaces" | "repository" | "cluster")
@@ -516,16 +801,33 @@ pub(crate) fn process(
             &[&key, &data.to_string()],
         )?;
         tx.commit()?;
-        let report = match lookup(db, &data) {
-            Ok(report) => report,
-            Err(error) => json!({"passed":false,"message":error}),
-        };
+        let mut report = if pool_current {
+            lookup(db, &data)
+        } else {
+            Err(CHANGED)
+        }
+        .unwrap_or_else(|error| json!({"passed":false,"message":error}));
+        let mut tx = db.transaction()?;
+        if pooled {
+            let repository = data["saved_repository"].as_str();
+            tx.query_opt(
+                "SELECT id FROM inventory_connections WHERE id=$1 FOR SHARE",
+                &[&repository],
+            )?;
+            if !pool_source_current(
+                &crate::database::read::Connection::borrowed_generic(&mut tx),
+                &data,
+            )? {
+                report = json!({"passed":false,"message":CHANGED});
+            }
+        }
         data["selection"] = Value::Null;
-        return finish(db.transaction()?, job, &key, data, report);
+        return finish(tx, job, &key, data, report);
     }
 
     let id = data["connection"].as_str().unwrap_or_default().to_owned();
-    let mut settings = connection(&mut tx, &id)?.filter(|settings| current(settings, &data, &key));
+    let mut settings =
+        connection(&mut tx, &id)?.filter(|settings| pool_current && current(settings, &data, &key));
     if let Some(settings) = &mut settings {
         settings["last_connection_check"]["status"] = json!("running");
         tx.execute(
@@ -589,6 +891,23 @@ fn finish(
         "UPDATE operator_settings SET data=$2 WHERE id=$1",
         &[&key, &data.to_string()],
     )?;
+    if job.transport().starts_with("worker-pool:") {
+        tx.execute(
+            "INSERT INTO operational_audit(id,kind,actor,created_at,data)
+             VALUES ($1,$2,$3,$4,$5)",
+            &[
+                &crate::auth::random_hex::<16>()?,
+                &(if data["connection"].is_string() {
+                    POOL_CLUSTER_AUDIT
+                } else {
+                    "worker_pool_access_check"
+                }),
+                &data["actor"].as_str(),
+                &now,
+                &pool_audit(&data, key.trim_start_matches("kube-check:")).to_string(),
+            ],
+        )?;
+    }
     tx.commit()?;
     Ok(if passed { "complete" } else { "failed" })
 }
@@ -677,7 +996,12 @@ fn lookup_kubernetes(
                 Command::new("kubectl").args(["config", "view", "-o", "json"]),
                 Duration::from_secs(8),
             )
-            .ok_or("Could not read the worker kubeconfig.")?,
+            .map_err(|error| {
+                super::super::kubectl_execution_issue(
+                    error.kind(),
+                    "Could not read the worker kubeconfig.",
+                )
+            })?,
             super::super::KubeAuth::Managed(reference) => {
                 let bundle = bundle(&reference)
                     .map_err(|_| "Could not read the managed Kubernetes credential.")?;
@@ -705,8 +1029,7 @@ fn lookup_kubernetes(
     }
     let (context, auth) = connection_auth(settings)?;
     let private = super::super::scoped_config_with(context, &auth, bundle)?;
-    let entries=Reader::new(context,private.path()).list(None,"namespaces","namespaces")
-        .map_err(|_| "The worker could not list namespaces. Enter the authorized namespace names manually.")?;
+    let entries = Reader::new(context, private.path()).list(None, "namespaces", "namespaces")?;
     let mut names = BTreeSet::new();
     for entry in &entries {
         let name = entry["metadata"]["name"]
@@ -730,21 +1053,22 @@ fn connection(tx: &mut Transaction<'_>, id: &str) -> Result<Option<Value>, Error
 }
 
 fn fingerprint(settings: &Value) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            json!([
-                settings["target"],
-                settings["credential_mode"],
-                settings["credential"],
-                settings["namespace_mode"],
-                settings["namespaces"],
-                settings["namespace"],
-                settings["all_namespaces"]
-            ])
-            .to_string()
-        )
-    )
+    let mut fields = vec![
+        &settings["target"],
+        &settings["credential_mode"],
+        &settings["credential"],
+        &settings["namespace_mode"],
+        &settings["namespaces"],
+        &settings["namespace"],
+        &settings["all_namespaces"],
+    ];
+    if settings["inventory_worker"].is_string() {
+        fields.push(&settings["inventory_worker"]);
+    }
+    if settings["scheduled_worker_pool"].is_string() {
+        fields.push(&settings["scheduled_worker_pool"]);
+    }
+    format!("{:x}", Sha256::digest(json!(fields).to_string()))
 }
 
 fn current(settings: &Value, data: &Value, key: &str) -> bool {
@@ -776,19 +1100,18 @@ fn probe_with(
             .arg("--request-timeout=5s");
         command
     };
+    let identity_failure = "The worker could not verify the Kubernetes identity. Check connectivity, credentials and SelfSubjectReview access.";
     let identity = run(
         command().args(["auth", "whoami", "-o", "json"]),
         Duration::from_secs(8),
-    );
-    if !identity.is_some_and(|identity| {
-        identity["kind"] == "SelfSubjectReview"
-            && identity["status"]["userInfo"]["username"]
-                .as_str()
-                .is_some_and(|name| !name.is_empty() && name != "system:anonymous")
-    }) {
-        return Err(
-            "The worker could not verify the Kubernetes identity. Check connectivity, credentials and SelfSubjectReview access.",
-        );
+    )
+    .map_err(|error| super::super::kubectl_execution_issue(error.kind(), identity_failure))?;
+    if identity["kind"] != "SelfSubjectReview"
+        || !identity["status"]["userInfo"]["username"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty() && name != "system:anonymous")
+    {
+        return Err(identity_failure);
     }
 
     let scopes: Vec<_> = match &selected {
@@ -821,6 +1144,7 @@ fn probe_with(
                     remaining.min(Duration::from_secs(7)),
                 );
                 allowed = output
+                    .ok()
                     .filter(|review| {
                         review["kind"] == "SelfSubjectAccessReview"
                             && review["status"]["evaluationError"]
@@ -846,10 +1170,12 @@ fn probe_with(
     Ok(json!({"passed":passed,"permissions":permissions,"message":message}))
 }
 
-fn run(command: &mut Command, limit: Duration) -> Option<Value> {
-    let output = crate::preparation::run(command, limit).ok()?;
+fn run(command: &mut Command, limit: Duration) -> std::io::Result<Value> {
+    let output = crate::preparation::run(command, limit)?;
     if output.len() > 1_048_576 {
-        return None;
+        return Err(std::io::Error::other(
+            "Kubernetes check output exceeded the limit.",
+        ));
     }
-    serde_json::from_slice(&output).ok()
+    serde_json::from_slice(&output).map_err(std::io::Error::other)
 }

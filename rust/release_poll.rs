@@ -10,11 +10,202 @@ use crate::secrets;
 pub(crate) mod postgres;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub(crate) const QUEUE: &str = "release-checks";
+pub(crate) const KIND: &str = "poll-release";
+const WORKER_CHANGED: &str = "Release inputs have no matching worker placement for this check. Review the repository and Kubernetes assignments in Settings.";
+type PlacedPoll<'a> = (&'a Value, &'a str);
+
+fn placement(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+    tracker: &Value,
+    lock: bool,
+) -> Result<(String, Value), Error> {
+    let mut payload = json!({
+        "id": id,
+        "connection_id": null,
+        "release_infra_connection_id": null,
+        "release_cluster_connection_id": null,
+    });
+    let asset: Option<String> =
+        db.one("SELECT asset_id FROM changes WHERE id=?1", &[&id], |row| {
+            row.get(0)
+        })?;
+    let mut transport = if let Some(asset) = asset {
+        crate::asset_schedules::place_repository_job(db, &asset, &mut payload, lock)?
+    } else {
+        "jobs".to_owned()
+    };
+    for (setting, field, kind) in [
+        (
+            "infra_connection",
+            "release_infra_connection_id",
+            "repository",
+        ),
+        (
+            "cluster_connection",
+            "release_cluster_connection_id",
+            "cluster",
+        ),
+    ] {
+        let Some(connection) = tracker["settings"][setting]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        payload[field] = json!(connection);
+        let query = format!(
+            "SELECT json_extract(data, '$.inventory_worker') FROM inventory_connections
+             WHERE id=?1 AND kind=?2{}",
+            if lock { " FOR SHARE" } else { "" },
+        );
+        if let Some(worker) = db
+            .one(&query, &[&connection, &kind], |row| {
+                row.get::<_, Option<String>>(0)
+            })?
+            .flatten()
+        {
+            let required = crate::queue::installation_queue(&worker);
+            if transport != "jobs" && transport != required {
+                payload["placement_conflict"] = json!(true);
+            }
+            payload["worker_installation"] = json!(worker);
+            transport = required;
+        }
+    }
+    if payload["placement_conflict"] == true {
+        payload["worker_installation"] = Value::Null;
+        transport = QUEUE.to_owned();
+    }
+    Ok((
+        if transport == "jobs" {
+            QUEUE.to_owned()
+        } else {
+            transport
+        },
+        payload,
+    ))
+}
+
+fn placement_eligible(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+    tracker: &Value,
+    queued: Option<PlacedPoll<'_>>,
+) -> Result<bool, Error> {
+    let (expected, current) = placement(db, id, tracker, false)?;
+    if current["placement_conflict"] == true {
+        return Ok(false);
+    }
+    let Some((payload, transport)) = queued else {
+        return Ok(expected == QUEUE);
+    };
+    Ok(expected == transport
+        && payload["placement_conflict"] != true
+        && [
+            "connection_id",
+            "release_infra_connection_id",
+            "release_cluster_connection_id",
+        ]
+        .iter()
+        .all(|key| {
+            payload
+                .get(*key)
+                .is_none_or(|saved| *saved == current[*key])
+        }))
+}
 const LEASE_SECONDS: i64 = 1800;
 const RETRY_SECONDS: i64 = 60;
 const MAX_BODY: usize = 1_048_576;
 const BITBUCKET: &str = "https://api.bitbucket.org/2.0/repositories";
 const BUILD_TREE: &str = "builds[number,result,building,actions[lastBuiltRevision[SHA1]]]{0,50}";
+pub(crate) const POLLABLE: &str =
+    "c.status='approved' AND c.strategy NOT IN ('standalone-binary','iac-image')
+    AND coalesce(json_extract(r.data,'$.result.status'),'') NOT IN ('verified','closed')";
+pub(crate) const NATIVE: &str = "coalesce(json_extract(r.data,'$.native')=1,0)";
+pub(crate) const REQUEST_EVENT: &str = "release_polling_requested";
+pub(crate) const CANCELED: &str =
+    "The queued release check was canceled before it started because polling was paused.";
+
+fn request_evidence(
+    actor: &str,
+    deadline: i64,
+    request: Option<&str>,
+    canceled_jobs: &[i64],
+) -> Value {
+    json!({"action":if deadline > 0 { "check" } else { "pause" },"actor":actor,
+        "due_at":(deadline > 0).then_some(deadline),"request":request,"canceled_jobs":canceled_jobs})
+}
+
+fn take_request(tracker: &mut Value) -> Option<String> {
+    tracker
+        .as_object_mut()?
+        .remove("pending_request")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn requested_result(request: &str, actor: &str, status: &str, note: &str) -> Value {
+    json!({"request":request,"actor":actor,"status":status,"note":note})
+}
+
+pub(crate) fn poll_result_audit(result: &Value, request: Option<(&str, &str)>) -> Value {
+    let mut event = json!({"status":result["status"],"note":result["note"]});
+    if let Some((id, actor)) = request {
+        event["request"] = json!(id);
+        event["actor"] = json!(actor);
+    }
+    if result["status"] == "verified" {
+        let upstream = &result["native_upstream"];
+        let rollout = &result["checks"]["Kubernetes rollout"];
+        for (field, value) in [
+            ("build_revision", &upstream["build_revision"]),
+            ("build_number", &upstream["build_number"]),
+            ("image", &result["artifact"]["image"]),
+            ("ready", &rollout["ready"]),
+            ("expected", &rollout["expected"]),
+        ] {
+            if value.is_string() || value.is_u64() {
+                event[field] = value.clone();
+            }
+        }
+        for field in [
+            "connection",
+            "connection_name",
+            "context",
+            "namespace",
+            "deployment",
+            "container",
+            "application",
+            "application_namespace",
+            "deployment_uid",
+            "generation",
+            "infrastructure_revision",
+            "infrastructure_manifest",
+        ] {
+            if rollout[field].is_string() || rollout[field].is_u64() {
+                event[field] = rollout[field].clone();
+            }
+        }
+        if let Some(revisions) =
+            result["checks"]["Argo CD sync"]["argo_source_revisions"].as_array()
+        {
+            event["argo_source_revisions"] = json!(revisions);
+        }
+    }
+    event
+}
+
+pub(crate) fn cancel_request(tracker: &mut Value, actor: &str) -> Option<Value> {
+    let request = take_request(tracker)?;
+    Some(requested_result(
+        &request,
+        actor,
+        "superseded",
+        "Scheduled polling was disabled before a result was recorded.",
+    ))
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -40,29 +231,166 @@ pub fn due_ids(db: &Connection, now: i64, limit: usize) -> rusqlite::Result<Vec<
     scheduled_ids(db, now, limit, false)
 }
 
+pub(crate) fn enqueue_due(db: &mut Connection, now: i64) -> Result<Value, Error> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let selected: Option<(String, String)> = tx
+        .query_row(
+            &format!(
+                "SELECT r.id,r.data FROM release_tracking r JOIN changes c ON c.id=r.id
+        WHERE r.next_at>0 AND r.next_at<=?1 AND r.lease_until<=?1 AND {POLLABLE} AND {NATIVE}
+        AND NOT EXISTS (SELECT 1 FROM rust_jobs j WHERE j.kind=?2
+            AND j.finished_at IS NULL AND json_extract(j.payload,'$.id')=r.id)
+        ORDER BY r.next_at,r.id LIMIT 1"
+            ),
+            params![now, KIND],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, raw)) = &selected {
+        let (transport, payload) = placement(
+            &crate::database::read::Connection::Sqlite(&tx),
+            id,
+            &serde_json::from_str(raw)?,
+            false,
+        )?;
+        crate::queue::enqueue(&tx, &transport, KIND, &payload, now)?;
+    }
+    tx.commit()?;
+    Ok(json!({"counts":{"total":usize::from(selected.is_some())}}))
+}
+
+pub(crate) fn process_next(db: &mut Connection) -> Result<(), Error> {
+    let Some(job) = crate::queue::claim(db, QUEUE, crate::worker::now(), LEASE_SECONDS)? else {
+        return Ok(());
+    };
+    process(db, &job)?;
+    Ok(())
+}
+
+pub(crate) fn process(
+    db: &mut Connection,
+    job: &crate::queue::ClaimedJob,
+) -> Result<&'static str, Error> {
+    let id = job.payload["id"]
+        .as_str()
+        .ok_or("Missing release tracker ID.")?;
+    let outcome = check_placed(
+        db,
+        id,
+        true,
+        &http()?,
+        Some((&job.payload, job.transport())),
+    )?;
+    let at = crate::worker::now();
+    if let Outcome::Held {
+        reason: WORKER_CHANGED,
+    } = outcome
+    {
+        return Ok(if job.fail(db, at, WORKER_CHANGED)? {
+            "failed"
+        } else {
+            "lease_lost"
+        });
+    }
+    Ok(if job.complete(db, at)? {
+        "complete"
+    } else {
+        "lease_lost"
+    })
+}
+
 pub(crate) fn scheduled_ids(
     db: &Connection,
     now: i64,
     limit: usize,
     native_only: bool,
 ) -> rusqlite::Result<Vec<String>> {
-    db.prepare("SELECT r.id FROM release_tracking r JOIN changes c ON c.id=r.id
-        WHERE r.next_at > 0 AND r.next_at <= ?1 AND r.lease_until <= ?1 AND c.status='approved'
-          AND c.strategy NOT IN ('standalone-binary','iac-image')
-          AND (?3=0 OR json_extract(r.data,'$.native')=1)
-          AND COALESCE(json_extract(r.data,'$.result.status'),'') NOT IN ('verified','closed') ORDER BY r.next_at,r.id LIMIT ?2")?
-        .query_map(params![now,limit.clamp(1,50),native_only], |row|row.get(0))?.collect()
+    db.prepare(&format!(
+        "SELECT r.id FROM release_tracking r JOIN changes c ON c.id=r.id
+        WHERE r.next_at > 0 AND r.next_at <= ?1 AND r.lease_until <= ?1 AND {POLLABLE}
+          AND (?3=0 OR {NATIVE}) ORDER BY r.next_at,r.id LIMIT ?2"
+    ))?
+    .query_map(params![now, limit.clamp(1, 50), native_only], |row| {
+        row.get(0)
+    })?
+    .collect()
 }
 
-pub(crate) fn set_schedule(db: &Connection, id: &str, at: i64) -> rusqlite::Result<bool> {
-    Ok(db.execute(
-        "UPDATE release_tracking SET next_at=?2,data=json_set(data,'$.native',json('true'))
+pub(crate) fn scheduler_summary(db: &Connection, now: i64) -> rusqlite::Result<Value> {
+    let (due, oldest) = db.query_row(
+        &format!(
+            "SELECT count(*), min(r.next_at)
+        FROM release_tracking r JOIN changes c ON c.id=r.id
+        WHERE r.next_at>0 AND r.next_at<=?1 AND r.lease_until<=?1 AND {POLLABLE} AND {NATIVE}"
+        ),
+        [now],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+    )?;
+    let latest = crate::queue::scheduler::latest_sqlite(db, "release-poller")?;
+    Ok(json!({"due_count":due,"oldest_due":oldest,"latest":latest}))
+}
+
+pub(crate) fn cancel_unclaimed(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> rusqlite::Result<Vec<i64>> {
+    tx.prepare(
+        "UPDATE rust_jobs SET finished_at=unixepoch(),failure=?3
+            WHERE kind=?1 AND json_extract(payload,'$.id')=?2
+            AND attempts=0 AND lease_until IS NULL AND finished_at IS NULL RETURNING id",
+    )?
+    .query_map(params![KIND, id, CANCELED], |row| row.get::<_, i64>(0))?
+    .collect::<rusqlite::Result<Vec<_>>>()
+}
+
+pub(crate) fn set_schedule(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    at: i64,
+    actor: &str,
+) -> Result<bool, Error> {
+    let previous = tx
+        .query_row(
+            "SELECT json_extract(data,'$.pending_request') FROM release_tracking WHERE id=?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let request = (at > 0).then(crate::auth::random_hex::<16>).transpose()?;
+    if tx.execute(
+        "UPDATE release_tracking SET next_at=?2,data=json_set(data,'$.native',json('true'),'$.pending_request',?3)
         WHERE id=?1 AND lease_until<=unixepoch()
         AND coalesce(json_extract(data,'$.result.status'),'') NOT IN ('verified','closed')
         AND EXISTS(SELECT 1 FROM changes c WHERE c.id=?1 AND c.status='approved'
           AND c.strategy NOT IN ('standalone-binary','iac-image'))",
-        params![id, at],
-    )? == 1)
+        params![id, at, request],
+    )? != 1 { return Ok(false); }
+    let canceled_jobs = if at <= 0 {
+        cancel_unclaimed(tx, id)?
+    } else {
+        Vec::new()
+    };
+    if let Some(previous) = previous {
+        crate::preparation::event(
+            tx,
+            id,
+            "release_tracking",
+            requested_result(
+                &previous,
+                actor,
+                "superseded",
+                "A later polling request replaced this check before a result was recorded.",
+            ),
+        )?;
+    }
+    crate::preparation::event(
+        tx,
+        id,
+        REQUEST_EVENT,
+        request_evidence(actor, at, request.as_deref(), &canceled_jobs),
+    )?;
+    Ok(true)
 }
 
 pub fn check(db: &mut Connection, id: &str, due_only: bool) -> Result<Outcome, Error> {
@@ -90,7 +418,12 @@ struct Poll {
     next_at: i64,
 }
 
-fn claim(db: &mut Connection, id: &str, due_only: bool) -> Result<Result<Poll, Outcome>, Error> {
+fn claim(
+    db: &mut Connection,
+    id: &str,
+    due_only: bool,
+    queued: Option<PlacedPoll<'_>>,
+) -> Result<Result<Poll, Outcome>, Error> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = clock(&tx)?;
     let row=tx.query_row("SELECT r.data,r.next_at,r.lease_until,c.data,c.status,c.strategy,
@@ -102,7 +435,7 @@ fn claim(db: &mut Connection, id: &str, due_only: bool) -> Result<Result<Poll, O
     let Some((raw, next_at, current_lease, raw_change, state, strategy, export)) = row else {
         return Ok(Err(Outcome::Missing));
     };
-    let tracker: Value = serde_json::from_str(&raw)?;
+    let mut tracker: Value = serde_json::from_str(&raw)?;
     let terminal = text(&tracker["result"], "status");
     if matches!(terminal, "verified" | "closed") {
         return Ok(Err(Outcome::Unchanged {
@@ -112,7 +445,8 @@ fn claim(db: &mut Connection, id: &str, due_only: bool) -> Result<Result<Poll, O
     if current_lease > now {
         return Ok(Err(Outcome::InProgress));
     }
-    if due_only && (next_at == 0 || next_at > now) {
+    if due_only && (next_at == 0 || next_at > now || queued.is_some() && tracker["native"] != true)
+    {
         return Ok(Err(Outcome::NotDue));
     }
     if state != "approved" || matches!(strategy.as_str(), "standalone-binary" | "iac-image") {
@@ -122,7 +456,20 @@ fn claim(db: &mut Connection, id: &str, due_only: bool) -> Result<Result<Poll, O
     }
     let change: Value = serde_json::from_str(&raw_change)?;
     let export = export.filter(|url| publication(text(&change, "source_url"), url).is_some());
-    let held = if export.is_none() {
+    let placed = placement_eligible(
+        &crate::database::read::Connection::Sqlite(&tx),
+        id,
+        &tracker,
+        queued,
+    )?;
+    if !placed && queued.is_none() {
+        return Ok(Err(Outcome::Held {
+            reason: WORKER_CHANGED,
+        }));
+    }
+    let held = if !placed {
+        Some(WORKER_CHANGED)
+    } else if export.is_none() {
         Some("The tracked Bitbucket pull request is unavailable.")
     } else if change["image_verification"]
         .as_object()
@@ -134,10 +481,24 @@ fn claim(db: &mut Connection, id: &str, due_only: bool) -> Result<Result<Poll, O
         None
     };
     if let Some(reason) = held {
-        if due_only {
+        if due_only || tracker["pending_request"].is_string() {
+            tracker["poll_hold"] = json!(reason);
+            if let Some(request) = take_request(&mut tracker) {
+                crate::preparation::event(
+                    &tx,
+                    id,
+                    "release_tracking",
+                    requested_result(
+                        &request,
+                        if due_only { "worker" } else { "Unknown" },
+                        "held",
+                        reason,
+                    ),
+                )?;
+            }
             tx.execute(
-                "UPDATE release_tracking SET next_at=?2 WHERE id=?1",
-                params![id, now + RETRY_SECONDS],
+                "UPDATE release_tracking SET next_at=?2,data=?3 WHERE id=?1",
+                params![id, now + RETRY_SECONDS, tracker.to_string()],
             )?;
             tx.commit()?;
         }
@@ -167,7 +528,17 @@ fn check_with(
     due_only: bool,
     remote: &impl Remote,
 ) -> Result<Outcome, Error> {
-    let mut poll = match claim(db, id, due_only)? {
+    check_placed(db, id, due_only, remote, None)
+}
+
+fn check_placed(
+    db: &mut Connection,
+    id: &str,
+    due_only: bool,
+    remote: &impl Remote,
+    queued: Option<PlacedPoll<'_>>,
+) -> Result<Outcome, Error> {
+    let mut poll = match claim(db, id, due_only, queued)? {
         Ok(poll) => poll,
         Err(outcome) => return Ok(outcome),
     };
@@ -212,6 +583,8 @@ fn check_with(
         |row| row.get(0),
     )?;
     evidence["checked_at"] = json!(checked_at);
+    let request = take_request(&mut poll.tracker);
+    poll.tracker.as_object_mut().unwrap().remove("poll_hold");
     poll.tracker["result"] = evidence;
     let next_at = if result.schedule {
         now + RETRY_SECONDS
@@ -242,7 +615,18 @@ fn check_with(
             )?;
         }
     }
-    if previous["status"] != status || previous["note"] != note || previous["stage"] != stage {
+    if let Some(request) = request {
+        crate::preparation::event(
+            &tx,
+            id,
+            "release_tracking",
+            poll_result_audit(
+                &poll.tracker["result"],
+                Some((&request, if due_only { "worker" } else { "Unknown" })),
+            ),
+        )?;
+    } else if previous["status"] != status || previous["note"] != note || previous["stage"] != stage
+    {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_micros();
@@ -251,7 +635,7 @@ fn check_with(
         let suffix: String = random.iter().map(|value| format!("{value:02x}")).collect();
         let audit_id = format!("{nanos:020}-{suffix}");
         tx.execute("INSERT INTO audit (id,change_id,kind,created_at,data) VALUES (?1,?2,'release_tracking',?3,?4)",
-            params![audit_id,id,checked_at,json!({"status":status,"note":note}).to_string()])?;
+            params![audit_id,id,checked_at,poll_result_audit(&poll.tracker["result"],None).to_string()])?;
     }
     tx.commit()?;
     Ok(Outcome::Recorded {
@@ -306,6 +690,7 @@ trait PollingStore {
         settings: &Value,
         source: &str,
         revision: &str,
+        image_tag: &str,
     ) -> Result<Option<crate::release_infrastructure::Pin>, &'static str>;
     fn runtime(
         &self,
@@ -341,8 +726,9 @@ impl PollingStore for Connection {
         settings: &Value,
         source: &str,
         revision: &str,
+        image_tag: &str,
     ) -> Result<Option<crate::release_infrastructure::Pin>, &'static str> {
-        crate::release_infrastructure::verify(self, settings, source, revision)
+        crate::release_infrastructure::verify(self, settings, source, revision, image_tag)
     }
     fn runtime(
         &self,
@@ -376,8 +762,9 @@ trait Remote<D: PollingStore = Connection> {
         settings: &Value,
         source: &str,
         revision: &str,
+        image_tag: &str,
     ) -> Result<Option<crate::release_infrastructure::Pin>, &'static str> {
-        db.infrastructure(settings, source, revision)
+        db.infrastructure(settings, source, revision, image_tag)
     }
     fn runtime(
         &self,
@@ -593,25 +980,12 @@ fn observe<D: PollingStore>(db: &D, id: &str, poll: &Poll, remote: &impl Remote<
             "Check the configured Jenkins credential for this job.",
         );
     };
-    let allowed = if let Some(scoped) = bundle.get("job") {
-        scoped
-            .as_str()
-            .and_then(jenkins_job)
-            .is_some_and(|scope| job == scope)
-    } else {
-        bundle["server"]
-            .as_str()
-            .and_then(jenkins_server)
-            .is_some_and(|scope| comparison(&scope, &job))
-    };
-    let username = text(&bundle, "username");
-    let token = text(&bundle, "token");
-    if !allowed || !credential(username) || username.contains(':') || !credential(token) {
+    let Some((username, token)) = scoped_jenkins_auth(&job, &bundle) else {
         return failure(
             evidence,
             "The Jenkins credential must be scoped to this job or an enclosing Jenkins server.",
         );
-    }
+    };
     let url = format!("{job}/api/json");
     let Ok(builds) = remote.get(
         &url,
@@ -677,7 +1051,13 @@ fn observe<D: PollingStore>(db: &D, id: &str, poll: &Poll, remote: &impl Remote<
                     json!({"detail":artifact["image"],"passed":true});
                 evidence["artifact"] = artifact;
                 if !text(settings, "infra_connection").is_empty() {
-                    match remote.infrastructure(db, settings, source, &revision) {
+                    match remote.infrastructure(
+                        db,
+                        settings,
+                        source,
+                        &revision,
+                        text(&evidence["artifact"], "tag"),
+                    ) {
                         Ok(Some(pin)) => {
                             let detail = format!("{} at {}", pin.manifest, pin.commit);
                             if evidence["checks"]["Infrastructure pin"]["detail"] != detail {
@@ -781,11 +1161,21 @@ fn observe_runtime<D: PollingStore>(
         checks.remove("Kubernetes rollout");
     }
     match remote.runtime(db, settings, pin, &evidence["artifact"], source, revision) {
-        Ok(Some(rollout)) => {
+        Ok(Some(mut rollout)) => {
             let passed = rollout["passed"] == true;
+            if passed {
+                rollout["infrastructure_revision"] = json!(pin.commit);
+                rollout["infrastructure_manifest"] = json!(pin.manifest);
+            }
             evidence["checks"]["Argo CD sync"] = json!({
                 "detail":format!("{} is synced and healthy",text(settings,"application")),"passed":true
             });
+            if let Some(revisions) = rollout
+                .as_object_mut()
+                .and_then(|fields| fields.remove("argo_source_revisions"))
+            {
+                evidence["checks"]["Argo CD sync"]["argo_source_revisions"] = revisions;
+            }
             evidence["checks"]["Kubernetes rollout"] = rollout;
             if passed {
                 evaluation(
@@ -951,6 +1341,55 @@ fn jenkins_prefix(value: &str) -> Option<(Url, &str)> {
     Some((url, path))
 }
 
+fn jenkins_auth(bundle: &Value) -> Option<(&str, &str)> {
+    let username = text(bundle, "username");
+    let token = text(bundle, "token");
+    (credential(username) && !username.contains(':') && credential(token))
+        .then_some((username, token))
+}
+
+fn scoped_jenkins_auth<'a>(job: &str, bundle: &'a Value) -> Option<(&'a str, &'a str)> {
+    let allowed = if let Some(scoped) = bundle.get("job") {
+        scoped
+            .as_str()
+            .and_then(jenkins_job)
+            .is_some_and(|scope| job == scope)
+    } else {
+        bundle["server"]
+            .as_str()
+            .and_then(jenkins_server)
+            .is_some_and(|scope| comparison(&scope, job))
+    };
+    jenkins_auth(bundle).filter(|_| allowed)
+}
+
+pub(crate) fn validate_jenkins_job_bundle(
+    target: &str,
+    bundle: &Value,
+) -> Result<(), &'static str> {
+    let job = jenkins_job(target).ok_or("Enter a valid Jenkins job URL before testing.")?;
+    scoped_jenkins_auth(&job, bundle)
+        .map(drop)
+        .ok_or("The Jenkins credential must identify this exact job or an enclosing server and contain a username and token.")
+}
+
+pub(crate) fn validate_jenkins_server_bundle(
+    target: &str,
+    bundle: &Value,
+) -> Result<(), &'static str> {
+    let server = jenkins_server(target).ok_or("Enter a valid Jenkins base URL before testing.")?;
+    if bundle.get("job").is_none()
+        && bundle["server"].as_str().and_then(jenkins_server).as_ref() == Some(&server)
+        && jenkins_auth(bundle).is_some()
+    {
+        Ok(())
+    } else {
+        Err(
+            "The shared Jenkins credential must identify this exact server and contain a username and token.",
+        )
+    }
+}
+
 pub(crate) fn jenkins_server(value: &str) -> Option<String> {
     let (url, path) = jenkins_prefix(value)?;
     if !path.is_empty() && !path.split('/').all(context_segment) {
@@ -1078,10 +1517,12 @@ mod tests {
             settings: &Value,
             source: &str,
             revision: &str,
+            image_tag: &str,
         ) -> Result<Option<crate::release_infrastructure::Pin>, &'static str> {
             assert_eq!(settings["infra_connection"], "managed-infra");
             assert_eq!(revision, MERGE);
             assert_eq!(source, SOURCE);
+            assert_eq!(image_tag, format!("registry.example/team/app:{revision}"));
             Ok(self
                 .infra_commit
                 .as_ref()
@@ -1174,6 +1615,135 @@ mod tests {
         db
     }
 
+    #[test]
+    fn assigned_release_poll_does_not_run_on_the_dashboard_or_default_worker() {
+        let mut db = tracker(json!({"status":"waiting"}));
+        db.execute_batch(crate::queue::SCHEMA).unwrap();
+        let worker = "a".repeat(32);
+        db.execute(
+            "INSERT INTO inventory_connections VALUES ('infra','repository','Fixture',?1)",
+            [json!({"target":"/workspace","inventory_worker":worker}).to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE release_tracking SET data=json_set(data,'$.native',json('true'),'$.settings.infra_connection','infra')",
+            [],
+        ).unwrap();
+        assert_eq!(enqueue_due(&mut db, 2).unwrap()["counts"]["total"], 1);
+        assert_eq!(enqueue_due(&mut db, 3).unwrap()["counts"]["total"], 0);
+        assert!(
+            crate::queue::claim(&mut db, QUEUE, 2, 10)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            check(&mut db, ID, false).unwrap(),
+            Outcome::Held {
+                reason: WORKER_CHANGED
+            }
+        );
+        let transport = crate::queue::installation_queue(&worker);
+        let job = crate::queue::claim(&mut db, &transport, 2, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.payload["release_infra_connection_id"], "infra");
+        db.execute(
+            "UPDATE inventory_connections SET data=json_set(data,'$.inventory_worker',?1)",
+            ["b".repeat(32)],
+        )
+        .unwrap();
+        let now = crate::worker::now();
+        db.execute("UPDATE rust_jobs SET lease_until=?1", [now + 10])
+            .unwrap();
+        assert_eq!(process(&mut db, &job).unwrap(), "failed");
+        assert_eq!(state(&db).0["poll_hold"], WORKER_CHANGED);
+        assert_eq!(state(&db).0["result"]["status"], "waiting");
+    }
+
+    #[test]
+    fn release_poll_holds_when_repository_and_cluster_require_different_workers() {
+        let db = tracker(json!({"status":"waiting"}));
+        let repository_worker = "a".repeat(32);
+        let cluster_worker = "b".repeat(32);
+        for (id, kind, worker) in [
+            ("infra", "repository", &repository_worker),
+            ("cluster", "cluster", &cluster_worker),
+        ] {
+            db.execute(
+                "INSERT INTO inventory_connections VALUES (?1,?2,'Fixture',?3)",
+                params![id, kind, json!({"inventory_worker":worker}).to_string()],
+            )
+            .unwrap();
+        }
+        let read = crate::database::read::Connection::Sqlite(&db);
+        let tracker =
+            json!({"settings":{"infra_connection":"infra","cluster_connection":"cluster"}});
+        let (transport, payload) = placement(&read, ID, &tracker, false).unwrap();
+        assert_eq!(transport, QUEUE);
+        assert_eq!(payload["placement_conflict"], true);
+        assert_eq!(payload["release_infra_connection_id"], "infra");
+        assert_eq!(payload["release_cluster_connection_id"], "cluster");
+        assert!(!placement_eligible(&read, ID, &tracker, Some((&payload, QUEUE))).unwrap());
+
+        let tracker = json!({"settings":{"cluster_connection":"cluster"}});
+        let (transport, payload) = placement(&read, ID, &tracker, false).unwrap();
+        assert_eq!(transport, crate::queue::installation_queue(&cluster_worker));
+        assert!(placement_eligible(&read, ID, &tracker, Some((&payload, &transport))).unwrap());
+    }
+
+    #[test]
+    fn queued_release_poll_holds_when_an_input_is_added_on_the_same_worker() {
+        let db = tracker(json!({"status":"waiting"}));
+        let worker = "a".repeat(32);
+        for (id, kind) in [("infra", "repository"), ("cluster", "cluster")] {
+            db.execute(
+                "INSERT INTO inventory_connections VALUES (?1,?2,'Fixture',?3)",
+                params![id, kind, json!({"inventory_worker":worker}).to_string()],
+            )
+            .unwrap();
+        }
+        let read = crate::database::read::Connection::Sqlite(&db);
+        let original = json!({"settings":{"infra_connection":"infra"}});
+        let (transport, payload) = placement(&read, ID, &original, false).unwrap();
+        assert!(placement_eligible(&read, ID, &original, Some((&payload, &transport))).unwrap());
+
+        let changed =
+            json!({"settings":{"infra_connection":"infra","cluster_connection":"cluster"}});
+        assert_eq!(placement(&read, ID, &changed, false).unwrap().0, transport);
+        assert!(!placement_eligible(&read, ID, &changed, Some((&payload, &transport))).unwrap());
+
+        let mut legacy_payload = payload;
+        legacy_payload
+            .as_object_mut()
+            .unwrap()
+            .remove("release_cluster_connection_id");
+        assert!(
+            placement_eligible(&read, ID, &changed, Some((&legacy_payload, &transport))).unwrap()
+        );
+    }
+
+    #[test]
+    fn scheduler_queues_only_one_job_for_a_due_native_tracker() {
+        let mut db = tracker(json!({"status":"waiting"}));
+        db.execute_batch(crate::queue::SCHEMA).unwrap();
+        assert_eq!(enqueue_due(&mut db, 2).unwrap()["counts"]["total"], 0);
+        db.execute(
+            "UPDATE release_tracking SET data=json_set(data,'$.native',json('true'))",
+            [],
+        )
+        .unwrap();
+        assert_eq!(enqueue_due(&mut db, 2).unwrap()["counts"]["total"], 1);
+        assert_eq!(enqueue_due(&mut db, 2).unwrap()["counts"]["total"], 0);
+        assert!(
+            crate::queue::claim(&mut db, "jobs", 2, 10)
+                .unwrap()
+                .is_none()
+        );
+        let job = crate::queue::claim(&mut db, QUEUE, 2, 10).unwrap().unwrap();
+        assert_eq!(job.payload["id"], ID);
+        assert_eq!(enqueue_due(&mut db, 3).unwrap()["counts"]["total"], 0);
+    }
+
     fn pr(hash: &str, state: &str) -> (String, Value) {
         (
             format!("{BITBUCKET}/{REPOSITORY}/pullrequests/8"),
@@ -1207,6 +1777,53 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn pausing_records_which_unstarted_request_was_superseded() {
+        let mut db = tracker(json!({"status":"waiting"}));
+        db.execute_batch(crate::queue::SCHEMA).unwrap();
+        let now = clock(&db).unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(set_schedule(&tx, ID, now, "operator").unwrap());
+        tx.commit().unwrap();
+        let requested = state(&db).0["pending_request"].clone();
+        assert!(requested.is_string());
+        let transport = crate::queue::installation_queue(&"a".repeat(32));
+        crate::queue::enqueue(&db, &transport, KIND, &json!({"id":ID}), now).unwrap();
+        let claimed = crate::queue::claim(&mut db, &transport, now, 10)
+            .unwrap()
+            .unwrap();
+        let queued = crate::queue::enqueue(&db, &transport, KIND, &json!({"id":ID}), now).unwrap();
+
+        let tx = db.transaction().unwrap();
+        assert!(set_schedule(&tx, ID, 0, "administrator").unwrap());
+        tx.commit().unwrap();
+        assert!(state(&db).0["pending_request"].is_null());
+        let result: String = db
+            .query_row(
+                "SELECT data FROM audit WHERE kind='release_tracking'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["request"], requested);
+        assert_eq!(result["status"], "superseded");
+        assert_eq!(result["actor"], "administrator");
+        assert!(claimed.renew(&db, now, 10).unwrap());
+        assert!(
+            crate::queue::claim(&mut db, &transport, now, 10)
+                .unwrap()
+                .is_none()
+        );
+        let pause: String = db.query_row(
+            "SELECT data FROM audit WHERE kind='release_polling_requested' AND json_extract(data,'$.action')='pause'",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&pause).unwrap()["canceled_jobs"],
+            json!([queued])
+        );
     }
 
     #[test]
@@ -1285,6 +1902,8 @@ mod tests {
             '$.settings.namespace','production','$.settings.deployment','app','$.settings.container','app',
             '$.settings.cluster_connection','managed-cluster')", []).unwrap();
         let artifact = json!({"image":image,"tag":format!("registry.example/team/app:{MERGE}"),"digests":[digest]});
+        let argo_source_revisions = json!([{"position":1,"reference":"charts/app","revision":"e".repeat(40)},
+            {"position":2,"reference":"values","revision":MERGE}]);
         for (rollout, expected) in [
             (None, "waiting"),
             (
@@ -1298,7 +1917,10 @@ mod tests {
                 "blocked",
             ),
             (
-                Some(json!({"passed":true,"expected":2,"ready":2,"unexpected":0,"issues":[]})),
+                Some(
+                    json!({"passed":true,"expected":2,"ready":2,"unexpected":0,"issues":[],
+                    "argo_source_revisions":argo_source_revisions}),
+                ),
                 "verified",
             ),
         ] {
@@ -1313,6 +1935,19 @@ mod tests {
         let (stored, next, lease) = state(&db);
         assert_eq!((next, lease), (0, 0));
         assert_eq!(stored["result"]["checks"]["Kubernetes rollout"]["ready"], 2);
+        let audit: String = db
+            .query_row(
+                "SELECT data FROM audit WHERE kind='release_tracking' AND json_extract(data, '$.status')='verified'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let audit: Value = serde_json::from_str(&audit).unwrap();
+        assert_eq!(audit["image"], artifact["image"]);
+        assert_eq!(audit["build_revision"], MERGE);
+        assert_eq!(audit["ready"], 2);
+        assert_eq!(audit["infrastructure_revision"], "d".repeat(40));
+        assert_eq!(audit["argo_source_revisions"], argo_source_revisions);
         assert_eq!(
             crate::release::get(&db, ID).unwrap().unwrap()["tracking"]["status"],
             "verified"

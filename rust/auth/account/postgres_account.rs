@@ -1,3 +1,4 @@
+use crate::auth::docker_access;
 use ::postgres::{Client, GenericClient};
 use axum::extract::State;
 
@@ -213,8 +214,15 @@ async fn users(
         let mut data = json!({"accounts":accounts,"roles":{"viewer":"Viewer","operator":"Operator","admin":"Administrator"},
             "csrf":csrf("users",session)});
         if paginated {
-            let selected = postgres::read_setting(&mut tx,&format!("auth:local:{}",query.edit))?
+            let mut selected = postgres::read_setting(&mut tx,&format!("auth:local:{}",query.edit))?
                 .map(|record| account_view(&mut tx,record)).transpose()?;
+            if let Some(record) = selected.as_mut() {
+                record["audit_repository_labels"] = json!(audit_repository_labels(
+                    &crate::database::read::Connection::borrowed_transaction(&mut tx), record,
+                )?);
+                record["docker_scope_labels"] = json!(docker_access::labeled_grants(&crate::database::read::Connection::borrowed_transaction(&mut tx), record)?);
+            }
+            data["docker_host_options"] = json!(docker_access::host_options(&crate::database::read::Connection::borrowed_transaction(&mut tx))?);
             data["page"] = json!(page);
             data["next"] = json!(next);
             data["selected"] = json!(selected);
@@ -249,6 +257,15 @@ async fn save_user(
         if !payload["disabled"].is_null() && !payload["disabled"].is_boolean() {
             return Ok(unprocessable("Choose whether account access is enabled."));
         }
+        if !payload["audit_read"].is_null() && !payload["audit_read"].is_boolean() {
+            return Ok(unprocessable("Choose whether the user can read operational audit."));
+        }
+        if !payload["expected_audit_read"].is_null() && !payload["expected_audit_read"].is_boolean() {
+            return Ok(unprocessable("Reload this user before changing audit access."));
+        }
+        if payload["audit_read"] == true && role != "viewer" {
+            return Ok(unprocessable("Read-only audit access can be granted to a Viewer."));
+        }
         if !payload["password"].is_null() && !payload["password"].is_string() {
             return Ok(unprocessable("Enter valid text for password."));
         }
@@ -276,7 +293,20 @@ async fn save_user(
         if !matches!(role,"admin" | "operator" | "viewer") || bootstrap && (role!="admin" || disabled) {
             return Ok(unprocessable("Choose a valid role. The first administrator retains administrative access."));
         }
-        if password.is_none() && account["role"] == role && disabled == was_disabled {
+        let previous_grant = AuditGrant::from_account(&account);
+        let grant = match resolve_audit_grant(&crate::database::read::Connection::borrowed_transaction(&mut tx), &payload, &account, role)? {
+            Ok(grant) => grant,
+            Err(response) => return Ok(response),
+        };
+        let previous_scope = docker_access::scope(&account);
+        let docker_scope = match docker_access::resolve(&crate::database::read::Connection::borrowed_transaction(&mut tx), &payload, &account, role)? {
+            Ok(scope) => scope,
+            Err(response) => return Ok(response),
+        };
+        if let Some(response) = stale_user_edit(&payload, &account) {
+            return Ok(response);
+        }
+        if password.is_none() && account["role"] == role && disabled == was_disabled && grant == previous_grant && docker_scope == previous_scope {
             return Ok(Json(json!({"ok":true})).into_response());
         }
         if let Some(hash) = &password {
@@ -289,6 +319,10 @@ async fn save_user(
         account["role"] = json!(role);
         account["disabled"] = json!(disabled);
         account["bootstrap"] = json!(bootstrap);
+        account["audit_read"] = json!(grant.all);
+        account["audit_repositories"] = json!(grant.repositories);
+        account["audit_independent_verification"] = json!(grant.independent_verification);
+        account["docker_scope"] = json!(docker_scope);
         account["version"] = json!(random_hex::<16>()?);
         if existing.is_some() {
             write(&mut tx,&key,&account)?;
@@ -298,7 +332,7 @@ async fn save_user(
             if inserted != 1 { return Ok(unprocessable("A user with this username already exists.")); }
         }
         audit(&mut tx,if existing.is_some() {"account.updated"} else {"account.created"},json!({
-            "actor":actor.actor(),"account":username,"role":role,"disabled":disabled,"password_changed":password.is_some()
+            "actor":actor.actor(),"account":username,"role":role,"disabled":disabled,"password_changed":password.is_some(),"audit_read":grant.all,"audit_repositories":grant.repositories,"audit_independent_verification":grant.independent_verification,"audit_read_changed":grant != previous_grant,"docker_scope_changed":docker_scope != previous_scope,"docker_scope":docker_scope,"previous_docker_scope":previous_scope
         }))?;
         tx.commit()?;
         Ok(Json(json!({"ok":true})).into_response())
@@ -393,7 +427,8 @@ fn account_view(db: &mut impl GenericClient, account: Value) -> Result<Value, Au
     let username = account["username"].as_str().unwrap_or_default();
     Ok(
         json!({"username":username,"role":account["role"],"bootstrap":account["bootstrap"]==true,
-        "disabled":account["disabled"]==true,"methods":methods(db,username)?}),
+        "disabled":account["disabled"]==true,"audit_read":account["audit_read"]==true,"audit_independent_verification":account["audit_independent_verification"]==true,"audit_repositories":AuditGrant::from_account(&account).repositories,"docker_scope":docker_access::scope(&account),"methods":methods(db,username)?,
+        "edit_revision":edit_revision(&account)}),
     )
 }
 

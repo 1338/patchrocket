@@ -9,6 +9,8 @@ const statuses = {
     binary_approved: 'Approved for installation',
     binary_deployed: 'Installation verified',
     monitoring: 'Awaiting runtime evidence',
+    runtime_pending: 'Delivery or runtime evidence pending',
+    runtime_observed: 'Deployment observed',
     deployed: 'Running digest verified',
     rolling_out: 'Rolling out',
     rolling_back: 'Rolling back',
@@ -57,3 +59,9 @@ export const assetScheduleStates = {
 };
 
 export const schedulerRunStatuses = { running: 'started', completed: 'completed', failed: 'failed' };
+
+
+export function RepositoryReadRevision({ revision }) {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision ?? '')) return null;
+    return <small class="anywhere">Read commit <code>{revision}</code></small>;
+}

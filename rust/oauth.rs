@@ -379,52 +379,59 @@ fn resolve_session(
 ) -> Result<Option<Principal>, AuthError> {
     let identity = &session.identity;
     let link = read(&link_key(identity, provider)?)?;
-    let (username, role, version, account) = if let Some(linked) = &session.linked {
-        let Some(link) = link else {
-            return Ok(None);
+    let (username, role, version, account, audit_grant, docker_scope) =
+        if let Some(linked) = &session.linked {
+            let Some(link) = link else {
+                return Ok(None);
+            };
+            if link["id"] != linked.id
+                || link["account"] != linked.username
+                || link["enabled"] != true
+                || provider.blocked(identity)
+            {
+                return Ok(None);
+            }
+            let Some(account) = read(&format!("auth:local:{}", linked.username))? else {
+                return Ok(None);
+            };
+            let Some(role) = account["role"].as_str().filter(|role| allowed_role(role)) else {
+                return Ok(None);
+            };
+            if account["version"] != linked.version || account["disabled"] == true {
+                return Ok(None);
+            }
+            (
+                identity.label.clone(),
+                role.to_owned(),
+                linked.version.clone(),
+                Some(linked.username.clone()),
+                super::AuditGrant::from_account(&account),
+                super::docker_access::scope(&account),
+            )
+        } else {
+            if link.is_some() {
+                return Ok(None);
+            }
+            let Some(role) = provider.role(identity) else {
+                return Ok(None);
+            };
+            (
+                identity.label.clone(),
+                role.to_owned(),
+                identity.version.clone(),
+                None,
+                super::AuditGrant::default(),
+                None,
+            )
         };
-        if link["id"] != linked.id
-            || link["account"] != linked.username
-            || link["enabled"] != true
-            || provider.blocked(identity)
-        {
-            return Ok(None);
-        }
-        let Some(account) = read(&format!("auth:local:{}", linked.username))? else {
-            return Ok(None);
-        };
-        let Some(role) = account["role"].as_str().filter(|role| allowed_role(role)) else {
-            return Ok(None);
-        };
-        if account["version"] != linked.version || account["disabled"] == true {
-            return Ok(None);
-        }
-        (
-            identity.label.clone(),
-            role.to_owned(),
-            linked.version.clone(),
-            Some(linked.username.clone()),
-        )
-    } else {
-        if link.is_some() {
-            return Ok(None);
-        }
-        let Some(role) = provider.role(identity) else {
-            return Ok(None);
-        };
-        (
-            identity.label.clone(),
-            role.to_owned(),
-            identity.version.clone(),
-            None,
-        )
-    };
     Ok(Some(Principal {
         username,
         role,
         version,
         logout_token: logout_token(token),
         verified_at: 0,
+        audit_grant,
+        docker_scope,
         external: Some(super::ExternalIdentity {
             provider: identity.alias.clone(),
             subject: identity.subject.clone(),

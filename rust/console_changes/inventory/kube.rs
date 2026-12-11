@@ -163,7 +163,7 @@ pub(super) fn refresh(store: &mut Store) -> Result<Value, Error> {
     )?;
     let mut results = Vec::new();
     for (id, _) in &saved {
-        results.push(queue_connection(store, id, "discover")?);
+        results.push(queue_connection(store, id, "discover", "Local CLI")?);
     }
     for observation in legacy {
         let (Some(context), Some(namespace)) = (

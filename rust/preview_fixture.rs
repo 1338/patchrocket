@@ -244,17 +244,50 @@ fn populate(
         "registry-cleanup-history" => registry_cleanup(&mut store)?,
         "finding-runtime" => finding_runtime(&mut store)?,
         "finding-targets" => finding_targets(&mut store)?,
-        "finding-sources" => inventory::provenance(&mut store, false)?,
-        "finding-history" => inventory::provenance(&mut store, true)?,
+        "finding-sources" => inventory::provenance(&mut store, inventory::Provenance::Sources)?,
+        "argo-sync-history" => inventory::argo_sync_history(&mut store, &"a".repeat(40))?,
+        "finding-history" => inventory::provenance(&mut store, inventory::Provenance::History)?,
+        "finding-kustomize" => inventory::provenance(&mut store, inventory::Provenance::Kustomize)?,
+        "finding-argo-mapping-unavailable" => {
+            inventory::provenance(&mut store, inventory::Provenance::ArgoMappingUnavailable)?
+        }
+        "finding-argo-helm-mapped" => {
+            inventory::provenance(&mut store, inventory::Provenance::ArgoHelmMapped)?
+        }
+        "finding-argo-helm-ready" => {
+            inventory::provenance(&mut store, inventory::Provenance::ArgoHelmReady)?
+        }
+        "legacy-scan-schedule" => inventory::legacy_scan_schedule(&mut store)?,
         "docker-base-preparation" => inventory::docker_base_preparation(&mut store, scratch)?,
         "executables" => inventory::executables(&mut store)?,
         "executable-builds" => workflows::executable_builds(&mut store, scratch)?,
         "vm-package-history" => workflows::vm_history(&mut store)?,
+        "repository-audit" => repository_audit(&mut store)?,
         "docker-rollout" => inventory::docker_rollout(&mut store)?,
+        "docker-scoped-operator" => inventory::docker_scoped_operator(&mut store)?,
         "queue-transports" => queue_transports(&mut store)?,
+        "offline-worker-assignments" => {
+            let worker = "a".repeat(32);
+            store.connection(
+                "registry",
+                "Fixture offline registry worker",
+                json!({
+                    "target":format!("registry.example/fixture/image@sha256:{}", "b".repeat(64)),
+                    "platform":"linux/amd64","inventory_worker":worker
+                }),
+            )?;
+            store.connection("vm", "Fixture offline Linux worker", json!({
+                "target":"fixture@vm.example.test","credential":"fixture:ssh","inventory_worker":worker
+            }))?;
+        }
         "delivery-discovery" => delivery_discovery(&mut store)?,
-        "pull-request-connection"
-        | "release-queue"
+        "pull-request-connection" => {
+            releases::seed(&mut store, scenario)?;
+            inventory::argo_sync_history(&mut store, &"c".repeat(40))?;
+        }
+        "release-queue"
+        | "release-paused-placement"
+        | "merge-confirmation-recovery"
         | "release-registry"
         | "release-delivery"
         | "release-rollout" => releases::seed(&mut store, scenario)?,
@@ -262,7 +295,9 @@ fn populate(
             mixed(&mut store, scenario)?;
             many_connections(&mut store)?;
         }
-        "default" | "remediation-timeline" | "finding-pages" => mixed(&mut store, scenario)?,
+        "default" | "remediation-timeline" | "finding-pages" | "approval-policy" => {
+            mixed(&mut store, scenario)?
+        }
         _ => return Err(format!("Unknown Rust fixture scenario {scenario}.").into()),
     }
     store.insert(
@@ -277,6 +312,105 @@ fn account(store: &mut Store<'_>, name: &str, role: &str, hash: &str) -> Result<
         &format!("auth:local:{name}"),
         &json!({"username":name,"role":role,"password":hash,"version":auth::random_hex::<16>()?,"bootstrap":role=="admin"}).to_string(),
     ])
+}
+
+fn repository_audit(store: &mut Store<'_>) -> Result<(), Error> {
+    let remote = "https://git.example.test/fixture/shared.git";
+    let first = store.asset(
+        "repository",
+        "audit-acceptance",
+        "Audit acceptance",
+        json!({
+            "source_url":remote,"branch":"acceptance",
+        }),
+    )?;
+    let second = store.asset(
+        "repository",
+        "audit-production",
+        "Audit production",
+        json!({
+            "source_url":remote,"branch":"production",
+        }),
+    )?;
+    let image = store.asset("image", "audit-shared", "Audit shared image", json!({}))?;
+    store.link(&image, "BUILT_FROM", &first)?;
+    store.link(&image, "BUILT_FROM", &second)?;
+    let patch = "c".repeat(64);
+    for (change, asset, actor) in [
+        ("a".repeat(24), &first, "acceptance-approver"),
+        ("b".repeat(24), &second, "production-approver"),
+    ] {
+        let finding = store.finding(asset, "PP-AUDIT-FIXTURE", "fixture/library", "HIGH")?;
+        store.change(&change, asset, &finding, "approved", "composer", json!({}))?;
+        store.event(
+            &change,
+            "transition",
+            json!({
+                "to":"approved","actor":actor,"note":"Internal approval note.","patch_sha256":patch
+            }),
+        )?;
+    }
+    for (attempt, digest, actor) in [
+        ("a", patch.as_str(), "acceptance-verifier"),
+        ("a", &"d".repeat(64), "older-verifier"),
+        ("b", patch.as_str(), "production-verifier"),
+    ] {
+        store.event(
+            &attempt.repeat(24),
+            "independent",
+            json!({"passed":true,"actor":actor,"patch_sha256":digest}),
+        )?;
+    }
+    let scan = "INSERT INTO operational_audit (id,kind,actor,created_at,data)
+        VALUES ($1,'on_demand_asset_scan',$2,CAST(CAST($3 AS TEXT) AS BIGINT),$4)";
+    store.insert(
+        scan,
+        &[
+            &id("audit-acceptance-scan"),
+            "acceptance-scanner",
+            "1700000000",
+            &json!({"asset":first,"job":1,"outcome":"complete"}).to_string(),
+        ],
+    )?;
+    for number in 2..=104 {
+        store.insert(
+            scan,
+            &[
+                &id(&format!("audit-production-scan/{number}")),
+                "production-scanner",
+                "1900000000",
+                &json!({"asset":second,"job":number,"outcome":"complete"}).to_string(),
+            ],
+        )?;
+    }
+    store.insert(
+        scan,
+        &[
+            &id("audit-shared-image-scan"),
+            "shared-scanner",
+            "1900000000",
+            &json!({"asset":image,"job":105,"outcome":"complete"}).to_string(),
+        ],
+    )?;
+    for (kind, actor, data) in [
+        (
+            "asset_scan_schedule_changed",
+            "acceptance-schedule-editor",
+            json!({"asset":first}),
+        ),
+        (
+            "repository_link_created",
+            "acceptance-link-editor",
+            json!({"repository":first,"asset":image,"relationship":"PROVISIONED_BY"}),
+        ),
+    ] {
+        store.insert(
+            "INSERT INTO operational_audit (id,kind,actor,created_at,data)
+             VALUES ($1,$2,$3,1700000000,$4)",
+            &[&id(actor), kind, actor, &data.to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 fn failure(store: &mut Store<'_>) -> Result<(), Error> {
@@ -573,7 +707,201 @@ fn mixed(store: &mut Store<'_>, scenario: &str) -> Result<(), Error> {
         false,
         "Fixture lockfile error: conflicting version of fixture/library.",
     )?;
+    if scenario == "approval-policy" {
+        store.change(
+            &"7a".repeat(12),
+            &repository,
+            &finding,
+            "awaiting_approval",
+            "composer",
+            json!({"title":"Fixture patch awaiting approval"}),
+        )?;
+        store.insert(
+            "INSERT INTO changes (id,asset_id,finding_id,status,strategy,created_at,data)
+             VALUES ($1,$2,$3,'awaiting_approval','composer',$4,$5)",
+            &[
+                &"7b".repeat(12),
+                &repository,
+                &finding,
+                "2026-11-21T09:00:00+00:00",
+                &json!({"title":"Second fixture patch awaiting approval"}).to_string(),
+            ],
+        )?;
+        store.change(
+            &"7c".repeat(12),
+            &repository,
+            &finding,
+            "awaiting_approval",
+            "composer",
+            json!({"title":"Fixture patch without approval wait history"}),
+        )?;
+        for (index, attempt, time) in [
+            ("1", "7a", TIME),
+            ("2", "7a", "2026-11-23T09:00:00+00:00"),
+            ("3", "7b", "2026-11-22T09:00:00+00:00"),
+        ] {
+            store.insert(
+                "INSERT INTO audit (id,change_id,kind,created_at,data)
+                 VALUES ($1,$2,'transition',$3,$4)",
+                &[
+                    &id(&format!("approval-wait-{index}")),
+                    &attempt.repeat(12),
+                    time,
+                    &json!({"to":"awaiting_approval"}).to_string(),
+                ],
+            )?;
+        }
+    }
     if scenario == "remediation-timeline" {
+        let argo = "ac".repeat(12);
+        store.change(
+            &argo,
+            &repository,
+            &finding,
+            "awaiting_approval",
+            "iac-image",
+            json!({"title":"Fixture Argo Kustomize image patch"}),
+        )?;
+        store.event(&argo, "check", json!({
+            "label":"Rendered Argo Kustomize image pin","passed":true,"round":0,
+            "log":"Rendered overlays/production from the committed source.",
+            "argo_render":{
+                "application_file":"apps/shop.yaml","deployment_revision":"d".repeat(40),
+                "source_repository":"git.example.test/team/shop","source_revision":"c".repeat(40),
+                "source_overlay":"overlays/production","baseline_image":format!("registry.example/team/shop:{}", "c".repeat(40)),
+                "observed_image":format!("registry.example/team/shop@sha256:{}", "a".repeat(64)),
+                "replacement_image":format!("registry.example/team/shop@sha256:{}", "b".repeat(64)),
+                "internal_field":"fixture-internal-render-data"
+            }
+        }))?;
+        let monitoring = "8".repeat(24);
+        let digest = format!("sha256:{}", "8".repeat(64));
+        let image = format!("registry.example/team/candidate@{digest}");
+        store.change(&monitoring, &repository, &finding, "monitoring", "composer",
+            json!({"title":"Fixture staged image target","candidate_image":digest,"candidate_registry_digests":[image]}))?;
+        store.insert(
+            "INSERT INTO rollout_schedules(id,not_before,lease_until,status,data) VALUES ($1,4102444800,0,$2,$3)",
+            &[&monitoring, crate::rollout_schedule::PENDING,
+                &json!({"native":true,"previous":"fixture-old","replacement":"fixture-new"}).to_string()],
+        )?;
+        for (event_id, kind, event) in [
+            (
+                "100888888888888888888888",
+                "transition",
+                json!({"to":"approved"}),
+            ),
+            (
+                "200888888888888888888888",
+                "check",
+                json!({"label":"Rebuilt image scan","image":digest,"passed":true}),
+            ),
+        ] {
+            store.insert(
+                "INSERT INTO audit(id,change_id,created_at,kind,data) VALUES ($1,$2,$3,$4,$5)",
+                &[event_id, &monitoring, TIME, kind, &event.to_string()],
+            )?;
+        }
+        store.asset(
+            "namespace",
+            "fixture-east/production",
+            "Fixture production namespace",
+            json!({"context":"fixture-east","namespace":"production"}),
+        )?;
+        let staged = "9".repeat(24);
+        let staged_image = format!("registry.example/team/staged@sha256:{}", "9".repeat(64));
+        store.change(
+            &staged,
+            &repository,
+            &finding,
+            "deployed",
+            "composer",
+            json!({"title":"Fixture staged Kubernetes deployment"}),
+        )?;
+        store.event(
+            &staged,
+            "check",
+            json!({"label":"Kubernetes running image","passed":true,"ready":1,"expected":1,
+                "actor":"fixture-operator","image":staged_image,"connection_name":"Production Kubernetes",
+                "context":"fixture-east","namespace":"production","deployment":"fixture-app","container":"web",
+                "declared_image":staged_image,"generation":3,"resource_version":"200"}),
+        )?;
+        let rollout = "b".repeat(24);
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let image = format!("registry.example/team/app@{digest}");
+        let patch = "Fixture Kubernetes image update";
+        store.change(
+            &rollout,
+            &repository,
+            &finding,
+            "approved",
+            "iac-image",
+            json!({"title":"Fixture Kubernetes rollout","patch":patch,"patch_sha256":id(patch),
+                "candidate_image":image,"finding":{"advisory":"PP-BROWSER-FIXTURE"},
+                "image_verification":{"image":image,"digests":[digest],"advisories":["PP-BROWSER-FIXTURE"]},
+                "plan":{"context":"fixture-east","namespace":"production","deployment":"fixture-app","container":"web","fixed":image}
+            }),
+        )?;
+        store.connection("cluster", "Fixture rollout target", json!({
+            "target":"fixture-east","credential_mode":"worker","namespace_mode":"selected","namespaces":["production"],
+        }))?;
+        for (event_id, kind, event) in [
+            (
+                "100bbbbbbbbbbbbbbbbbbbbb",
+                "check",
+                json!({
+                    "label":"Upstream image rescan","passed":true,"image":image,"advisory":"PP-BROWSER-FIXTURE",
+                }),
+            ),
+            (
+                "200bbbbbbbbbbbbbbbbbbbbb",
+                "transition",
+                json!({"to":"approved","actor":"fixture-admin"}),
+            ),
+        ] {
+            store.insert(
+                "INSERT INTO audit(id,change_id,created_at,kind,data) VALUES ($1,$2,$3,$4,$5)",
+                &[
+                    event_id,
+                    &rollout,
+                    "2026-11-18T10:00:00+00:00",
+                    kind,
+                    &event.to_string(),
+                ],
+            )?;
+        }
+        store.insert(
+            "INSERT INTO audit(id,change_id,created_at,kind,data) VALUES ($1,$2,$3,'rollout_check',$4)",
+            &[
+                &"f".repeat(24),
+                &rollout,
+                "2026-11-19T10:00:00+00:00",
+                &json!({
+                    "label":"IaC rollout digest","passed":false,"ready":1,"expected":2,"unexpected":1,
+                    "image":format!("registry.example/team/app@sha256:{}", "a".repeat(64)),
+                    "declared_image":"registry.example/team/app:baseline","generation":2,"resource_version":"100",
+                    "deployment_uid":"fixture-deployment-uid","ready_pod_uids":["fixture-ready-pod-uid"],
+                }).to_string(),
+            ],
+        )?;
+        store.event(&rollout, "rollout_unavailable", json!({
+            "note":"Kubernetes unavailable.",
+            "actor":"fixture-operator",
+            "connection":"fixture-east","connection_name":"East Kubernetes",
+            "context":"fixture-east","namespace":"production","deployment":"fixture-app","container":"web",
+        }))?;
+        store.insert(
+            "INSERT INTO audit(id,change_id,created_at,kind,data) VALUES ($1,$2,$3,'rollout_scope_rejected',$4)",
+            &[
+                &"e".repeat(24),
+                &rollout,
+                "2026-11-19T13:00:00+00:00",
+                &json!({
+                    "note":"Choose a Kubernetes connection for the traced context and namespace.",
+                    "actor":"fixture-admin","connection":"fixture-west","connection_name":"West Kubernetes",
+                    "context":"fixture-east","namespace":"production","deployment":"fixture-app","container":"web",
+                }).to_string(),
+            ],
+        )?;
         for step in 1..=50 {
             let log = if step == 50 {
                 "Fixture final compatibility result."

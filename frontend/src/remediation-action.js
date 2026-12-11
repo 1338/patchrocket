@@ -21,6 +21,7 @@ export function useRemediationAction(action, section, {
         section: returnSection = section,
         path: returnPath = destinationPath,
         query: returnQuery,
+        onError,
     } = {}) {
         event.preventDefault();
         if (requestRef.current) return;
@@ -57,6 +58,7 @@ export function useRemediationAction(action, section, {
             requestRef.current = null;
             setPending('');
             setProblem(error.status === undefined || error.status >= 500 ? new Error(unconfirmedMessage) : error);
+            onError?.(error);
         }
     }
 

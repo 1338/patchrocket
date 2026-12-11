@@ -1,9 +1,11 @@
-import { Credential } from './settings.jsx';
-import { JenkinsCredentials } from './native-delivery-discovery.jsx';
+import { Credential, JenkinsJobCredentialFields } from './settings.jsx';
 
 export function ReleasePolling({ data, csrf }) {
     const { rows, editing, repositories = [], clusters = [] } = data;
     const action = '/settings/release-polling';
+    const jenkins = new URLSearchParams(location.search).get('jenkins');
+    const jenkinsSettings = '/settings/delivery-discovery'
+        + (jenkins ? '?jenkins=' + encodeURIComponent(jenkins) : '') + '#jenkins-credentials';
     return <>
         {editing && <section class="panel">
             <header><h2>Configure polling for {editing.title}</h2></header>
@@ -13,9 +15,8 @@ export function ReleasePolling({ data, csrf }) {
                 <input type="hidden" name="_settings_version" value={editing.settings_version}/>
                 <Credential data={data} csrf={csrf} name="bitbucket_credential" label="Managed Bitbucket credential"
                     value={editing.bitbucket_credential} kind="json" required/>
-                <label>Jenkins job URL<input name="jenkins_job" type="url" required defaultValue={editing.jenkins_job ?? ''} maxLength={512}/></label>
-                <Credential data={data} csrf={csrf} name="jenkins_credential" label="Managed Jenkins credential"
-                    value={editing.jenkins_credential} kind="json" placeholder="Use the saved server credential when empty"/>
+                <JenkinsJobCredentialFields settings={editing} data={data} csrf={csrf} label="Managed Jenkins credential"
+                    placeholder="Use the saved server credential when empty"/>
                 <Credential data={data} csrf={csrf} name="registry_credential" label="Managed registry pull credential"
                     value={editing.registry_credential} kind="json" placeholder="Use the saved registry credential when empty"/>
                 <label>Infrastructure repository<select name="infra_connection" defaultValue={editing.infra_connection ?? ''}>
@@ -48,7 +49,8 @@ export function ReleasePolling({ data, csrf }) {
             </div>)}
             {rows.length === 0 && <p class="empty">No approved image remediations with a recorded Bitbucket publication.</p>}
         </section>
-        {data.jenkins && <JenkinsCredentials records={data.jenkins} editing={data.jenkins_editor}
-            token={csrf.jenkins} action={action + '/jenkins'} data={data} csrf={csrf}/>}
+        <section class="panel" id="jenkins-credentials">
+            <header><h2>Jenkins credentials</h2><a href={jenkinsSettings}>Manage Jenkins server credentials</a></header>
+        </section>
     </>;
 }

@@ -39,6 +39,26 @@ impl Backend<'_> {
         }
     }
 
+    pub(super) fn batch_hold(&mut self, job: &Value) -> Result<Option<&'static str>, Error> {
+        use crate::database::read::Connection as Read;
+        match self {
+            Self::Postgres(db) => super::read_batch_hold(&Read::borrowed_postgres(db), job),
+            Self::Sqlite(db) => super::read_batch_hold(&Read::Sqlite(db), job),
+        }
+    }
+
+    pub(super) fn canary_gate(
+        &mut self,
+        asset: &str,
+        job: &Value,
+    ) -> Result<super::CanaryGate, Error> {
+        use crate::database::read::Connection as Read;
+        match self {
+            Self::Postgres(db) => super::read_canary_gate(&Read::borrowed_postgres(db), asset, job),
+            Self::Sqlite(db) => super::read_canary_gate(&Read::Sqlite(db), asset, job),
+        }
+    }
+
     pub(super) fn run(
         &mut self,
         connection: &Value,
@@ -85,10 +105,10 @@ fn connection_sqlite(db: &rusqlite::Connection, id: &str) -> Result<Option<Conne
         return Ok(None);
     };
     let mut query = db.prepare(
-        "SELECT id,data FROM inventory_connections WHERE kind='vm' AND json_extract(data,'$.target')=?1 ORDER BY id LIMIT 2",
+        "SELECT id,data FROM inventory_connections WHERE kind='vm' AND json_extract(data,'$.target')=?1 AND json_extract(data,'$.last_discovery.asset_id')=?2 ORDER BY id LIMIT 2",
     )?;
     let rows = query
-        .query_map([target], |row| {
+        .query_map([target, id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -126,6 +146,24 @@ impl Write<'_> {
         }
     }
 
+    pub(super) fn last_verified(&mut self, asset: &str) -> Result<Value, Error> {
+        let raw: Option<String> = match self {
+            Self::Postgres(tx) => tx.query_opt(
+                "SELECT data FROM audit WHERE kind='vm_package.verified' AND data::jsonb->>'asset'=$1 ORDER BY id DESC LIMIT 1",
+                &[&asset],
+            )?.map(|row| row.get(0)),
+            Self::Sqlite(tx) => tx.query_row(
+                "SELECT data FROM audit WHERE kind='vm_package.verified' AND json_extract(data,'$.asset')=?1 ORDER BY id DESC LIMIT 1",
+                [asset], |row| row.get(0),
+            ).optional()?,
+        };
+        Ok(raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or(Value::Null))
+    }
+
     pub(super) fn connection(&mut self, id: &str) -> Result<Option<Connection>, Error> {
         match self {
             Self::Postgres(tx) => {
@@ -140,6 +178,19 @@ impl Write<'_> {
 
     pub(super) fn enabled(&mut self, id: &str, job: Option<&Value>) -> Result<Connection, Error> {
         check_enabled(self.connection(id)?, id, job)
+    }
+
+    pub(super) fn host_name(&mut self, id: &str) -> Result<String, Error> {
+        Ok(match self {
+            Self::Postgres(tx) => tx
+                .query_one("SELECT name FROM inventory_connections WHERE id=$1", &[&id])?
+                .try_get(0)?,
+            Self::Sqlite(tx) => tx.query_row(
+                "SELECT name FROM inventory_connections WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )?,
+        })
     }
 
     pub(super) fn persist(&mut self, key: &str, job: &Value, actor: &str) -> Result<(), Error> {
@@ -180,13 +231,47 @@ impl Write<'_> {
         Ok(())
     }
 
-    pub(super) fn enqueue(&mut self, payload: &Value, at: i64) -> Result<(), Error> {
+    pub(super) fn enqueue(
+        &mut self,
+        transport: &str,
+        payload: &Value,
+        at: i64,
+    ) -> Result<(), Error> {
         match self {
             Self::Postgres(tx) => {
-                tx.execute("INSERT INTO rust_jobs(queue_name,kind,payload,available_at) VALUES ('jobs',$1,$2,$3)", &[&KIND, &payload.to_string(), &at])?;
+                crate::queue::enqueue_postgres(tx, transport, KIND, &payload.to_string(), at)?;
             }
             Self::Sqlite(tx) => {
-                queue::enqueue(tx, "jobs", KIND, payload, at)?;
+                queue::enqueue(tx, transport, KIND, payload, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn enqueue_inventory(
+        &mut self,
+        mut connection: Connection,
+        at: i64,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Postgres(tx) => {
+                crate::postgres_worker::enqueue(
+                    tx,
+                    &connection.id,
+                    linux_hosts::KIND,
+                    &mut connection.data,
+                    at,
+                )?;
+            }
+            Self::Sqlite(tx) => {
+                connections::enqueue_connection_job(
+                    tx,
+                    &connection.id,
+                    linux_hosts::KIND,
+                    "discover",
+                    at,
+                    None,
+                )?;
             }
         }
         Ok(())
@@ -227,6 +312,160 @@ impl Write<'_> {
         Ok(())
     }
 
+    pub(super) fn batch_approval_hold(
+        &mut self,
+        job: &Value,
+    ) -> Result<Option<&'static str>, Error> {
+        use crate::database::read::Connection as Read;
+        if let Some(batch) = job["batch"]
+            .as_str()
+            .filter(|batch| super::valid_batch_id(batch))
+        {
+            let key = super::batch_key(batch);
+            self.reserve(&key)?;
+            // The same row serializes all approval decisions and pause changes for this batch.
+            self.current(&key)?;
+        }
+        match self {
+            Self::Postgres(tx) => super::read_batch_approval_hold(&Read::borrowed_generic(tx), job),
+            Self::Sqlite(tx) => super::read_batch_approval_hold(&Read::Sqlite(tx), job),
+        }
+    }
+
+    pub(super) fn canary_gate(
+        &mut self,
+        asset: &str,
+        job: &Value,
+    ) -> Result<super::CanaryGate, Error> {
+        use crate::database::read::Connection as Read;
+        match self {
+            Self::Postgres(tx) => super::read_canary_gate(&Read::borrowed_generic(tx), asset, job),
+            Self::Sqlite(tx) => super::read_canary_gate(&Read::Sqlite(tx), asset, job),
+        }
+    }
+
+    pub(super) fn batch_plan_assets(
+        &mut self,
+        form: &linux_hosts::Form,
+    ) -> Result<linux_hosts::BatchTargets, Error> {
+        use crate::database::read::Connection as Read;
+        match self {
+            Self::Postgres(tx) => linux_hosts::batch_plan_assets(&Read::borrowed_generic(tx), form),
+            Self::Sqlite(tx) => linux_hosts::batch_plan_assets(&Read::Sqlite(tx), form),
+        }
+    }
+
+    pub(super) fn maintenance_schedule(
+        &mut self,
+        form: &linux_hosts::Form,
+    ) -> Result<Option<crate::maintenance_window::Window>, Error> {
+        use crate::database::read::Connection as Read;
+        let at = crate::worker::now();
+        match self {
+            Self::Postgres(tx) => {
+                crate::maintenance_schedules::select(&Read::borrowed_generic(tx), form, at)
+            }
+            Self::Sqlite(tx) => crate::maintenance_schedules::select(&Read::Sqlite(tx), form, at),
+        }
+    }
+
+    pub(super) fn batch_report(&mut self, batch: &str) -> Result<Option<Value>, Error> {
+        use crate::database::read::Connection as Read;
+        match self {
+            Self::Postgres(tx) => super::batch_report(&Read::borrowed_generic(tx), batch),
+            Self::Sqlite(tx) => super::batch_report(&Read::Sqlite(tx), batch),
+        }
+    }
+
+    pub(super) fn batch_in_flight(&mut self, batch: &str) -> Result<i64, Error> {
+        use crate::database::read::Connection as Read;
+        match self {
+            Self::Postgres(tx) => super::read_batch_in_flight(&Read::borrowed_generic(tx), batch),
+            Self::Sqlite(tx) => super::read_batch_in_flight(&Read::Sqlite(tx), batch),
+        }
+    }
+
+    pub(super) fn set_batch_pause(
+        &mut self,
+        batch: &str,
+        paused: bool,
+        actor: &str,
+    ) -> Result<(), Error> {
+        let exists = match self {
+            Self::Postgres(tx) => tx
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM operational_audit WHERE id=$1 AND kind=$2)",
+                    &[&batch, &linux_hosts::BATCH_PLAN],
+                )?
+                .try_get(0)?,
+            Self::Sqlite(tx) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operational_audit WHERE id=?1 AND kind=?2)",
+                params![batch, linux_hosts::BATCH_PLAN],
+                |row| row.get::<_, bool>(0),
+            )?,
+        };
+        if !exists {
+            return Err("Choose a recorded package batch.".into());
+        }
+        let key = super::batch_key(batch);
+        self.reserve(&key)?;
+        if self
+            .current(&key)?
+            .is_some_and(|state| state["paused"] == true)
+            == paused
+        {
+            return Ok(());
+        }
+        let state = json!({"paused":paused}).to_string();
+        let event = json!({"batch":batch,"paused":paused}).to_string();
+        let event_id = connections::random_id()?;
+        let at = crate::worker::now();
+        match self {
+            Self::Postgres(tx) => {
+                tx.execute(
+                    "UPDATE operator_settings SET data=$2 WHERE id=$1",
+                    &[&key, &state],
+                )?;
+                tx.execute("INSERT INTO operational_audit(id,kind,actor,created_at,data) VALUES ($1,$2,$3,$4,$5)",
+                    &[&event_id,&linux_hosts::BATCH_CONTROL,&actor,&at,&event])?;
+            }
+            Self::Sqlite(tx) => {
+                tx.execute(
+                    "UPDATE operator_settings SET data=?2 WHERE id=?1",
+                    params![key, state],
+                )?;
+                tx.execute("INSERT INTO operational_audit(id,kind,actor,created_at,data) VALUES (?1,?2,?3,?4,?5)",
+                    params![event_id,linux_hosts::BATCH_CONTROL,actor,at,event])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn audit_batch_plan(
+        &mut self,
+        batch: &super::BatchPlan<'_>,
+        package: &str,
+        assets: &[String],
+        actor: &str,
+        at: i64,
+    ) -> Result<(), Error> {
+        let id = batch.id;
+        let raw = json!({"package":package,"assets":assets,"queued":assets.len(),"canary":batch.canary,"parallel":batch.limit,"waves":batch.waves,"window":batch.window,"source_batch":batch.source_batch})
+            .to_string();
+        let kind = linux_hosts::BATCH_PLAN;
+        match self {
+            Self::Postgres(tx) => tx.execute(
+                "INSERT INTO operational_audit(id,kind,actor,created_at,data) VALUES ($1,$2,$3,$4,$5)",
+                &[&id,&kind,&actor,&at,&raw],
+            )?,
+            Self::Sqlite(tx) => tx.execute(
+                "INSERT INTO operational_audit(id,kind,actor,created_at,data) VALUES (?1,?2,?3,?4,?5)",
+                params![id,kind,actor,at,raw],
+            )? as u64,
+        };
+        Ok(())
+    }
+
     pub(super) fn commit(self) -> Result<(), Error> {
         match self {
             Self::Postgres(tx) => tx.commit()?,
@@ -237,6 +476,17 @@ impl Write<'_> {
 }
 
 impl Lease<'_> {
+    pub(super) fn matches_connection(&self, connection: &Connection) -> bool {
+        let transport = match self {
+            Self::Postgres(row) => row.transport(),
+            Self::Sqlite(row) => row.transport(),
+        };
+        let payload = self.payload();
+        transport == connection.transport()
+            && (payload["connection_id"] == connection.id
+                || (payload["connection_id"].is_null() && transport == "jobs"))
+    }
+
     pub(super) fn payload(&self) -> &Value {
         match self {
             Self::Postgres(row) => &row.payload,

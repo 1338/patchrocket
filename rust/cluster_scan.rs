@@ -85,7 +85,9 @@ pub(crate) fn configure(data: &mut Value, form: &Form) -> Result<bool, Error> {
         policy(data)?;
     }
     data["interval"] = json!(interval);
-    data["native_scan_schedule"] = json!(interval > 0);
+    // Older schedulers select only native_scan_schedule=true.
+    data["native_scan_schedule"] =
+        json!(interval > 0 && !data["scheduled_worker_pool"].is_string());
     let next = [
         data["registries"].clone(),
         data["platform"].clone(),
@@ -106,6 +108,7 @@ pub(crate) fn queue_sqlite(
     tx: &rusqlite::Transaction<'_>,
     scopes: &[String],
     settings: &Value,
+    origin: (&str, i64),
 ) -> Result<usize, Error> {
     let policy = policy(settings)?;
     let rows = {
@@ -122,8 +125,8 @@ pub(crate) fn queue_sqlite(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    queue(rows, &policy, |id, request| {
-        asset_schedules::queue_once(tx, id, request)
+    queue(rows, &policy, origin, |id, request| {
+        asset_schedules::queue_once(tx, id, request, "Cluster discovery worker")
     })
 }
 
@@ -131,6 +134,7 @@ pub(crate) fn queue_postgres(
     tx: &mut postgres::Transaction<'_>,
     scopes: &[String],
     settings: &Value,
+    origin: (&str, i64),
 ) -> Result<usize, Error> {
     let policy = policy(settings)?;
     let rows = tx
@@ -144,14 +148,15 @@ pub(crate) fn queue_postgres(
         .into_iter()
         .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
         .collect::<Result<Vec<_>, postgres::Error>>()?;
-    queue(rows, &policy, |id, request| {
-        asset_schedules::postgres::queue_once(tx, id, request)
+    queue(rows, &policy, origin, |id, request| {
+        asset_schedules::postgres::queue_once(tx, id, request, "Cluster discovery worker")
     })
 }
 
 fn queue(
     rows: Vec<(String, String)>,
     policy: &Policy,
+    (connection, job): (&str, i64),
     mut enqueue: impl FnMut(&str, &Value) -> Result<Option<i64>, Error>,
 ) -> Result<usize, Error> {
     let mut queued = 0;
@@ -177,7 +182,8 @@ fn queue(
         }
         if enqueue(
             &id,
-            &json!({"reference":reference,"platform":policy.platform}),
+            &json!({"reference":reference,"platform":policy.platform,
+                "cluster_connection":connection,"cluster_job":job}),
         )?
         .is_some()
         {

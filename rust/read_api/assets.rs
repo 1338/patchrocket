@@ -22,6 +22,13 @@ const IDENTIFIERS: &[(&str, &[(&str, &str)])] = &[
     ),
     ("workload", &[("scope", "Discovery scope")]),
     (
+        "docker",
+        &[
+            ("context", "Docker context"),
+            ("daemon_id", "Docker daemon ID"),
+        ],
+    ),
+    (
         "container",
         &[("scope", "Discovery scope"), ("context", "Docker context")],
     ),

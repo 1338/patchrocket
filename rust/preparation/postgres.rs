@@ -53,9 +53,19 @@ pub(crate) fn enqueue(
          VALUES ($1,$2,$3,'queued',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00',$4,$5)",
         &[&id,&plan.asset,&finding,&plan.strategy,&data],
     )?;
-    tx.execute(
-        "INSERT INTO rust_jobs(queue_name,kind,payload,available_at) VALUES ('jobs','prepare-dependency',$1,$2)",
-        &[&json!({"id":id}).to_string(), &now()?],
+    let mut payload = json!({"id":id});
+    let transport = crate::asset_schedules::place_repository_job(
+        &crate::database::read::Connection::borrowed_generic(tx),
+        &plan.asset,
+        &mut payload,
+        true,
+    )?;
+    crate::queue::enqueue_postgres(
+        tx,
+        &transport,
+        "prepare-dependency",
+        &payload.to_string(),
+        now()?,
     )?;
     event(
         tx,
@@ -135,6 +145,12 @@ pub(crate) fn process(
     let mut data: Value = serde_json::from_str(&raw)?;
     let matches = |plan: &Plan| retry_from_plan(plan, &asset, &strategy, &data).is_some();
     let current = plan(&mut tx, &finding)?.filter(matches);
+    let placed = crate::asset_schedules::repository_job_matches(
+        &crate::database::read::Connection::borrowed_generic(&mut tx),
+        &asset,
+        &job.payload,
+        job.transport(),
+    )?;
     transition(
         &mut tx,
         id,
@@ -145,6 +161,7 @@ pub(crate) fn process(
 
     let mut checks = Vec::new();
     let mut result = match current {
+        _ if !placed => Err("The repository connection or inventory worker changed after preparation was queued. Retry from the current settings.".into()),
         Some(plan) => (|| {
             let config = settings(db)?;
             candidate(&config, timeout(db)?, &plan, &mut checks, || {

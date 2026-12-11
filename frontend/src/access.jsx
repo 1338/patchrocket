@@ -1,57 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Credential, SettingsActionForm } from './settings.jsx';
-import '../../public/auth.css';
 
 function Token({ value }) {
     return <input type="hidden" name="_token" value={value}/>;
 }
 
-export function SignIn({ view, data, csrf, notices }) {
-    const setup = view === 'setup';
-    const previewRole = /^patchrocket-(admin|operator|viewer)-\d+\.localhost$/.exec(location.hostname)?.[1];
-    const previewAccount = Array.from(document.querySelectorAll('meta[name="patchrocket-preview-account"]'))
-        .find(meta => meta.dataset.role === previewRole)?.content;
-    const username = data.username || (setup ? 'admin' : previewAccount || '');
-    const setupError = useRef(null);
-    useEffect(() => {
-        if (setup && data.error) setupError.current?.focus();
-    }, [setup, data.error]);
-    const inheritedAnchor = data.return && !data.return.includes('#') ? location.hash : '';
-    const returnPath = data.return ? data.return + inheritedAnchor : '';
-    return <main class="auth-shell">
-        <div class="brand"><span class="brand-icon" aria-hidden="true">⌁</span>Patch<span>Rocket</span></div>
-        <section class="panel">
-            <header><h1>{setup ? 'Set up dashboard access' : 'Sign in'}</h1></header>
-            <div class="settings-content">
-                {data.error && <p class="notice" role="alert" ref={setupError} tabIndex={setup ? -1 : undefined}>{data.error}</p>}
-                {(notices.error ?? []).map((error, index) => <p key={index} class="notice" role="alert">{error}</p>)}
-                {setup && !data.code_ready ? <>
-                    <p>Generate a one-time setup code on the PatchRocket host, then reload this page.</p>
-                    <p><code>{data.bootstrap_command ?? 'patchrocket bootstrap'}</code></p>
-                </> : <form class="settings-form" method="post" action={setup ? '/setup' : '/login'}>
-                    <Token value={csrf[view]}/>
-                    {!setup && returnPath && <input type="hidden" name="return" value={returnPath}/>}
-                    {setup && <label>One-time setup code<input type="password" name="code" autocomplete="off" required maxLength={40}
-                        autoFocus={!data.error}/></label>}
-                    <label>Username<input name="username" defaultValue={username} maxLength={40}
-                        autocomplete="username" required autoFocus={!setup && !username}/></label>
-                    <label>Password<input type="password" name="password" maxLength={72} minLength={setup ? 12 : undefined}
-                        autocomplete={setup ? 'new-password' : 'current-password'} required autoFocus={!setup && Boolean(username)}/></label>
-                    <button class="button">{setup ? 'Create administrator' : 'Sign in'}</button>
-                </form>}
-                {data.providers?.length > 0 && <nav class="auth-provider-list" aria-label="Identity providers">
-                    {data.providers.map(provider => {
-                        const url = new URL(provider.url, location.origin);
-                        if (inheritedAnchor) url.searchParams.set('return', returnPath);
-                        return <a key={provider.alias} class="button secondary" href={url.href}>{provider.label} · {provider.alias}</a>;
-                    })}
-                </nav>}
-            </div>
-        </section>
-    </main>;
-}
-
 const identityProvidersAnchor = '#identity-providers';
+
+function accessAuditHref(target) {
+    return '/settings/audit?' + new URLSearchParams({ kind: 'account_access', target });
+}
 
 function ProviderForm({ data, csrf }) {
     const provider = data.editing_provider;
@@ -124,21 +82,37 @@ export function Access({ data, csrf, notices }) {
             </div>)}
         </section>}
         <section class="panel" id="public-origin">
-            <header><h2>Public dashboard origin</h2></header>
+            <header><h2>Public dashboard origin</h2><a href={accessAuditHref('public_origin')}>View origin changes</a></header>
             <form class="settings-content settings-form" method="post" action="/settings/access/public-origin">
                 <Token value={csrf['public-origin']}/>
                 <label>HTTPS origin<input name="origin" type="url" maxLength={264} placeholder="https://patchrocket.example"
+                    aria-describedby="public-origin-hint"
                     defaultValue={data.public_origin ?? ''}/></label>
-                <small>Use the address served by your HTTPS reverse proxy. Leave blank for loopback access only.</small>
-                <div><button class="button">Save public origin</button></div>
+                <small id="public-origin-hint">Enter the HTTPS address clients will use, including a port if needed. Leave blank for loopback access only.</small>
+                <details>
+                    <summary>Reverse proxy requirements</summary>
+                    <p>Keep PatchRocket listening on loopback. Terminate TLS at the proxy, preserve the public <code>Host</code> header, and strip <code>Forwarded</code> and <code>X-Forwarded-*</code> headers before sending requests upstream.</p>
+                    <p>Keep your loopback or SSH session available while you test the HTTPS address. Register the callback URL shown for each identity provider after saving the origin.</p>
+                </details>
+                <div class="actions"><button class="button">Save public origin</button>
+                    {data.public_origin && <a href={data.public_origin} target="_blank" rel="noopener noreferrer">Open saved HTTPS address (new tab)</a>}
+                </div>
             </form>
         </section>
         <section class="panel" id="identity-providers" ref={providers} tabIndex={-1} aria-labelledby="identity-providers-title">
             <header><h2 id="identity-providers-title">Identity providers</h2><a class="button" href="/settings/access?add=provider">Add identity provider</a></header>
             {notices?.length > 0 && <div class="settings-content">{notices}</div>}
             {Object.values(data.providers).map(provider => <div class="asset-row" key={provider.alias}>
-                <span>{provider.alias}<small>{data.types[provider.type]} · <code>{provider.callback}</code></small></span>
+                <div class="anywhere">{provider.alias}<small>{data.types[provider.type]} · <code>{provider.callback}</code></small>
+                    <details>
+                        <summary>Test sign-in</summary>
+                        <p>Copy this URL into a private browser window. Sign in with a mapped test account and verify the resulting dashboard role.</p>
+                        <label>Sign-in test URL<input readOnly value={provider.callback.replace(/\/callback$/, '/start')}
+                            onFocus={event => event.currentTarget.select()}/></label>
+                    </details>
+                </div>
                 <div class="actions"><a href={'/settings/access?provider=' + encodeURIComponent(provider.alias)}>Edit</a>
+                    <a href={accessAuditHref(provider.alias)} aria-label={'View audit history for ' + provider.alias}>Audit history</a>
                     <form method="post" action="/settings/access/provider-remove">
                         <Token value={csrf['provider-remove']}/><input type="hidden" name="alias" value={provider.alias}/>
                         <button class="button secondary">Remove</button>

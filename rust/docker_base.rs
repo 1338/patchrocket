@@ -16,6 +16,10 @@ pub(crate) mod postgres;
 pub(crate) mod sqlite;
 
 pub(crate) const KIND: &str = "prepare-docker-base";
+const WORKER_CHANGED: (&str, &str) = (
+    "Repository worker placement",
+    "The source repository or inventory worker changed after this job was queued. Retry from the current settings.",
+);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct Source {
@@ -412,10 +416,13 @@ fn build(
     let ecosystem = field("ecosystem");
     let package = data["finding"]["package"].as_str().unwrap_or_default();
     let report = scanner::scan_image(&digest, &image.host, timeout, ecosystem, None, package)
-        .map_err(|_| {
+        .map_err(|error| {
             (
                 SCAN,
-                "Trivy did not confirm the requested image and OS package.",
+                scanner::execution_issue(
+                    error.as_ref(),
+                    "Trivy did not confirm the requested image and OS package.",
+                ),
             )
         })?;
     let advisories = data["plan"]["advisories"]

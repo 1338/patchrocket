@@ -1,5 +1,6 @@
 pub(super) mod postgres_account;
 
+use crate::auth::docker_access;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -12,11 +13,164 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    AuthError, AuthState, Principal, SESSION, constant_eq, cookie, digest, now, open, principal,
-    random_hex, rate_limit, read_setting, run_auth, set_cookie, start_session, valid_username,
+    AuditGrant, AuthError, AuthState, Principal, SESSION, constant_eq, cookie, digest, now, open,
+    principal, random_hex, rate_limit, read_setting, run_auth, set_cookie, start_session,
+    valid_username,
 };
 
 pub(super) const ACCOUNT_CHANGED: &str = "The signed-in account changed. Sign out in a separate tab and sign back in to the account shown on this form before retrying.";
+
+const MAX_AUDIT_REPOSITORIES: usize = 25;
+
+fn audit_repository_ids(value: &Value) -> Option<Vec<String>> {
+    let rows = value
+        .as_array()
+        .filter(|rows| rows.len() <= MAX_AUDIT_REPOSITORIES)?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(
+            row.as_str()
+                .filter(|id| crate::server::asset_id(id))?
+                .to_owned(),
+        );
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
+fn resolve_audit_grant(
+    db: &crate::database::read::Connection<'_>,
+    payload: &Value,
+    previous: &Value,
+    role: &str,
+) -> Result<Result<AuditGrant, Response>, AuthError> {
+    let saved = AuditGrant::from_account(previous);
+    let conflict = || {
+        error(
+            StatusCode::CONFLICT,
+            "Audit access changed. Reload this user before saving.",
+        )
+    };
+    if payload["expected_audit_read"]
+        .as_bool()
+        .is_some_and(|expected| expected != saved.all)
+    {
+        return Ok(Err(conflict()));
+    }
+    for field in [
+        "audit_independent_verification",
+        "expected_audit_independent_verification",
+    ] {
+        if !payload[field].is_null() && !payload[field].is_boolean() {
+            return Ok(Err(unprocessable(
+                "Choose whether to grant independent verification access.",
+            )));
+        }
+    }
+    let expected_verification = payload["expected_audit_independent_verification"].as_bool();
+    if expected_verification.is_some_and(|expected| expected != saved.independent_verification) {
+        return Ok(Err(conflict()));
+    }
+    let requested_verification = payload["audit_independent_verification"].as_bool();
+    let expected = &payload["expected_audit_repositories"];
+    if !expected.is_null() {
+        let Some(expected) = audit_repository_ids(expected) else {
+            return Ok(Err(unprocessable(
+                "Reload this user before changing audit access.",
+            )));
+        };
+        if expected != saved.repositories {
+            return Ok(Err(conflict()));
+        }
+    }
+    let requested = &payload["audit_repositories"];
+    let repositories = if requested.is_null() {
+        saved.repositories.clone()
+    } else {
+        let Some(ids) = audit_repository_ids(requested) else {
+            return Ok(Err(unprocessable(
+                "Choose up to 25 registered repositories for audit access.",
+            )));
+        };
+        ids
+    };
+    let all = payload["audit_read"].as_bool().unwrap_or(saved.all);
+    if requested_verification == Some(true) && (role != "viewer" || all || repositories.is_empty())
+    {
+        return Ok(Err(unprocessable(
+            "Select repository audit coverage to grant independent verification access.",
+        )));
+    }
+    if role != "viewer" {
+        if payload["audit_read"] == true || !requested.is_null() && !repositories.is_empty() {
+            return Ok(Err(unprocessable(
+                "Read-only audit access can be granted to a Viewer.",
+            )));
+        }
+        return Ok(Ok(AuditGrant::default()));
+    }
+    if all && !repositories.is_empty() {
+        return Ok(Err(unprocessable(
+            "Choose all repositories or select individual repositories.",
+        )));
+    }
+    if expected.is_null() && !saved.repositories.is_empty() && repositories != saved.repositories {
+        return Ok(Err(conflict()));
+    }
+    for id in repositories
+        .iter()
+        .filter(|id| !saved.repositories.contains(id))
+    {
+        let exists = db
+            .one(
+                "SELECT id FROM assets WHERE id=? AND kind='repository'",
+                &[id],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| AuthError(error.to_string()))?;
+        if exists.is_none() {
+            return Ok(Err(unprocessable(
+                "Choose registered repository assets for audit access.",
+            )));
+        }
+    }
+    let independent_verification = !all
+        && !repositories.is_empty()
+        && requested_verification.unwrap_or(saved.independent_verification);
+    if saved.independent_verification
+        && independent_verification
+        && repositories != saved.repositories
+        && expected_verification.is_none()
+    {
+        return Ok(Err(conflict()));
+    }
+    Ok(Ok(AuditGrant {
+        all,
+        repositories,
+        independent_verification,
+    }))
+}
+
+fn audit_repository_labels(
+    db: &crate::database::read::Connection<'_>,
+    account: &Value,
+) -> Result<Vec<Value>, AuthError> {
+    AuditGrant::from_account(account)
+        .repositories
+        .into_iter()
+        .map(|id| {
+            let name = db
+                .one(
+                    "SELECT name FROM assets WHERE id=? AND kind='repository'",
+                    &[&id],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|error| AuthError(error.to_string()))?;
+            Ok(json!({"id":id,"name":name}))
+        })
+        .collect()
+}
 
 pub(super) fn routes() -> Router<AuthState> {
     Router::new()
@@ -278,8 +432,15 @@ async fn users(
             "csrf": csrf("users", session),
         });
         if paginated {
-            let selected = read_setting(&db, &format!("auth:local:{}", query.edit))?
+            let mut selected = read_setting(&db, &format!("auth:local:{}", query.edit))?
                 .map(|account| account_view(&db, account)).transpose()?;
+            if let Some(record) = selected.as_mut() {
+                record["audit_repository_labels"] = json!(audit_repository_labels(
+                    &crate::database::read::Connection::Sqlite(&db), record,
+                )?);
+                record["docker_scope_labels"] = json!(docker_access::labeled_grants(&crate::database::read::Connection::Sqlite(&db), record)?);
+            }
+            data["docker_host_options"] = json!(docker_access::host_options(&crate::database::read::Connection::Sqlite(&db))?);
             data["page"] = json!(page);
             data["next"] = json!(next);
             data["selected"] = json!(selected);
@@ -315,6 +476,15 @@ async fn save_user(
         if !payload["disabled"].is_null() && !payload["disabled"].is_boolean() {
             return Ok(unprocessable("Choose whether account access is enabled."));
         }
+        if !payload["audit_read"].is_null() && !payload["audit_read"].is_boolean() {
+            return Ok(unprocessable("Choose whether the user can read operational audit."));
+        }
+        if !payload["expected_audit_read"].is_null() && !payload["expected_audit_read"].is_boolean() {
+            return Ok(unprocessable("Reload this user before changing audit access."));
+        }
+        if payload["audit_read"] == true && role != "viewer" {
+            return Ok(unprocessable("Read-only audit access can be granted to a Viewer."));
+        }
         if !payload["password"].is_null() && !payload["password"].is_string() {
             return Ok(unprocessable("Enter valid text for password."));
         }
@@ -346,7 +516,20 @@ async fn save_user(
         if !matches!(role, "admin" | "operator" | "viewer") || (bootstrap && (role != "admin" || disabled)) {
             return Ok(unprocessable("Choose a valid role. The first administrator retains administrative access."));
         }
-        if password.is_none() && previous["role"].as_str() == Some(role) && disabled == previously_disabled {
+        let previous_grant = AuditGrant::from_account(previous);
+        let grant = match resolve_audit_grant(&crate::database::read::Connection::Sqlite(&transaction), &payload, previous, role)? {
+            Ok(grant) => grant,
+            Err(response) => return Ok(response),
+        };
+        let previous_scope = docker_access::scope(previous);
+        let docker_scope = match docker_access::resolve(&crate::database::read::Connection::Sqlite(&transaction), &payload, previous, role)? {
+            Ok(scope) => scope,
+            Err(response) => return Ok(response),
+        };
+        if let Some(response) = stale_user_edit(&payload, previous) {
+            return Ok(response);
+        }
+        if password.is_none() && previous["role"].as_str() == Some(role) && disabled == previously_disabled && grant == previous_grant && docker_scope == previous_scope {
             return Ok(Json(json!({"ok": true})).into_response());
         }
         let password_changed = password.is_some();
@@ -356,10 +539,10 @@ async fn save_user(
         };
         write(&transaction, &key, &json!({
             "username": username, "role": role, "password": password, "version": random_hex::<16>()?,
-            "bootstrap": bootstrap, "disabled": disabled,
+            "bootstrap": bootstrap, "disabled": disabled, "audit_read": grant.all, "audit_repositories":grant.repositories, "audit_independent_verification":grant.independent_verification,"docker_scope":docker_scope,
         }))?;
         audit(&transaction, if existing.is_some() {"account.updated"} else {"account.created"}, json!({
-            "actor": actor.actor(), "account": username, "role": role, "disabled": disabled, "password_changed": password_changed
+            "actor": actor.actor(), "account": username, "role": role, "disabled": disabled, "password_changed": password_changed, "audit_read": grant.all, "audit_repositories":grant.repositories, "audit_independent_verification":grant.independent_verification, "audit_read_changed": grant != previous_grant,"docker_scope_changed":docker_scope != previous_scope,"docker_scope":docker_scope,"previous_docker_scope":previous_scope
         }))?;
         transaction.commit()?;
         Ok(Json(json!({"ok": true})).into_response())
@@ -400,12 +583,38 @@ async fn revoke_user(
     .await
 }
 
+fn edit_revision(account: &Value) -> Option<String> {
+    account["version"]
+        .as_str()
+        .map(|version| digest(&format!("user-edit:{version}")))
+}
+
+fn stale_user_edit(payload: &Value, account: &Value) -> Option<Response> {
+    let expected = payload.get("expected_account_revision")?;
+    let revision = edit_revision(account);
+    if expected
+        .as_str()
+        .is_some_and(|expected| revision.as_deref() == Some(expected))
+    {
+        return None;
+    }
+    Some((
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "This user changed while you were editing. Reload the user and review the current settings before saving.",
+            "code": "account_edit_stale",
+        })),
+    ).into_response())
+}
+
 fn account_view(db: &Connection, mut account: Value) -> Result<Value, AuthError> {
     let username = account["username"].as_str().unwrap_or_default();
     let methods = methods(db, username)?;
+    let revision = edit_revision(&account);
     if let Some(account) = account.as_object_mut() {
         account.remove("password");
         account.remove("version");
+        account.insert("edit_revision".to_owned(), json!(revision));
         account.entry("disabled").or_insert(json!(false));
         account.insert("methods".to_owned(), json!(methods));
     }
@@ -547,11 +756,11 @@ fn sign_in_required(db: &Connection) -> Result<Response, AuthError> {
         .into_response())
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
+pub(super) fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({"error": message}))).into_response()
 }
 
-fn unprocessable(message: &str) -> Response {
+pub(super) fn unprocessable(message: &str) -> Response {
     error(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 

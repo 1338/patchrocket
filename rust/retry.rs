@@ -94,7 +94,29 @@ pub fn enqueue(tx: &Transaction<'_>, previous: &str, actor: &str) -> Result<Opti
             now
         ],
     )?;
-    queue::enqueue(tx, "jobs", job, &json!({"id":id}), now)?;
+    let mut payload = json!({"id":id});
+    let transport = if job == "prepare-iac-image" {
+        iac_preparation::place_job(
+            &crate::database::read::Connection::Sqlite(tx),
+            &attempt.asset,
+            &data,
+            &mut payload,
+            false,
+        )?
+    } else if matches!(
+        job,
+        "prepare-dependency" | crate::docker_base::KIND | crate::executables::workflow::KIND
+    ) {
+        crate::asset_schedules::place_repository_job(
+            &crate::database::read::Connection::Sqlite(tx),
+            &attempt.asset,
+            &mut payload,
+            false,
+        )?
+    } else {
+        "jobs".to_owned()
+    };
+    queue::enqueue(tx, &transport, job, &payload, now)?;
     let mut random = [0u8; 6];
     getrandom::fill(&mut random).map_err(std::io::Error::other)?;
     let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();

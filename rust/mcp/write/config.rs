@@ -21,7 +21,7 @@ pub(super) fn definitions() -> Vec<Value> {
     let credential = text(1057);
     let pk = id(32);
     let mut access = json!({
-        "target":text(1024),"credential":credential,"subdirectory":text(500),
+        "target":text(1024),"credential":credential,"subdirectory":text(500),"branch":text(101),
         "credential_mode":choice(&["managed","worker"]),"namespace_mode":choice(&["all","selected"]),
         "namespaces":{"type":"array","maxItems":20,"items":text(63)}
     });
@@ -110,29 +110,18 @@ pub(super) fn execute(
             |_| ToolError("Choose a Jenkins base URL and a managed credential reference.");
         match store {
             Store::Sqlite(db) => {
-                jenkins_settings::update_sqlite(db, endpoint, reference, false).map_err(invalid)?;
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                jenkins_settings::update_sqlite(&tx, endpoint, reference, false, ACTOR)
+                    .map_err(invalid)?;
+                tx.commit()?;
             }
             Store::Postgres(db) => {
                 let mut tx = db.transaction()?;
-                jenkins_settings::update_postgres(&mut tx, endpoint, reference, false)
+                jenkins_settings::update_postgres(&mut tx, endpoint, reference, false, ACTOR)
                     .map_err(invalid)?;
                 tx.commit()?;
             }
         }
-        return Ok(json!({"status":"saved"}));
-    }
-    if name == "registry_configure"
-        && let Store::Sqlite(db) = store
-    {
-        registry_settings::update_credential_sqlite(
-            db,
-            arg(args, "host").trim(),
-            arg(args, "credential").trim(),
-            false,
-        )
-        .map_err(|_| {
-            ToolError("Choose a registry hostname with TLS and a managed credential reference.")
-        })?;
         return Ok(json!({"status":"saved"}));
     }
     let mut tx = match store {
@@ -149,10 +138,10 @@ pub(super) fn execute(
                 .map_err(|_| ToolError("Enter valid access settings and a supported scope."))?;
             let id = match &mut tx {
                 ConfigTransaction::Sqlite(tx) => {
-                    check::enqueue_sqlite(tx, action, settings, check::MCP_ACTOR)?
+                    check::enqueue_sqlite(tx, action, settings, check::MCP_ACTOR, None, None)?
                 }
                 ConfigTransaction::Postgres(tx) => {
-                    check::enqueue_selection(tx, action, settings, check::MCP_ACTOR)?
+                    check::enqueue_selection(tx, action, settings, check::MCP_ACTOR, None, None)?
                 }
             };
             tx.commit()?;
@@ -169,20 +158,33 @@ pub(super) fn execute(
             .ok_or_else(|| ToolError("The saved connection is unavailable.").into())
         }
         "registry_configure" => {
-            let ConfigTransaction::Postgres(postgres) = &mut tx else {
-                unreachable!("SQLite registry configuration returns before opening a transaction");
+            let host = arg(args, "host").trim();
+            let reference = arg(args, "credential").trim();
+            let result = match &mut tx {
+                ConfigTransaction::Sqlite(tx) => registry_settings::update_credential_sqlite(
+                    tx,
+                    host,
+                    reference,
+                    false,
+                    check::MCP_ACTOR,
+                ),
+                ConfigTransaction::Postgres(tx) => registry_settings::update_credential(
+                    tx,
+                    host,
+                    reference,
+                    false,
+                    check::MCP_ACTOR,
+                ),
             };
-            registry_settings::update_credential(
-                postgres,
-                arg(args, "host").trim(),
-                arg(args, "credential").trim(),
-                false,
-            )
-            .map_err(|_| {
+            result.map_err(|_| {
                 ToolError("Choose a registry hostname with TLS and a managed credential reference.")
             })?;
+            let response = match &tx {
+                ConfigTransaction::Sqlite(_) => json!({"status":"saved"}),
+                ConfigTransaction::Postgres(_) => json!({"saved":true}),
+            };
             tx.commit()?;
-            Ok(json!({"saved":true}))
+            Ok(response)
         }
         "argocd_configure" => {
             let reference = arg(args, "credential").trim();
@@ -203,7 +205,7 @@ fn allow_access_fields(kind: &str, args: &Value) -> Result<(), Failure> {
     let disallowed: &[&str] = if kind == "repository" {
         &["credential_mode", "namespace_mode", "namespaces"]
     } else {
-        &["subdirectory"]
+        &["subdirectory", "branch"]
     };
     if disallowed.iter().any(|name| args.get(name).is_some()) {
         return Err(ToolError(
@@ -237,6 +239,7 @@ fn connection_save(tx: &mut ConfigTransaction<'_>, args: &Value) -> Result<Strin
         "repository" => &[
             "credential",
             "subdirectory",
+            "branch",
             "canonical_url",
             "role",
             "infra_context",
@@ -376,10 +379,12 @@ fn save_form(
                         subdirectory: Some(get("subdirectory")),
                         role: optional("role"),
                         canonical_url: optional("canonical_url"),
+                        branch: optional("branch"),
                         infra_context: optional("infra_context"),
                         editable: optional("editable"),
                         ..Default::default()
                     },
+                    check::MCP_ACTOR,
                 )?,
                 ConfigTransaction::Postgres(tx) => postgres_worker::save_setting(
                     tx,
@@ -393,10 +398,12 @@ fn save_form(
                         subdirectory: get("subdirectory"),
                         role: optional("role"),
                         canonical_url: optional("canonical_url"),
+                        branch: optional("branch"),
                         infra_context: optional("infra_context"),
                         editable: optional("editable"),
                         ..Default::default()
                     },
+                    check::MCP_ACTOR,
                 )?,
             };
             id.ok_or_else(|| ToolError("Invalid repository settings.").into())
@@ -498,7 +505,7 @@ fn tracker_configure(read: &Connection<'_>, store: &mut Store, args: &Value) -> 
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let form = tracking_form(id, args, row)?;
-            let changed = release_settings::save_sqlite(&tx, &form)?;
+            let changed = release_settings::save_sqlite(&tx, &form, ACTOR)?;
             tx.commit()?;
             changed
         }
@@ -509,7 +516,7 @@ fn tracker_configure(read: &Connection<'_>, store: &mut Store, args: &Value) -> 
                 .map(|r| Ok::<_, postgres::Error>((r.try_get(0)?, r.try_get(1)?)))
                 .transpose()?;
             let form = tracking_form(id, args, row)?;
-            let changed = release_settings::save_postgres(&mut tx, &form)?;
+            let changed = release_settings::save_postgres(&mut tx, &form, ACTOR)?;
             tx.commit()?;
             changed
         }

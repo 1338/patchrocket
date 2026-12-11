@@ -1,5 +1,6 @@
 use postgres::{Client, GenericClient};
-use serde_json::{Value, json};
+use rusqlite::OptionalExtension;
+use serde_json::{Map, Value, json};
 
 use crate::database::read::Error;
 
@@ -49,6 +50,26 @@ pub(crate) fn latest(db: &mut impl GenericClient, name: &str) -> Result<Option<V
         Ok(data)
     })
     .transpose()
+}
+
+pub(crate) fn latest_sqlite(
+    db: &rusqlite::Connection,
+    key: &str,
+) -> rusqlite::Result<Option<Value>> {
+    Ok(db
+        .query_row(
+            "SELECT data FROM operator_settings WHERE id = ?1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
+        .map(|mut fields| {
+            fields.retain(|name, _| {
+                ["started_at", "finished_at", "status", "counts", "note"].contains(&name.as_str())
+            });
+            Value::Object(fields)
+        }))
 }
 
 pub(crate) fn run_sqlite(

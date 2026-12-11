@@ -65,6 +65,8 @@ pub(super) fn principal(
         version,
         verified_at: row.try_get(3)?,
         external: None,
+        audit_grant: super::AuditGrant::from_account(&account),
+        docker_scope: super::docker_access::scope(&account),
     }))
 }
 
@@ -105,6 +107,13 @@ pub(super) fn create_account(
         &[&r#"{"initialized":true}"#, &BOOTSTRAP],
     )?;
     let session = start_session(&mut tx, username, &version)?;
+    account::postgres_account::audit(
+        &mut tx,
+        "setup.claimed",
+        serde_json::json!({
+            "actor":username,"account":username
+        }),
+    )?;
     tx.commit()?;
     Ok(Ok(session))
 }

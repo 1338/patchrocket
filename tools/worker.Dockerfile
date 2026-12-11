@@ -5,5 +5,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
 WORKDIR /tools
 COPY tools/composer.json tools/composer.lock ./
-RUN composer install --no-interaction --prefer-dist --no-plugins --no-scripts --no-progress
+RUN set -eu; \
+    for attempt in 1 2 3; do \
+        if COMPOSER_MAX_PARALLEL_HTTP=4 composer install --no-interaction --prefer-dist --no-plugins --no-scripts --no-progress; then \
+            exit 0; \
+        fi; \
+        if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+        printf 'Composer tools install failed on attempt %s. Retrying.\n' "$attempt" >&2; \
+        sleep "$((attempt * 5))"; \
+    done
 ENTRYPOINT []

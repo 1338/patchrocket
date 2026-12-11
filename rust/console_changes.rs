@@ -15,8 +15,8 @@ use crate::{
 };
 
 const ACTOR: &str = "console";
-const CHANGE_USAGE: &str = "usage: patchrocket change [--postgres DSN_FILE | --sqlite DATABASE_PATH] queue|retry|approve|patch|stage|observe|show ID [OPTIONS]";
-const POLICY_USAGE: &str = "usage: patchrocket policy [--postgres DSN_FILE | --sqlite DATABASE_PATH] configure REPOSITORY_ID [--allow STRATEGY]... [--independent] | verify CHANGE_ID";
+const CHANGE_USAGE: &str = "usage: patchrocket change [--postgres DSN_FILE | --sqlite DATABASE_PATH] queue|retry|approve|patch|stage|observe|show ID [OPTIONS]. Docker stage and observe accept RESOURCE [--connection DOCKER_HOST_ID]";
+const POLICY_USAGE: &str = "usage: patchrocket policy [--postgres DSN_FILE | --sqlite DATABASE_PATH] configure REPOSITORY_ID [--allow STRATEGY]... [--independent] [--require-plan-authorization | --allow-plan-review-only] | verify CHANGE_ID";
 
 pub(crate) enum Store {
     Sqlite(Connection),
@@ -28,8 +28,8 @@ enum Action {
     Retry,
     Approve,
     Patch,
-    Stage(String),
-    Observe(String),
+    Stage(String, Option<String>),
+    Observe(String, Option<String>),
     Show,
     Verify,
     Configure(String),
@@ -164,10 +164,15 @@ fn update_scan_schedule(
         _token: String::new(),
     };
     let changed = match store {
-        Store::Sqlite(db) => asset_schedules::save(db, &form)?,
+        Store::Sqlite(db) => {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = asset_schedules::save_audited(&tx, &form, "Local CLI")?;
+            tx.commit()?;
+            changed
+        }
         Store::Postgres(db) => {
             let mut tx = db.transaction()?;
-            let changed = asset_schedules::postgres::save(&mut tx, &form)?;
+            let changed = asset_schedules::postgres::save(&mut tx, &form, "Local CLI")?;
             tx.commit()?;
             changed
         }
@@ -188,15 +193,24 @@ fn release(
 ) -> Result<(), Error> {
     use crate::{deployment::rollout, kubernetes, publication, release_poll, rollout_schedule};
 
-    const USAGE: &str = "usage: patchrocket release [--postgres DSN_FILE | --sqlite DATABASE_PATH] pr CHANGE_ID --connection ID --base BRANCH | track CHANGE_ID | track-due | manifest CHANGE_ID --manifest FILE --container NAME --image IMAGE | observe-kubernetes CHANGE_ID --connection ID --namespace NAME --deployment NAME --container NAME --image IMAGE | deploy CHANGE_ID PREVIOUS REPLACEMENT | rollback CHANGE_ID | schedule CHANGE_ID --previous NAME --replacement NAME --not-before TIMESTAMP [--canary CHANGE_ID] | schedules | run-rollouts | cancel-rollout CHANGE_ID";
+    const USAGE: &str = "usage: patchrocket release [--postgres DSN_FILE | --sqlite DATABASE_PATH] pr CHANGE_ID --connection ID --base BRANCH | track CHANGE_ID | track-due | manifest CHANGE_ID --manifest FILE --container NAME --image IMAGE | observe-kubernetes CHANGE_ID --connection ID --namespace NAME --deployment NAME --container NAME --image IMAGE | deploy CHANGE_ID PREVIOUS REPLACEMENT [--connection DOCKER_HOST_ID] | rollback CHANGE_ID [--connection DOCKER_HOST_ID] | schedule CHANGE_ID --previous NAME --replacement NAME --not-before TIMESTAMP [--canary CHANGE_ID] [--connection DOCKER_HOST_ID] | schedules | run-rollouts | cancel-rollout CHANGE_ID";
     let result = match (action, args) {
         ("pr", [id, flags @ ..]) => {
             let [connection, base] = required_options(flags, ["--connection", "--base"], USAGE)?;
             let url = match store {
-                Store::Sqlite(db) => publication::publish(db, id, connection, base)?,
-                Store::Postgres(db) => publication::postgres::publish(db, id, connection, base)?,
+                Store::Sqlite(db) => publication::publish(db, id, connection, base, "Local CLI")?,
+                Store::Postgres(db) => {
+                    publication::postgres::publish(db, id, connection, base, "Local CLI")?
+                }
             };
-            writeln!(output, "{url}")?;
+            match url {
+                publication::placed::Outcome::Published(url) => writeln!(output, "{url}")?,
+                publication::placed::Outcome::Queued(job) => writeln!(
+                    output,
+                    "{}",
+                    serde_json::json!({"status":"queued","job":job})
+                )?,
+            }
             return Ok(());
         }
         ("manifest", [id, flags @ ..]) => {
@@ -265,11 +279,25 @@ fn release(
                 Store::Postgres(db) => rollout::postgres::deploy(
                     db,
                     id,
-                    previous,
-                    replacement,
+                    [previous, replacement],
+                    None,
                     |_| true,
                     |_| Ok(true),
                 )?,
+            };
+            serde_json::to_value(outcome)?
+        }
+        ("deploy", [id, previous, replacement, flags @ ..]) => {
+            let [connection] = required_options(flags, ["--connection"], USAGE)?;
+            let request = rollout_schedule::placed::Request::immediate(
+                id,
+                connection,
+                [previous, replacement],
+                "Local CLI",
+            );
+            let outcome = match store {
+                Store::Sqlite(db) => rollout_schedule::placed::enqueue_sqlite(db, &request)?,
+                Store::Postgres(db) => rollout_schedule::placed::enqueue_postgres(db, &request)?,
             };
             serde_json::to_value(outcome)?
         }
@@ -280,10 +308,31 @@ fn release(
             };
             serde_json::to_value(outcome)?
         }
+        ("rollback", [id, flags @ ..]) => {
+            let [connection] = required_options(flags, ["--connection"], USAGE)?;
+            let result = match store {
+                Store::Sqlite(db) => {
+                    deployment::placed_rollback::enqueue_sqlite(db, id, connection, "Local CLI")?
+                }
+                Store::Postgres(db) => {
+                    deployment::placed_rollback::enqueue_postgres(db, id, connection, "Local CLI")?
+                }
+            };
+            match result {
+                Ok(job) => serde_json::json!({"status":"rollback_queued","job":job}),
+                Err(reason) => serde_json::json!({"status":"held","reason":reason}),
+            }
+        }
         ("schedule", [id, flags @ ..]) => {
-            let [previous, replacement, timestamp, canary] = named_options(
+            let [previous, replacement, timestamp, canary, connection] = named_options(
                 flags,
-                ["--previous", "--replacement", "--not-before", "--canary"],
+                [
+                    "--previous",
+                    "--replacement",
+                    "--not-before",
+                    "--canary",
+                    "--connection",
+                ],
                 USAGE,
             )?;
             if [previous, replacement, timestamp].contains(&"") {
@@ -295,12 +344,30 @@ fn release(
             }
             .ok_or("Supply an RFC 3339 rollout timestamp with a time zone.")?;
             let canary = (!canary.is_empty()).then_some(canary);
-            let outcome = match store {
-                Store::Sqlite(db) => {
-                    rollout_schedule::add(db, id, previous, replacement, at, canary)?
+            let outcome = if connection.is_empty() {
+                match store {
+                    Store::Sqlite(db) => {
+                        rollout_schedule::add(db, id, previous, replacement, at, canary)?
+                    }
+                    Store::Postgres(db) => {
+                        rollout_schedule::postgres::add(db, id, previous, replacement, at, canary)?
+                    }
                 }
-                Store::Postgres(db) => {
-                    rollout_schedule::postgres::add(db, id, previous, replacement, at, canary)?
+            } else {
+                let request = rollout_schedule::placed::Request {
+                    change_id: id.to_owned(),
+                    connection_id: connection.to_owned(),
+                    containers: [previous.to_owned(), replacement.to_owned()],
+                    not_before: at,
+                    canary: canary.map(str::to_owned),
+                    window: serde_json::Value::Null,
+                    requested_by: "Local CLI".to_owned(),
+                };
+                match store {
+                    Store::Sqlite(db) => rollout_schedule::placed::enqueue_sqlite(db, &request)?,
+                    Store::Postgres(db) => {
+                        rollout_schedule::placed::enqueue_postgres(db, &request)?
+                    }
                 }
             };
             serde_json::to_value(outcome)?
@@ -382,22 +449,38 @@ fn parse<'a>(command: &str, action: &str, args: &'a [String]) -> Result<(&'a str
         ("change", "retry", []) => Action::Retry,
         ("change", "approve", []) => Action::Approve,
         ("change", "patch", []) => Action::Patch,
-        ("change", "stage", [image]) => Action::Stage(image.clone()),
-        ("change", "observe", [container]) => Action::Observe(container.clone()),
+        ("change", "stage" | "observe", [resource, flags @ ..]) => {
+            let [connection] = named_options(flags, ["--connection"], usage)?;
+            let connection = (!connection.is_empty()).then(|| connection.to_owned());
+            if action == "stage" {
+                Action::Stage(resource.clone(), connection)
+            } else {
+                Action::Observe(resource.clone(), connection)
+            }
+        }
         ("change", "show", []) => Action::Show,
         ("policy", "verify", []) => Action::Verify,
         ("policy", "configure", arguments) => {
             let mut independent = false;
             let mut allowed = Vec::new();
+            let mut require_plan_authorization = None;
             for (option, value) in options(arguments)? {
                 match (option, value) {
                     ("--allow", Some(strategy)) => allowed.push(strategy.to_owned()),
                     ("--independent", None) if !independent => independent = true,
+                    ("--require-plan-authorization", None)
+                        if require_plan_authorization.is_none() =>
+                    {
+                        require_plan_authorization = Some(true)
+                    }
+                    ("--allow-plan-review-only", None) if require_plan_authorization.is_none() => {
+                        require_plan_authorization = Some(false)
+                    }
                     _ => return Err(POLICY_USAGE.into()),
                 }
             }
             Action::Configure(
-                settings::policy_data(&allowed, independent)
+                settings::policy_data(&allowed, independent, require_plan_authorization)
                     .ok_or("Choose a supported strategy.")?,
             )
         }
@@ -512,6 +595,7 @@ fn execute(
                         .start()?,
                     id,
                     ACTOR,
+                    None,
                 )?,
             };
             match outcome {
@@ -533,7 +617,31 @@ fn execute(
                 .ok_or("No verified patch is available.")?;
             output.write_all(patch.as_bytes())?;
         }
-        Action::Stage(image) => {
+        Action::Stage(image, Some(connection)) => {
+            let result = match store {
+                Store::Sqlite(db) => deployment::placed_staging::enqueue_sqlite(
+                    db,
+                    id,
+                    &connection,
+                    &image,
+                    &crate::auth::docker_access::Request::local("Local CLI"),
+                )?,
+                Store::Postgres(db) => deployment::placed_staging::enqueue_postgres(
+                    db,
+                    id,
+                    &connection,
+                    &image,
+                    &crate::auth::docker_access::Request::local("Local CLI"),
+                )?,
+            };
+            let job = result.map_err(Error::from)?;
+            writeln!(
+                output,
+                "{}",
+                serde_json::json!({"status":"staging_queued","job":job})
+            )?;
+        }
+        Action::Stage(image, None) => {
             let outcome = match store {
                 Store::Sqlite(db) => deployment::stage(db, id, &image)?,
                 Store::Postgres(db) => deployment::postgres::stage(db, id, &image)?,
@@ -544,7 +652,31 @@ fn execute(
                 deployment::StageOutcome::Held { reason } => return Err(reason.into()),
             }
         }
-        Action::Observe(container) => {
+        Action::Observe(container, Some(connection)) => {
+            let result = match store {
+                Store::Sqlite(db) => deployment::placed_observation::enqueue_sqlite(
+                    db,
+                    id,
+                    &connection,
+                    &container,
+                    &crate::auth::docker_access::Request::local("Local CLI"),
+                )?,
+                Store::Postgres(db) => deployment::placed_observation::enqueue_postgres(
+                    db,
+                    id,
+                    &connection,
+                    &container,
+                    &crate::auth::docker_access::Request::local("Local CLI"),
+                )?,
+            };
+            let job = result.map_err(Error::from)?;
+            writeln!(
+                output,
+                "{}",
+                serde_json::json!({"status":"verification_queued","job":job})
+            )?;
+        }
+        Action::Observe(container, None) => {
             let outcome = match store {
                 Store::Sqlite(db) => deployment::observe(db, id, &container)?,
                 Store::Postgres(db) => deployment::postgres::observe(db, id, &container)?,
@@ -562,16 +694,32 @@ fn execute(
         }
         Action::Configure(data) => {
             let saved = match store {
-                Store::Sqlite(db) => settings::store_policy(db, id, &data)?,
-                Store::Postgres(db) => settings::store_policy_postgres(db.as_mut(), id, &data)?,
+                Store::Sqlite(db) => {
+                    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let saved = settings::store_policy(&tx, id, &data, None)?;
+                    tx.commit()?;
+                    saved
+                }
+                Store::Postgres(db) => {
+                    let mut tx = db.transaction()?;
+                    let saved = settings::store_policy_postgres(&mut tx, id, &data, None)?;
+                    tx.commit()?;
+                    saved
+                }
             };
             if !saved {
                 return Err("Choose a registered repository.".into());
             }
         }
         Action::Verify => {
-            verify(store, id)?;
-            writeln!(output, "Independent verification passed.")?;
+            if verify(store, id)? {
+                writeln!(output, "Independent verification passed.")?;
+            } else {
+                writeln!(
+                    output,
+                    "Independent verification queued for the assigned worker."
+                )?;
+            }
         }
     }
     Ok(())
@@ -683,7 +831,7 @@ fn check_scope(options: &QueueOptions, strategy: &str, repository: &str) -> Resu
     Ok(())
 }
 
-fn verify(store: &mut Store, id: &str) -> Result<(), Error> {
+fn verify(store: &mut Store, id: &str) -> Result<bool, Error> {
     match store {
         Store::Sqlite(db) => {
             let digest: Option<String> = ReadConnection::Sqlite(db)
@@ -694,8 +842,33 @@ fn verify(store: &mut Store, id: &str) -> Result<(), Error> {
                 )?
                 .flatten();
             let digest = digest.ok_or("No verified patch is available.")?;
-            match independent::verify(db, id, &digest)? {
-                independent::Outcome::Passed => Ok(()),
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut placement = serde_json::json!({});
+            let transport = independent::verification_placement(
+                &ReadConnection::Sqlite(&tx),
+                id,
+                &mut placement,
+                false,
+            )?;
+            if placement["placement_conflict"] == true {
+                return Err(independent::WORKER_CHANGED.into());
+            }
+            if transport != "jobs" {
+                independent::enqueue_sqlite(&tx, id, &digest, "Local CLI")?;
+                tx.commit()?;
+                return Ok(false);
+            }
+            tx.commit()?;
+            match independent::verify(
+                db,
+                id,
+                &digest,
+                independent::VerificationAudit {
+                    actor: "Local CLI",
+                    job: None,
+                },
+            )? {
+                independent::Outcome::Passed => Ok(true),
                 independent::Outcome::Rejected(reason)
                 | independent::Outcome::Unavailable(reason) => Err(reason.into()),
                 _ => Err("Independent verification failed. Review the change timeline.".into()),
@@ -705,25 +878,28 @@ fn verify(store: &mut Store, id: &str) -> Result<(), Error> {
     }
 }
 
-fn verify_postgres(db: &mut Client, id: &str) -> Result<(), Error> {
+fn verify_postgres(db: &mut Client, id: &str) -> Result<bool, Error> {
     let mut tx = db.transaction()?;
-    if !independent::postgres::enqueue(&mut tx, id)? {
+    if !independent::postgres::enqueue(&mut tx, id, "Local CLI")? {
         return Err(
             "Independent verification requires a supported candidate awaiting approval.".into(),
         );
     }
-    let job_id: i64 = tx
-        .query_one(
-            "SELECT j.id FROM rust_jobs j JOIN changes c ON c.id=$1
+    let row = tx.query_one(
+        "SELECT j.id,j.queue_name FROM rust_jobs j JOIN changes c ON c.id=$1
          WHERE j.kind='verify-dependency' AND j.finished_at IS NULL
            AND j.payload::jsonb->>'id'=c.id
            AND j.payload::jsonb->>'patch_sha256'=c.data::jsonb->>'patch_sha256'
          ORDER BY j.id DESC LIMIT 1",
-            &[&id],
-        )?
-        .try_get(0)?;
+        &[&id],
+    )?;
+    let job_id: i64 = row.try_get(0)?;
+    let transport: &str = row.try_get(1)?;
     tx.commit()?;
-    if let Some(job) = postgres_worker::claim(db, worker::now(), Some(job_id))? {
+    if transport != "jobs" {
+        return Ok(false);
+    }
+    if let Some(job) = postgres_worker::claim(db, "jobs", worker::now(), Some(job_id))? {
         independent::postgres::process(db, &job)?;
     }
     let row = db.query_one(
@@ -738,5 +914,5 @@ fn verify_postgres(db: &mut Client, id: &str) -> Result<(), Error> {
             "Independent verification is already running. Review its result in Queue.".into(),
         );
     }
-    Ok(())
+    Ok(true)
 }

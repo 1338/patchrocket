@@ -86,8 +86,12 @@ fn router(public: PathBuf, database: PathBuf) -> Router {
     let origin_backend = auth::Backend::Sqlite(database.clone());
     static_routes(&public)
         .route(crate::compatibility::PATH, get(application))
+        .route(crate::operational_audit::PATH, get(application))
+        .route(crate::monitoring::PATH, get(application))
+        .route(crate::worker_pools::PATH, get(application))
         .route("/api/settings/operations/policy", post(save_policy))
         .route("/remediations/{id}/approve", post(approve))
+        .route("/remediations/{id}/assignment", post(assign_remediation))
         .route(
             "/settings/connections",
             get(application).post(save_connection),
@@ -115,6 +119,26 @@ fn router(public: PathBuf, database: PathBuf) -> Router {
         .route(
             crate::linux_hosts::PATH,
             get(application).post(save_linux_hosts),
+        )
+        .route(
+            crate::console_changes::inventory::archive_upload::PATH,
+            post(stage_linux_archive).layer(axum::extract::DefaultBodyLimit::max(
+                crate::console_changes::inventory::archive_upload::BODY_LIMIT,
+            )),
+        )
+        .route(
+            crate::linux_hosts::offline::DOWNLOAD_PATH,
+            get(crate::linux_hosts::offline::download),
+        )
+        .route(
+            crate::linux_hosts::offline::PATH,
+            post(import_offline_inventory).layer(axum::extract::DefaultBodyLimit::max(
+                crate::linux_hosts::offline::BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/api/settings/linux-hosts/ansible-inventory/{id}",
+            get(ansible_inventory_status),
         )
         .route(
             "/api/settings/linux-hosts/ansible-inventory",
@@ -146,6 +170,10 @@ fn router(public: PathBuf, database: PathBuf) -> Router {
         )
         .route("/settings/kubernetes/worker", post(save_cluster))
         .route("/remediations/{id}/verify-iac", post(verify_iac))
+        .route(
+            "/remediations/{id}/authorize-kubernetes",
+            post(authorize_staged_kubernetes),
+        )
         .route("/remediations/{id}/pull-request", post(pull_request_action))
         .route(
             "/remediations/{id}/docker-deployment/{operation}",
@@ -174,6 +202,8 @@ fn router(public: PathBuf, database: PathBuf) -> Router {
             post(retry_preparation),
         )
         .route("/settings/link", post(save_repository_link))
+        .route("/settings/scan-retry", post(retry_asset_scan))
+        .route("/settings/run", post(retry_asset_scan))
         .route("/settings/onboarding-discover", post(onboarding_action))
         .route("/settings/onboarding-scan", post(onboarding_action))
         .route(
@@ -280,16 +310,39 @@ async fn mutate_rollout(
         if !auth::valid_form_token(&headers,purpose,field("_token")) {
             return Ok((StatusCode::FORBIDDEN,Json(json!({"error":"Your settings session expired. Reload the page and try again.","code":"csrf_expired"}))).into_response());
         }
-        let outcome=if cancel {rollout_schedule::cancel(&mut db,field("change"))?}
+        let actor = principal.actor();
+        let outcome=if cancel {rollout_schedule::cancel_as(&mut db,field("change"),&actor)?}
         else {
-            let Some(after)=rollout_schedule::parse_timestamp(&db,field("not_before"))? else {
-                return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,"Choose an earliest time with an explicit UTC offset."));
+            let (after, window) = match rollout_schedule::saved_window(
+                &crate::database::read::Connection::Sqlite(&db), field("window_template"), field("schedule_revision"), field("not_before")
+            ) {
+                Ok(Some(selected)) => selected,
+                Ok(None) => {
+                    let Some(after) = rollout_schedule::parse_timestamp(&db, field("not_before"))? else {
+                        return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, "Choose an earliest time with an explicit UTC offset."));
+                    };
+                    (after, Value::Null)
+                }
+                Err(error) => return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string())),
             };
-            let canary=field("canary");
-            rollout_schedule::add(&mut db,field("change"),field("previous"),field("replacement"),after,(!canary.is_empty()).then_some(canary))?
+            let canary = field("canary");
+            if !field("docker_connection").is_empty() {
+                crate::rollout_schedule::placed::enqueue_sqlite(&mut db, &crate::rollout_schedule::placed::Request {
+                    change_id: field("change").to_owned(),
+                    connection_id: field("docker_connection").to_owned(),
+                    containers: [field("previous").to_owned(), field("replacement").to_owned()],
+                    not_before: after,
+                    canary: Some(field("canary")).filter(|id| !id.is_empty()).map(str::to_owned),
+                    window,
+                    requested_by: actor.clone(),
+                })?
+            } else {
+                rollout_schedule::add_with_window(&mut db, field("change"), [field("previous"),
+                field("replacement")], after, (!canary.is_empty()).then_some(canary), window, &actor)?
+            }
         };
         Ok(match outcome {
-            Mutation::Scheduled=>Json(json!({"redirect":"/settings/policy#rollout-schedules"})).into_response(),
+            Mutation::Scheduled | Mutation::TargetCheckQueued { .. }=>Json(json!({"redirect":"/settings/policy#rollout-schedules"})).into_response(),
             Mutation::Canceled=>Redirect::to("/settings/policy#rollout-schedules").into_response(),
             Mutation::Held { reason }=>api_error(StatusCode::UNPROCESSABLE_ENTITY,reason),
         })
@@ -414,7 +467,7 @@ async fn save_release_polling(
         if principal.role!="admin"||!auth::valid_form_token(&headers,"settings-release-polling",&form._token){
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
-        Ok(match crate::release_settings::save(&mut db,&form) {
+        Ok(match crate::release_settings::save(&mut db,&form,&principal.actor()) {
             Ok(())=>Redirect::to("/settings/release-polling").into_response(),
             Err(_)=>(StatusCode::UNPROCESSABLE_ENTITY,"The polling settings could not be saved. Check the credentials and Jenkins job, or wait for the in-progress check.").into_response(),
         })
@@ -441,7 +494,7 @@ async fn onboarding_action(
             &uri,
             &headers,
             &form,
-            principal.role == "admin",
+            &principal,
         ))
     })
     .await;
@@ -459,22 +512,27 @@ pub(crate) fn onboarding_submit(
     uri: &Uri,
     headers: &HeaderMap,
     form: &crate::onboarding::Form,
-    admin: bool,
+    principal: &auth::Principal,
 ) -> Response {
     let (purpose, operation) = if uri.path() == "/settings/onboarding-scan" {
         ("onboarding-scan", "scan")
     } else {
         ("onboarding-discover", "discover")
     };
-    if !admin || !auth::valid_form_token(headers, purpose, &form._token) {
+    if principal.role != "admin" || !auth::valid_form_token(headers, purpose, &form._token) {
         return api_error(
             StatusCode::FORBIDDEN,
             "Administrator access and a current form token are required.",
         );
     }
     if !crate::onboarding::allowed_id(&form.id)
-        || crate::console_changes::inventory::queue_connection(&mut store, &form.id, operation)
-            .is_err()
+        || crate::console_changes::inventory::queue_connection(
+            &mut store,
+            &form.id,
+            operation,
+            &principal.actor(),
+        )
+        .is_err()
     {
         return api_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -490,7 +548,7 @@ async fn save_release_jenkins(
     axum::Form(form): axum::Form<crate::jenkins_settings::Form>,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
-        let db = database::open(&workspace.database)?;
+        let mut db = database::open(&workspace.database)?;
         let Some(principal) = auth::principal(&db, &headers)? else {
             return Ok(Redirect::to("/login").into_response());
         };
@@ -499,14 +557,20 @@ async fn save_release_jenkins(
         {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
-        Ok(match crate::jenkins_settings::save(&db, &form) {
-            Ok(()) => Redirect::to("/settings/release-polling#jenkins-credentials").into_response(),
-            Err(_) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Enter a valid Jenkins base URL and a managed credential reference.",
-            )
-                .into_response(),
-        })
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Ok(
+            match crate::jenkins_settings::save(&tx, &form, &principal.actor()) {
+                Ok(()) => {
+                    tx.commit()?;
+                    Redirect::to("/settings/delivery-discovery#jenkins-credentials").into_response()
+                }
+                Err(_) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Enter a valid Jenkins base URL and a managed credential reference.",
+                )
+                    .into_response(),
+            },
+        )
     })
     .await;
     match result {
@@ -658,16 +722,18 @@ async fn verify_executable(
                 "error":"Your verification form expired. Reload and retry.","code":"csrf_expired"
             }))).into_response());
         }
-        Ok(match sqlite::verify_installation(&mut db, &id)? {
-            Installation::Recorded => {
-                Json(json!({"redirect":format!("/remediations/{id}#binary-installation")}))
-                    .into_response()
-            }
-            Installation::Held(reason) => api_error(StatusCode::UNPROCESSABLE_ENTITY, reason),
-            Installation::Missing => {
-                api_error(StatusCode::NOT_FOUND, "Executable remediation not found.")
-            }
-        })
+        Ok(
+            match sqlite::verify_installation(&mut db, &id, &principal.actor())? {
+                Installation::Recorded => {
+                    Json(json!({"redirect":format!("/remediations/{id}#binary-installation")}))
+                        .into_response()
+                }
+                Installation::Held(reason) => api_error(StatusCode::UNPROCESSABLE_ENTITY, reason),
+                Installation::Missing => {
+                    api_error(StatusCode::NOT_FOUND, "Executable remediation not found.")
+                }
+            },
+        )
     })
     .await;
     match result {
@@ -834,6 +900,92 @@ async fn save_vm_package(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct AssetScanRetry {
+    id: String,
+    #[serde(default)]
+    operation: String,
+    _token: String,
+    #[serde(default, rename = "return")]
+    return_path: String,
+}
+
+async fn retry_asset_scan(
+    State(workspace): State<Workspace>,
+    uri: Uri,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<AssetScanRetry>,
+) -> Response {
+    let connection = uri.path() == "/settings/run";
+    let purpose = if connection {
+        "settings-run"
+    } else {
+        "settings-scan-retry"
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
+        let mut db = database::open(&workspace.database)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(principal) = auth::principal(&tx, &headers)? else {
+            return Ok(Redirect::to("/login").into_response());
+        };
+        if principal.role != "admin" || !auth::valid_form_token(&headers, purpose, &form._token) {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        }
+        let queued = if connection {
+            form.operation == "scan"
+                && (crate::connections::retry_repository_scan(&tx, &form.id, &principal.actor())?
+                    || crate::registry_settings::retry_scan_sqlite(
+                        &tx,
+                        &form.id,
+                        &principal.actor(),
+                    )?
+                    || crate::cluster_settings::retry_scan_sqlite(
+                        &tx,
+                        &form.id,
+                        &principal.actor(),
+                    )?)
+        } else {
+            asset_id(&form.id)
+                && crate::asset_schedules::retry(
+                    &tx,
+                    &form.id,
+                    crate::worker::now(),
+                    &principal.actor(),
+                )?
+        };
+        if !queued {
+            return Ok(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The scan is already active or the failed schedule is unavailable.",
+            ));
+        }
+        tx.commit()?;
+        let destination = if auth::safe_return(&form.return_path)
+            && form.return_path.split(['?', '#']).next() == Some("/app/queue")
+        {
+            &form.return_path
+        } else {
+            "/app/queue#scheduled-scans"
+        };
+        Ok(Redirect::to(destination).into_response())
+    })
+    .await;
+    match result {
+        Ok(Ok(response)) => response,
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not queue the scan.",
+        ),
+    }
+}
+
+pub(crate) fn scan_dispatch_response(count: usize) -> Response {
+    Redirect::to(&format!(
+        "/settings/scanning?dispatched={count}#scan-scheduler"
+    ))
+    .into_response()
+}
+
 async fn save_asset_schedule(
     State(workspace): State<Workspace>,
     headers: HeaderMap,
@@ -846,7 +998,12 @@ async fn save_asset_schedule(
         if principal.role!="admin" || !auth::valid_form_token(&headers,"settings-asset-schedule",&form._token){
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
-        if !asset_id(&form.asset)||!crate::asset_schedules::save(&tx,&form)?{
+        if form.action == "dispatch" {
+            let count = crate::asset_schedules::enqueue_due_in(&tx, crate::worker::now(), 20, &principal.actor())?;
+            tx.commit()?;
+            return Ok(scan_dispatch_response(count));
+        }
+        if !asset_id(&form.asset)||!crate::asset_schedules::save_audited(&tx,&form,&principal.actor())?{
             return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,"Choose an image or repository and an interval between 5 minutes and 30 days. Active scans must finish before editing."));
         }
         tx.commit()?;
@@ -859,6 +1016,59 @@ async fn save_asset_schedule(
             "The asset scan schedule could not be saved.",
         ),
     }
+}
+
+async fn ansible_inventory_status(
+    State(workspace): State<Workspace>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
+        let db = database::open(&workspace.database)?;
+        let Some(principal) = auth::principal(&db, &headers)? else {
+            return Ok(api_error(StatusCode::UNAUTHORIZED, "Sign in to continue."));
+        };
+        if principal.role != "admin" {
+            return Ok(api_error(
+                StatusCode::FORBIDDEN,
+                "Administrator access required.",
+            ));
+        }
+        Ok(
+            match crate::ansible_inventory::placed::status(
+                &crate::database::read::Connection::Sqlite(&db),
+                &id,
+                &principal.actor(),
+            )? {
+                Some(result) => Json(result).into_response(),
+                None => api_error(
+                    StatusCode::NOT_FOUND,
+                    "This inventory request is unavailable. Preview the inventory again.",
+                ),
+            },
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(response)) => response,
+        _ => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not read the inventory request. Try again.",
+        ),
+    }
+}
+
+async fn import_offline_inventory(
+    State(workspace): State<Workspace>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
+    crate::linux_hosts::offline::upload(headers, multipart, move |headers| {
+        let db = database::open(&workspace.database)?;
+        let principal = auth::principal(&db, headers)?;
+        Ok((crate::console_changes::Store::Sqlite(db), principal))
+    })
+    .await
 }
 
 async fn import_ansible_inventory(
@@ -896,11 +1106,36 @@ async fn import_ansible_inventory(
             )
                 .into_response());
         }
-        let inventory = match Inventory::read(&upload) {
+        if let Some(queued) =
+            crate::ansible_inventory::placed::enqueue_sqlite(&mut db, &upload, &principal.actor())?
+        {
+            return Ok(match queued {
+                Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
+                Err(error) => api_error(StatusCode::UNPROCESSABLE_ENTITY, error),
+            });
+        }
+        let preview = upload.preview;
+        let inventory = match Inventory::from_sqlite(upload, &db) {
             Ok(inventory) => inventory,
             Err(message) => return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, message)),
         };
-        Ok(Json(inventory.save_sqlite(&mut db)?).into_response())
+        let result = if preview {
+            inventory.preview(&crate::database::read::Connection::Sqlite(&db))
+        } else {
+            inventory.save_sqlite(&mut db, &principal.actor())
+        };
+        match result {
+            Ok(counts) => Ok(Json(counts).into_response()),
+            Err(error) if error.is::<crate::ansible_inventory::PreviewChanged>() => Ok(api_error(
+                StatusCode::CONFLICT,
+                crate::ansible_inventory::PREVIEW_CHANGED,
+            )),
+            Err(error) if error.is::<crate::ansible_inventory::GroupLimit>() => Ok(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &error.to_string(),
+            )),
+            Err(error) => Err(error),
+        }
     })
     .await;
     match result {
@@ -921,7 +1156,7 @@ async fn save_cloud_discovery(
         workspace, headers, form._token.clone(), "settings-cloud-discovery",
         "/settings/delivery-discovery#cloud-discovery",
         "Enter a valid AWS account and region, Azure subscription, or Google Cloud project, and select a credential source.",
-        move |tx| crate::delivery_discovery::cloud::save_sqlite(tx, &form),
+        move |tx, principal| crate::delivery_discovery::cloud::save_sqlite(tx, &form, &principal.actor()),
     ).await
 }
 
@@ -935,9 +1170,11 @@ async fn save_delivery_adoption(
         headers,
         form._token.clone(),
         "settings-delivery-adoption",
-        crate::delivery_discovery::PATH,
+        form.destination(),
         "Choose a current delivery observation and enter valid connection settings.",
-        move |tx| crate::delivery_discovery::adoption::save_sqlite(tx, &form),
+        move |tx, principal| {
+            crate::delivery_discovery::adoption::save_sqlite(tx, &form, &principal.actor())
+        },
     )
     .await
 }
@@ -949,7 +1186,9 @@ async fn save_delivery_settings(
     purpose: &'static str,
     destination: &'static str,
     invalid: &'static str,
-    save: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), approval::Error> + Send + 'static,
+    save: impl FnOnce(&rusqlite::Transaction<'_>, &auth::Principal) -> Result<(), approval::Error>
+    + Send
+    + 'static,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
         let mut db = database::open(&workspace.database)?;
@@ -960,7 +1199,7 @@ async fn save_delivery_settings(
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if save(&tx).is_err() {
+        if save(&tx, &principal).is_err() {
             return Ok((StatusCode::UNPROCESSABLE_ENTITY, invalid).into_response());
         }
         tx.commit()?;
@@ -973,10 +1212,27 @@ async fn save_delivery_settings(
     }
 }
 
+async fn stage_linux_archive(
+    State(workspace): State<Workspace>,
+    Path(id): Path<String>,
+    axum::extract::Query(options): axum::extract::Query<
+        crate::console_changes::inventory::archive_upload::Options,
+    >,
+    request: Request,
+) -> Response {
+    crate::console_changes::inventory::archive_upload::stage(request, id, options, move |headers| {
+        let db = database::open(&workspace.database)?;
+        let principal = auth::principal(&db, headers)?;
+        Ok((crate::console_changes::Store::Sqlite(db), principal))
+    })
+    .await
+}
+
 async fn save_linux_hosts(
     State(workspace): State<Workspace>,
     headers: HeaderMap,
-    axum::Form(form): axum::Form<crate::linux_hosts::Form>,
+    uri: Uri,
+    axum::Form(mut form): axum::Form<crate::linux_hosts::Form>,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
         let mut db = database::open(&workspace.database)?;
@@ -986,16 +1242,71 @@ async fn save_linux_hosts(
         if principal.role != "admin" || !auth::valid_form_token(&headers, "settings-linux-hosts", &form._token) {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Err(error) = crate::linux_hosts::save_sqlite(&tx, &form, "discover") {
-            if error.downcast_ref::<rusqlite::Error>().is_some() {
-                return Err(error);
-            }
-            return Ok((StatusCode::UNPROCESSABLE_ENTITY,
-                "Check the SSH destination, port, managed credential reference, and scan interval. Collect Linux inventory before requesting Docker inventory.").into_response());
+        if crate::maintenance_schedules::action(&form.action) {
+            return Ok(crate::maintenance_schedules::dashboard(
+                crate::console_changes::Store::Sqlite(db), &form, &principal.actor(), &headers,
+            ));
         }
+        if crate::console_changes::inventory::dnf::action(&form.action) {
+            return Ok(crate::console_changes::inventory::dnf::dashboard(
+                crate::console_changes::Store::Sqlite(db), &form, &principal.actor(),
+            ));
+        }
+        if crate::linux_hosts::archives::dashboard_operation(&form.action) {
+            return Ok(crate::console_changes::inventory::archive_dashboard_action(
+                crate::console_changes::Store::Sqlite(db), &form, &principal.actor(), &headers,
+            ));
+        }
+        if matches!(form.action.as_str(), crate::linux_hosts::BATCH_PLAN | crate::linux_hosts::BATCH_CONTROL | crate::linux_hosts::BATCH_ROLLBACK) {
+            let batch = match crate::vm_packages::batch_action_sqlite(&mut db, &form, &principal.actor()) {
+                Ok(batch) => batch,
+                Err(error) => return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string())),
+            };
+            let destination = format!("/settings/linux-hosts?batch={batch}");
+            return Ok(if headers.get(axum::http::header::ACCEPT).and_then(|value| value.to_str().ok())
+                .is_some_and(|accept| accept.contains("application/json"))
+            {
+                axum::Json(json!({"redirect":destination})).into_response()
+            } else {
+                Redirect::to(&destination).into_response()
+            });
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        form.actor = Some(principal.actor());
+        form.prepare_group_request()?;
+        let group_error = crate::linux_hosts::group_selection_error(&form.action);
+        let group_json = group_error.is_some() && headers.get(axum::http::header::ACCEPT)
+            .and_then(|value| value.to_str().ok()).is_some_and(|accept| accept.contains("application/json"));
+        let saved = match crate::linux_hosts::save_sqlite(&tx, &form, "discover") {
+            Ok(id) => id,
+            Err(error) => {
+                if error.downcast_ref::<rusqlite::Error>().is_some() {
+                    return Err(error);
+                }
+                let message = if let Some(message) = crate::linux_hosts::placement_message(error.as_ref()) {
+                    message
+                } else if crate::linux_hosts::archives::action(&form.action) {
+                    crate::linux_hosts::archives::REVIEW_ERROR
+                } else if form.action == crate::linux_hosts::EDIT_GROUPS {
+                    crate::linux_hosts::EDIT_GROUPS_ERROR
+                } else if let Some(message) = group_error {
+                    if group_json {
+                        return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, message));
+                    }
+                    message
+                } else {
+                    "Check the SSH destination, port, managed credential reference, and scan interval. Collect Linux inventory before requesting Docker inventory."
+                };
+                return Ok((StatusCode::UNPROCESSABLE_ENTITY, message).into_response());
+            }
+        };
         tx.commit()?;
-        Ok(Redirect::to(crate::linux_hosts::PATH).into_response())
+        let destination = form.destination(uri.query().unwrap_or_default(), &saved);
+        Ok(if group_json {
+            axum::Json(json!({"redirect":destination})).into_response()
+        } else {
+            Redirect::to(&destination).into_response()
+        })
     }).await;
     match result {
         Ok(Ok(response)) => response,
@@ -1006,7 +1317,7 @@ async fn save_linux_hosts(
 async fn save_docker_hosts(
     State(workspace): State<Workspace>,
     headers: HeaderMap,
-    axum::Form(form): axum::Form<crate::docker_inventory::Form>,
+    axum::Form(mut form): axum::Form<crate::docker_inventory::Form>,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
         let mut db = database::open(&workspace.database)?;
@@ -1017,9 +1328,10 @@ async fn save_docker_hosts(
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        form.actor = Some(principal.actor());
         if crate::docker_inventory::save_sqlite(&tx, &form).is_err() {
             return Ok((StatusCode::UNPROCESSABLE_ENTITY,
-                "Check the Docker context, label, and source repository. Wait for any active discovery before editing.").into_response());
+                "Check the Docker context, label, source repository, and assigned worker. Wait for any active discovery before editing.").into_response());
         }
         tx.commit()?;
         Ok(Redirect::to(crate::docker_inventory::PATH).into_response())
@@ -1042,19 +1354,42 @@ async fn registry_cleanup(
         let Some(principal) = auth::principal(&tx, &headers)? else {
             return Ok(Redirect::to("/login").into_response());
         };
-        if principal.role != "admin" || !auth::valid_form_token(&headers, "settings-registry-cleanup", &form._token) {
+        if principal.role != "admin"
+            || !auth::valid_form_token(&headers, "settings-registry-cleanup", &form._token)
+        {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
         let destination = match action.as_str() {
             "propose" | "approve" | "cancel" => {
-                let Ok(id) = crate::registry_cleanup::sqlite::mutate(&tx, &action, &form, &principal.username) else {
-                    return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, "The cleanup request could not be updated. Check its current state, registry settings, and runtime observations."));
+                let id = match crate::registry_cleanup::sqlite::mutate(
+                    &tx,
+                    &action,
+                    &form,
+                    &principal.username,
+                ) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        return Ok(api_error(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            crate::registry_cleanup::request_error(&error),
+                        ));
+                    }
                 };
                 format!("/settings/registry-cleanup?request={id}#cleanup-request")
             }
             "configure" | "disconnect" => {
-                if crate::registry_cleanup::sqlite::configure(&tx, &form, action == "disconnect").is_err() {
-                    return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, "Enter a registry host, supported API, and managed cleanup credential."));
+                if crate::registry_cleanup::sqlite::configure(
+                    &tx,
+                    &form,
+                    action == "disconnect",
+                    &principal.actor(),
+                )
+                .is_err()
+                {
+                    return Ok(api_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Enter a registry host, supported API, and managed cleanup credential.",
+                    ));
                 }
                 "/settings/registry-cleanup#cleanup-credentials".to_owned()
             }
@@ -1062,26 +1397,45 @@ async fn registry_cleanup(
         };
         tx.commit()?;
         Ok(Redirect::to(&destination).into_response())
-    }).await.ok().and_then(Result::ok)
-        .unwrap_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "Could not update registry cleanup."))
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_else(|| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not update registry cleanup.",
+        )
+    })
 }
 
 async fn save_registry_image(
     State(workspace): State<Workspace>,
     headers: HeaderMap,
-    axum::Form(form): axum::Form<crate::registry_settings::Form>,
+    axum::Form(form): axum::Form<crate::registry_settings::SaveForm>,
 ) -> Response {
-    let result=tokio::task::spawn_blocking(move || -> Result<Response,approval::Error> {
-        let mut db=database::open(&workspace.database)?;
-        let Some(principal)=auth::principal(&db,&headers)? else{return Ok(Redirect::to("/login").into_response());};
-        if principal.role!="admin" || !auth::valid_form_token(&headers,"settings-registry-image",&form._token) {
+    let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
+        let mut db = database::open(&workspace.database)?;
+        let Some(principal) = auth::principal(&db, &headers)? else {
+            return Ok(Redirect::to("/login").into_response());
+        };
+        if principal.role != "admin"
+            || !auth::valid_form_token(&headers, "settings-registry-image", &form.image._token)
+        {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
-        Ok(match crate::registry_settings::save(&mut db,&form) {
-            Ok(())=>Redirect::to("/settings/registry-images").into_response(),
-            Err(_)=>(StatusCode::UNPROCESSABLE_ENTITY,"The image could not be saved or queued. Check its digest, platform, credential reference, and interval.").into_response()
-        })
-    }).await;
+        Ok(
+            match crate::registry_settings::save_as(&mut db, &form.image, &principal.actor()) {
+                Ok(id) => form.response(&id, &headers),
+                Err(error) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    crate::registry_settings::save_error(&error),
+                )
+                    .into_response(),
+            },
+        )
+    })
+    .await;
     match result {
         Ok(Ok(response)) => response,
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -1094,8 +1448,9 @@ async fn save_registry_credential(
     axum::Form(form): axum::Form<crate::registry_settings::CredentialForm>,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
-        let db = database::open(&workspace.database)?;
-        let Some(principal) = auth::principal(&db, &headers)? else {
+        let mut db = database::open(&workspace.database)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let Some(principal) = auth::principal(&tx, &headers)? else {
             return Ok(Redirect::to("/login").into_response());
         };
         if principal.role != "admin"
@@ -1104,9 +1459,12 @@ async fn save_registry_credential(
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
         Ok(
-            match crate::registry_settings::save_credential_sqlite(&db, &form) {
-                Ok(()) => Redirect::to("/settings/registry-images#registry-host-credentials")
-                    .into_response(),
+            match crate::registry_settings::save_credential_sqlite(&tx, &form, &principal.actor()) {
+                Ok(()) => {
+                    tx.commit()?;
+                    Redirect::to("/settings/registry-images#registry-host-credentials")
+                        .into_response()
+                }
                 Err(_) => (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "Enter a TLS registry host and a managed credential reference.",
@@ -1125,7 +1483,7 @@ async fn save_registry_credential(
 async fn save_cluster(
     State(workspace): State<Workspace>,
     headers: HeaderMap,
-    axum::Form(form): axum::Form<crate::cluster_settings::Form>,
+    axum::Form(form): axum::Form<crate::cluster_settings::SaveForm>,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
         let mut db = database::open(&workspace.database)?;
@@ -1133,18 +1491,20 @@ async fn save_cluster(
             return Ok(Redirect::to("/login").into_response());
         };
         if principal.role != "admin"
-            || !auth::valid_form_token(&headers, "settings-cluster-worker", &form._token)
+            || !auth::valid_form_token(&headers, "settings-cluster-worker", &form.connection._token)
         {
             return Ok(StatusCode::FORBIDDEN.into_response());
         }
-        Ok(match crate::cluster_settings::save(&mut db, &form) {
-            Ok(_) => Redirect::to("/app/clusters").into_response(),
-            Err(_) => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "The connection could not be saved. Check its context and namespace selection.",
-            )
-                .into_response(),
-        })
+        Ok(
+            match crate::cluster_settings::save_as(&mut db, &form.connection, &principal.username) {
+                Ok(id) => Redirect::to(&form.destination(&id)).into_response(),
+                Err(error) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    error.downcast_ref::<crate::cluster_settings::PlacementError>().map_or("The connection could not be saved. Check its context and namespace selection.", |error| error.0),
+                )
+                    .into_response(),
+            },
+        )
     })
     .await;
     match result {
@@ -1206,10 +1566,34 @@ async fn save_repository_link(
                 "Choose valid inventory asset IDs.",
             ));
         }
-        let Some(destination) = crate::repository_links::save(&tx, &form)? else {
+        let destination = if form.action == "remove" {
+            crate::repository_links::remove(&tx, &form, &principal.actor())
+        } else {
+            crate::repository_links::save(&tx, &form, &principal.actor())
+        };
+        let destination = match destination {
+            Err(error) if error.is::<crate::repository_links::ProvisioningScanChanged>() => {
+                return Ok(Redirect::to(
+                    &crate::repository_links::provisioning_review_destination(&form),
+                )
+                .into_response());
+            }
+            Err(error) if error.is::<crate::repository_links::InvalidProvisioningFile>() => {
+                return Ok(api_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &error.to_string(),
+                ));
+            }
+            other => other?,
+        };
+        let Some(destination) = destination else {
             return Ok(api_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "Choose an eligible asset and a registered source repository.",
+                if form.action == "remove" {
+                    "Only operator-created repository links can be removed here."
+                } else {
+                    "Choose an eligible asset and a registered source repository."
+                },
             ));
         };
         tx.commit()?;
@@ -1261,7 +1645,42 @@ async fn kubernetes_lookup(
                 "Administrator access and a current form token are required.",
             ));
         }
-        let selection = match form.selection(&action) {
+        if form.worker_pool.is_some() {
+            let record = match check::pool_repository_record(
+                &crate::database::read::Connection::Sqlite(&tx),
+                &form,
+                &action,
+                &principal.actor(),
+            ) {
+                Ok(record) => record,
+                Err(error) => {
+                    return Ok(api_error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        &error.to_string(),
+                    ));
+                }
+            };
+            let id = check::enqueue_sqlite_record(&tx, record)?;
+            tx.commit()?;
+            return Ok(check::pending_response(&id, &json!("queued")));
+        }
+        if let Some(id) = form.worker_installation.as_deref()
+            && (!matches!(action.as_str(), "repository" | "contexts" | "namespaces")
+                || !crate::queue::installations(&crate::database::read::Connection::Sqlite(&tx))?
+                    .iter()
+                    .any(|entry| entry["id"] == id))
+        {
+            return Ok(api_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Choose a recently recorded worker installation.",
+            ));
+        }
+        let selection = if action == "repository" && form.connection.is_some() {
+            form.saved_repository_selection(&crate::database::read::Connection::Sqlite(&tx))
+        } else {
+            form.selection(&action)
+        };
+        let selection = match selection {
             Ok(selection) => selection,
             Err(error) => {
                 return Ok(api_error(
@@ -1270,7 +1689,16 @@ async fn kubernetes_lookup(
                 ));
             }
         };
-        let id = check::enqueue_sqlite(&tx, &action, selection, &principal.actor())?;
+        let id = check::enqueue_sqlite(
+            &tx,
+            &action,
+            selection,
+            &principal.actor(),
+            (action == "repository")
+                .then_some(form.connection.as_deref())
+                .flatten(),
+            form.worker_installation.as_deref(),
+        )?;
         tx.commit()?;
         Ok(check::pending_response(&id, &json!("queued")))
     })
@@ -1322,6 +1750,8 @@ async fn connection_check_status(
 struct ClusterCheckForm {
     id: String,
     _token: String,
+    #[serde(default)]
+    return_to_setup: String,
 }
 
 async fn check_saved_cluster(
@@ -1344,7 +1774,12 @@ async fn check_saved_cluster(
             return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY, "Choose a saved Kubernetes connection with a valid context and namespace selection."));
         };
         tx.commit()?;
-        Ok(Redirect::to(&format!("/app/queue?check_id={id}#connection-checks/{id}")).into_response())
+        let destination = if form.return_to_setup == "1" && crate::onboarding::allowed_id(&form.id) {
+            crate::onboarding::connection_url(&form.id)
+        } else {
+            format!("/app/queue?check_id={id}#connection-checks/{id}")
+        };
+        Ok(Redirect::to(&destination).into_response())
     }).await.ok().and_then(Result::ok)
         .unwrap_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "Could not queue the cluster check."))
 }
@@ -1385,7 +1820,7 @@ async fn release_tracking(
             let Ok(form)=tracking_save_form(&id,fields) else {
                 return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,"Supply the tracker settings and their current settings version."));
             };
-            return Ok(match crate::release_settings::save_sqlite(&tx,&form) {
+            return Ok(match crate::release_settings::save_sqlite(&tx,&form,&principal.actor()) {
                 Ok(_) => { tx.commit()?; tracking_saved() },
                 Err(error) => tracking_save_error(error.as_ref()),
             });
@@ -1395,7 +1830,7 @@ async fn release_tracking(
             "pause"=>(0,"Release polling paused."),
             _=>return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,"Choose a supported polling action.")),
         };
-        if !crate::release_poll::set_schedule(&tx, &id, deadline)? {
+        if !crate::release_poll::set_schedule(&tx, &id, deadline, &principal.actor())? {
             return Ok(api_error(StatusCode::CONFLICT,"This tracker is unavailable, complete, or already being checked."));
         }
         tx.commit()?;
@@ -1503,15 +1938,40 @@ async fn pull_request_action(
         }
         let operation = field("operation");
         let outcome = match operation {
-            "publish" => {
-                crate::publication::publish(&mut db, &id, field("connection"), field("base"))
-                    .map(|_| ())
+            "publish" => crate::publication::publish(
+                &mut db,
+                &id,
+                field("connection"),
+                field("base"),
+                &principal.actor(),
+            )
+            .map(|_| ()),
+            "queue_merge" => crate::publication::scheduled::queue_sqlite(
+                &mut db,
+                &id,
+                field("connection"),
+                &principal.actor(),
+            ),
+            "resume_confirmation" => crate::publication::scheduled::resume_confirmation_sqlite(
+                &mut db,
+                &id,
+                field("connection"),
+                &principal.actor(),
+            ),
+            "stop_confirmation" => crate::publication::scheduled::stop_confirmation_sqlite(
+                &mut db,
+                &id,
+                &principal.actor(),
+            ),
+            "cancel_merge" => {
+                crate::publication::scheduled::cancel_sqlite(&mut db, &id, &principal.actor())
             }
             "merge" | "check_merge" => crate::publication::merge(
                 &mut db,
                 &id,
                 field("connection"),
                 operation == "check_merge",
+                &principal.actor(),
             ),
             _ => {
                 return Ok(api_error(
@@ -1566,10 +2026,15 @@ async fn docker_deployment(
     mut form: Multipart,
 ) -> Response {
     use crate::deployment::{self, Outcome, StageOutcome};
-    if !change_id(&id) || !matches!(operation.as_str(), "stage" | "observe" | "rollback") {
+    if !change_id(&id)
+        || !matches!(
+            operation.as_str(),
+            "stage" | "observe" | "rollback" | "cancel"
+        )
+    {
         return api_error(StatusCode::NOT_FOUND, "Deployment action not found.");
     }
-    let Ok((token, resource)) = docker_fields(&mut form).await else {
+    let Ok((token, resource, connection)) = docker_fields(&mut form).await else {
         return api_error(StatusCode::BAD_REQUEST, "Invalid form.");
     };
     let result = tokio::task::spawn_blocking(move || -> Result<Response, deployment::Error> {
@@ -1580,13 +2045,52 @@ async fn docker_deployment(
         if !matches!(principal.role.as_str(), "admin" | "operator") {
             return Ok(api_error(StatusCode::FORBIDDEN, "Operator access required."));
         }
-        if operation == "rollback" && principal.role != "admin" {
+        if matches!(operation.as_str(), "rollback" | "cancel") && principal.role != "admin" {
             return Ok(api_error(StatusCode::FORBIDDEN, "Administrator access required."));
         }
         if !auth::valid_form_token(&headers, &format!("docker-{operation}-{id}"), &token) {
             return Ok(api_error(StatusCode::FORBIDDEN, "Your remediation form expired. Reload the page and try again."));
         }
+        if operation == "cancel" {
+            let Ok(job) = resource.parse::<i64>() else {
+                return Ok(api_error(StatusCode::BAD_REQUEST, "Choose the queued Docker request to cancel."));
+            };
+            return Ok(if deployment::placed_observation::cancel_sqlite(&mut db, &id, job, &principal.actor())? {
+                Json(json!({"redirect":format!("/remediations/{id}#docker-deployment")})).into_response()
+            } else {
+                api_error(StatusCode::CONFLICT, "The Docker request is no longer waiting to be claimed. Refresh its status.")
+            });
+        }
+        if !auth::docker_access::allowed(
+            &crate::database::read::Connection::Sqlite(&db), &principal, &id, &connection,
+        )? {
+            return Ok(api_error(StatusCode::FORBIDDEN, "This account cannot deploy to that Docker host for this repository."));
+        }
         let redirect = || Json(json!({"redirect":format!("/remediations/{id}#docker-deployment")})).into_response();
+        if operation == "rollback" && !connection.is_empty() {
+            return Ok(match deployment::placed_rollback::enqueue_sqlite(
+                &mut db, &id, &connection, &principal.actor(),
+            )? {
+                Ok(_) => redirect(),
+                Err(reason) => api_error(StatusCode::UNPROCESSABLE_ENTITY, reason),
+            });
+        }
+        if operation == "stage" && !connection.is_empty() {
+            return Ok(match deployment::placed_staging::enqueue_sqlite(
+                &mut db, &id, &connection, resource.trim(), &auth::docker_access::Request::dashboard(&principal),
+            )? {
+                Ok(_) => redirect(),
+                Err(reason) => api_error(StatusCode::UNPROCESSABLE_ENTITY, reason),
+            });
+        }
+        if operation == "observe" && !connection.is_empty() {
+            return Ok(match deployment::placed_observation::enqueue_sqlite(
+                &mut db, &id, &connection, resource.trim(), &auth::docker_access::Request::dashboard(&principal),
+            )? {
+                Ok(_) => redirect(),
+                Err(reason) => api_error(StatusCode::UNPROCESSABLE_ENTITY, reason),
+            });
+        }
         Ok(if operation == "stage" {
             match deployment::stage(&mut db, &id, resource.trim())? {
                 StageOutcome::Missing => api_error(StatusCode::NOT_FOUND, "Remediation not found."),
@@ -1595,7 +2099,7 @@ async fn docker_deployment(
             }
         } else if operation == "rollback" {
             use deployment::rollout::ResultState;
-            match deployment::rollout::rollback(&mut db, &id)? {
+            match deployment::rollout::rollback_as(&mut db, &id, &principal.actor())? {
                 ResultState::Missing => api_error(StatusCode::NOT_FOUND, "Remediation not found."),
                 ResultState::Held { reason } => api_error(StatusCode::UNPROCESSABLE_ENTITY, reason),
                 ResultState::RolledBack => redirect(),
@@ -1622,16 +2126,17 @@ async fn docker_deployment(
 
 pub(crate) async fn docker_fields(
     form: &mut Multipart,
-) -> Result<(String, String), axum::extract::multipart::MultipartError> {
-    let (mut token, mut resource) = (String::new(), String::new());
+) -> Result<(String, String, String), axum::extract::multipart::MultipartError> {
+    let (mut token, mut resource, mut connection) = (String::new(), String::new(), String::new());
     while let Some(field) = form.next_field().await? {
         match field.name() {
             Some("_token") => token = field.text().await?,
             Some("resource") => resource = field.text().await?,
+            Some("docker_connection") => connection = field.text().await?,
             _ => {}
         }
     }
-    Ok((token, resource))
+    Ok((token, resource, connection))
 }
 
 async fn verify_iac(
@@ -1653,7 +2158,7 @@ async fn verify_iac(
         if !auth::valid_form_token(&headers,&format!("verify-iac-{id}"),&token) {
             return Ok((StatusCode::FORBIDDEN,Json(json!({"error":"Your remediation form expired. Try again.","code":"csrf_expired"}))).into_response());
         }
-        Ok(rollout_response(&id, crate::kubernetes::verify_iac(&mut db,&id,&connection)?))
+        Ok(rollout_response(&id, crate::kubernetes::verify_iac_as(&mut db,&id,&connection,&principal.username)?))
     }).await;
     match result {
         Ok(Ok(response)) => response,
@@ -1661,6 +2166,91 @@ async fn verify_iac(
             StatusCode::INTERNAL_SERVER_ERROR,
             "The runtime check is unavailable.",
         ),
+    }
+}
+
+pub(crate) async fn staged_target_fields(
+    mut form: Multipart,
+) -> Option<crate::kubernetes::StagedTargetForm> {
+    let mut fields = serde_json::Map::new();
+    while let Some(field) = form.next_field().await.ok()? {
+        let name = field.name()?.to_owned();
+        if fields
+            .insert(name, json!(field.text().await.ok()?))
+            .is_some()
+        {
+            return None;
+        }
+    }
+    serde_json::from_value(Value::Object(fields)).ok()
+}
+
+async fn authorize_staged_kubernetes(
+    State(workspace): State<Workspace>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    form: Multipart,
+) -> Response {
+    if !change_id(&id) {
+        return api_error(StatusCode::NOT_FOUND, "Remediation not found.");
+    }
+    let Some(form) = staged_target_fields(form).await else {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid Kubernetes target.");
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
+        let mut db = database::open(&workspace.database)?;
+        let Some(principal) = auth::principal(&db, &headers)? else {
+            return Ok(api_error(StatusCode::UNAUTHORIZED, "Sign in required."));
+        };
+        if !matches!(principal.role.as_str(), "admin" | "operator")
+            || !auth::valid_form_token(
+                &headers,
+                &format!("authorize-kubernetes-{id}"),
+                &form._token,
+            )
+        {
+            return Ok(api_error(
+                StatusCode::FORBIDDEN,
+                "Operator access and a current form token are required.",
+            ));
+        }
+        let actor = principal.actor();
+        let outcome = if form.verifies() {
+            crate::kubernetes::verify_staged_as(
+                &mut db,
+                &id,
+                &form.connection,
+                form.scope(),
+                &actor,
+            )
+        } else {
+            crate::kubernetes::authorize_staged(&mut db, &id, &form, &actor)
+        };
+        Ok(rollout_response(&id, outcome?))
+    })
+    .await;
+    match result {
+        Ok(Ok(response)) => response,
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The Kubernetes rollout action is unavailable.",
+        ),
+    }
+}
+
+pub(crate) fn attach_staged_target_action(
+    data: &mut Value,
+    csrf: &mut Value,
+    headers: &HeaderMap,
+    id: &str,
+) {
+    if data["rollout"]["staged_review"].is_object() {
+        data["actions"]["authorize_kubernetes"] =
+            json!(format!("/remediations/{id}/authorize-kubernetes"));
+        csrf["authorize_kubernetes"] = json!(auth::form_token(
+            headers,
+            &format!("authorize-kubernetes-{id}")
+        ));
     }
 }
 
@@ -1683,7 +2273,7 @@ pub(crate) fn rollout_response(id: &str, outcome: crate::kubernetes::Outcome) ->
     match outcome {
         Missing => api_error(StatusCode::NOT_FOUND, "Remediation not found."),
         Held { reason } => api_error(StatusCode::UNPROCESSABLE_ENTITY, reason),
-        Verified | Unmatched | Unavailable { .. } => {
+        Queued { .. } | Verified | Unmatched | Unavailable { .. } => {
             Json(json!({"redirect":format!("/remediations/{id}#runtime-verification")}))
                 .into_response()
         }
@@ -1843,10 +2433,7 @@ async fn queue_verification(
                   OR (strategy='docker-base' AND json_extract(data,'$.native_docker_base')=1))
              AND json_type(data,'$.patch')='text' AND json_type(data,'$.patch_sha256')='text'",[&id],|row|row.get(0)).optional()?;
         let Some(digest)=digest else {return Ok(api_error(StatusCode::UNPROCESSABLE_ENTITY,"The candidate is unavailable for native independent verification."));};
-        let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM rust_jobs WHERE kind='verify-dependency'
-            AND finished_at IS NULL AND json_extract(payload,'$.id')=?1 AND json_extract(payload,'$.patch_sha256')=?2)",
-            rusqlite::params![id,digest],|row|row.get(0))?;
-        if !active {queue::enqueue(&tx,"jobs","verify-dependency",&json!({"id":id,"patch_sha256":digest}),crate::worker::now())?;}
+        crate::independent::enqueue_sqlite(&tx, &id, &digest, &principal.actor())?;
         tx.commit()?;
         Ok(Json(json!({"redirect":format!("/remediations/{id}#approval")})).into_response())
     }).await;
@@ -1854,6 +2441,48 @@ async fn queue_verification(
         api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Verification unavailable.",
+        )
+    })
+}
+
+async fn assign_remediation(
+    State(workspace): State<Workspace>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    form: Multipart,
+) -> Response {
+    if !change_id(&id) {
+        return api_error(StatusCode::NOT_FOUND, "Remediation not found.");
+    }
+    let Ok((owner, token)) = crate::assignment::form(form).await else {
+        return api_error(StatusCode::BAD_REQUEST, "Invalid assignment form.");
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
+        let mut db = database::open(&workspace.database)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let actor = match crate::assignment::authorize(
+            &headers,
+            auth::principal(&tx, &headers)?,
+            &id,
+            &token,
+        ) {
+            Ok(actor) => actor,
+            Err(status) => {
+                return Ok(api_error(
+                    status,
+                    "Administrator access and a current form token are required.",
+                ));
+            }
+        };
+        let response = crate::assignment::sqlite(&tx, &id, &owner, &actor)?;
+        tx.commit()?;
+        Ok(response)
+    })
+    .await;
+    result.ok().and_then(Result::ok).unwrap_or_else(|| {
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The assignment could not be saved.",
         )
     })
 }
@@ -1867,7 +2496,7 @@ async fn approve(
     if !change_id(&id) {
         return api_error(StatusCode::NOT_FOUND, "Remediation not found.");
     }
-    let Ok(token) = multipart_token(&mut form).await else {
+    let Ok((token, reviewed_policy)) = approval_form(&mut form).await else {
         return api_error(StatusCode::BAD_REQUEST, "Invalid form.");
     };
     let result = tokio::task::spawn_blocking(move || -> Result<Response, approval::Error> {
@@ -1887,7 +2516,7 @@ async fn approve(
         }
         Ok(approval_response(
             &id,
-            approval::approve(tx, &id, &principal.actor())?,
+            approval::approve_reviewed(tx, &id, &principal.actor(), reviewed_policy.as_deref())?,
         ))
     })
     .await;
@@ -1895,6 +2524,21 @@ async fn approve(
         .ok()
         .and_then(Result::ok)
         .unwrap_or_else(|| api_error(StatusCode::INTERNAL_SERVER_ERROR, "Approval unavailable."))
+}
+
+pub(crate) async fn approval_form(
+    form: &mut Multipart,
+) -> Result<(String, Option<String>), axum::extract::multipart::MultipartError> {
+    let mut token = String::new();
+    let mut reviewed_policy = None;
+    while let Some(field) = form.next_field().await? {
+        match field.name() {
+            Some("_token") => token = field.text().await?,
+            Some("reviewed_policy") => reviewed_policy = Some(field.text().await?),
+            _ => {}
+        }
+    }
+    Ok((token, reviewed_policy))
 }
 
 fn expired_remediation_form() -> Response {
@@ -2223,35 +2867,32 @@ fn application_response(
         }
         let query =
             serde_urlencoded::from_str::<HashMap<String, String>>(uri.query().unwrap_or_default())?;
+        if uri.path() == read_api::FLEET_EXPOSURE_CSV {
+            return read_api::fleet_exposure_csv(&database::read::Connection::Sqlite(&db), &query);
+        }
         if let Some(id) = uri
             .path()
             .strip_prefix("/api/remediations/")
             .filter(|id| change_id(id))
         {
-            return Ok(
-                match remediation(&db, id, &query, &principal.role, headers)? {
-                    Some((data, csrf)) => {
-                        let known = query.get("known").map(String::as_str);
-                        if known.is_some() && known == data["progress"]["version"].as_str() {
-                            Json(json!({"unchanged":true})).into_response()
-                        } else {
-                            Json(json!({"data":data,"csrf":csrf})).into_response()
-                        }
-                    }
-                    None => api_error(StatusCode::NOT_FOUND, "Remediation not found."),
-                },
-            );
+            return Ok(match remediation(&db, id, &query, &principal, headers)? {
+                Some((data, csrf)) => remediation_progress_response(data, csrf, &query),
+                None => api_error(StatusCode::NOT_FOUND, "Remediation not found."),
+            });
         }
         if uri.path() == "/api/queue" {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs() as i64;
-            let data = queue::dashboard::snapshot(
+            let mut data = queue::dashboard::snapshot(
                 &db,
                 &query.into_iter().collect(),
                 now,
                 admin.then_some(principal.username.as_str()),
             )?;
+            if admin {
+                data["csrf"] = json!({"scan-retry":auth::form_token(headers,"settings-scan-retry"), "run":auth::form_token(headers,"settings-run")});
+            }
             return Ok(Json(data).into_response());
         }
         return Ok(match read_api::handle(&db, uri.path(), &query, admin)? {
@@ -2360,15 +3001,19 @@ fn application_response(
             }
             if finding["preparation"].is_null()
                 && matches!(principal.role.as_str(), "admin" | "operator")
-                && let Some(target) = crate::iac_preparation::plan(&db, id)?
             {
-                let replacements = crate::iac_preparation::replacements(&db, &target)?;
-                let purpose = format!("prepare-{id}");
-                finding["preparation"] = json!({"strategy":"iac-image","action":format!("/findings/{id}/prepare"),
-                    "token_scope":purpose,"token_url":format!("/api/findings/{id}/prepare-token"),
-                    "source":target,"repository":{"name":target.repository_name,"url":format!("/assets/{}",target.repository_id)},
-                    "recorded_replacements":replacements});
-                csrf = json!({"prepare":auth::form_token(headers,&purpose)});
+                let assessment = crate::iac_preparation::assess_target(&db, id)?;
+                if let Some(target) = assessment.target {
+                    let replacements = crate::iac_preparation::replacements(&db, &target)?;
+                    let purpose = format!("prepare-{id}");
+                    finding["preparation"] = json!({"strategy":"iac-image","action":format!("/findings/{id}/prepare"),
+                        "token_scope":purpose,"token_url":format!("/api/findings/{id}/prepare-token"),
+                        "source":target,"repository":{"name":target.repository_name,"url":format!("/assets/{}",target.repository_id)},
+                        "recorded_replacements":replacements});
+                    csrf = json!({"prepare":auth::form_token(headers,&purpose)});
+                } else if let Some(blocker) = assessment.blocker() {
+                    finding["preparation"] = blocker;
+                }
             }
             if admin {
                 use rusqlite::OptionalExtension;
@@ -2458,6 +3103,7 @@ fn application_response(
             };
             if admin {
                 let read = crate::database::read::Connection::Sqlite(&db);
+                auth::asset_scan_audit_link(&mut asset, &read, id, &query)?;
                 if let Some(panel) = crate::vm_packages::panel(&read, id, &query)? {
                     asset["package_updates"] = panel;
                     csrf["vm-package"] =
@@ -2481,8 +3127,7 @@ fn application_response(
         path if path.strip_prefix("/remediations/").is_some_and(change_id) => {
             let id = path.trim_start_matches("/remediations/");
             let query = serde_urlencoded::from_str(uri.query().unwrap_or_default())?;
-            let Some((payload, tokens)) = remediation(&db, id, &query, &principal.role, headers)?
-            else {
+            let Some((payload, tokens)) = remediation(&db, id, &query, &principal, headers)? else {
                 return Ok(page(
                     workspace,
                     StatusCode::NOT_FOUND,
@@ -2507,6 +3152,46 @@ fn application_response(
             )?;
             "settings-getting-started"
         }
+        crate::operational_audit::PATH if principal.can_read_audit() => {
+            let query = serde_urlencoded::from_str::<HashMap<String, String>>(
+                uri.query().unwrap_or_default(),
+            )?;
+            data = crate::operational_audit::for_principal(
+                &crate::database::read::Connection::Sqlite(&db),
+                &query,
+                admin,
+                principal.audit_repository_scope(),
+            )?;
+            if query.get("format").is_some_and(|format| format == "csv") {
+                return Ok(crate::operational_audit::csv(&data));
+            }
+            if admin {
+                csrf["plan-revoke"] = json!(auth::form_token(
+                    headers,
+                    auth::plan_review::REVOCATION_PURPOSE
+                ));
+            }
+            if admin {
+                "settings-audit"
+            } else {
+                "audit-review"
+            }
+        }
+        crate::worker_pools::PATH if admin => {
+            data = crate::worker_pools::settings(&crate::database::read::Connection::Sqlite(&db))?;
+            let query = serde_urlencoded::from_str::<HashMap<String, String>>(
+                uri.query().unwrap_or_default(),
+            )?;
+            data["result"] = json!(query.get("result"));
+            csrf["worker_pools"] = json!(auth::form_token(headers, crate::worker_pools::PURPOSE));
+            "settings-worker-pools"
+        }
+        crate::monitoring::PATH if admin => {
+            data = crate::monitoring::settings(&crate::database::read::Connection::Sqlite(&db))?;
+            data["invalid"] = json!(uri.query() == Some("result=invalid"));
+            csrf["monitoring"] = json!(auth::form_token(headers, crate::monitoring::PURPOSE));
+            "settings-monitoring"
+        }
         "/settings/connections" if admin => {
             let query = serde_urlencoded::from_str::<HashMap<String, String>>(
                 uri.query().unwrap_or_default(),
@@ -2524,7 +3209,18 @@ fn application_response(
                 value("relationship"),
             )?;
             data["repository_picker"] = json!("/api/settings/inventory-picker");
+            data["repository_link_changes"] = json!(crate::repository_links::recent_changes(
+                &crate::database::read::Connection::Sqlite(&db),
+            )?);
+            data["kubernetes_contexts"] = json!(crate::cluster_settings::saved_contexts(
+                &crate::database::read::Connection::Sqlite(&db),
+            )?);
             data["connection_filters"] = json!({});
+            data["check_workers"] = json!(crate::queue::installations(
+                &crate::database::read::Connection::Sqlite(&db)
+            )?);
+            data["worker_pools"] =
+                crate::worker_pools::options(&crate::database::read::Connection::Sqlite(&db))?;
             csrf = json!({"connections":connections::token(headers),"link":auth::form_token(headers,"settings-link")});
             csrf["manager-test"] = json!(auth::form_token(headers, reference_check::PURPOSE));
             "settings-local-repositories"
@@ -2544,12 +3240,8 @@ fn application_response(
                 uri.query().unwrap_or_default(),
             )?;
             data = crate::release_settings::data(&db, query.get("edit").map(String::as_str))?;
-            data["jenkins"] = json!(crate::jenkins_settings::dashboard(
-                &crate::database::read::Connection::Sqlite(&db)
-            )?);
-            crate::jenkins_settings::editor(&mut data, query.get("jenkins").map(String::as_str));
             csrf = json!({"release":auth::form_token(headers,"settings-release-polling"),
-                "jenkins":auth::form_token(headers,"settings-release-jenkins")});
+                "manager-test":auth::form_token(headers,reference_check::PURPOSE)});
             "release-polling"
         }
         "/settings/scanning" if admin => {
@@ -2564,6 +3256,12 @@ fn application_response(
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(1),
             )?;
+            data["dispatched"] = json!(
+                query
+                    .get("dispatched")
+                    .and_then(|value| value.parse::<u8>().ok())
+                    .filter(|count| *count <= 20)
+            );
             csrf = json!({"schedule":auth::form_token(headers,"settings-asset-schedule")});
             "asset-schedules"
         }
@@ -2575,29 +3273,35 @@ fn application_response(
             crate::jenkins_settings::editor(&mut data, query.get("jenkins").map(String::as_str));
             csrf["adoption"] = json!(auth::form_token(headers, "settings-delivery-adoption"));
             csrf["cloud"] = json!(auth::form_token(headers, "settings-cloud-discovery"));
+            csrf["manager-test"] = json!(auth::form_token(headers, reference_check::PURPOSE));
             "native-delivery-discovery"
         }
         crate::linux_hosts::PATH if admin => {
             let query = serde_urlencoded::from_str::<HashMap<String, String>>(
                 uri.query().unwrap_or_default(),
             )?;
-            data = crate::linux_hosts::settings(
-                &crate::database::read::Connection::Sqlite(&db),
-                query.get("edit").map(String::as_str),
-            )?;
-            let count = |key| {
-                query
-                    .get(key)
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .filter(|value| *value <= 1000)
-            };
-            if let (Some(added), Some(existing), Some(skipped)) =
-                (count("added"), count("existing"), count("skipped"))
+            if query
+                .get("format")
+                .is_some_and(|format| format == "ansible")
             {
-                data["import"] = json!({"added":added,"existing":existing,"skipped":skipped});
+                return crate::ansible_inventory::export(
+                    &crate::database::read::Connection::Sqlite(&db),
+                    query
+                        .get("host_group")
+                        .map(String::as_str)
+                        .filter(|group| !group.is_empty()),
+                );
             }
+            data = crate::linux_hosts::settings_view(
+                &crate::database::read::Connection::Sqlite(&db),
+                &query,
+            )?;
             csrf["ansible_inventory"] =
                 json!(auth::form_token(headers, "settings-ansible-inventory"));
+            csrf["offline_inventory"] = json!(auth::form_token(
+                headers,
+                crate::linux_hosts::offline::PURPOSE
+            ));
             csrf["host"] = json!(auth::form_token(headers, "settings-linux-hosts"));
             csrf["manager-test"] = json!(auth::form_token(headers, reference_check::PURPOSE));
             "linux-hosts"
@@ -2663,6 +3367,10 @@ fn application_response(
                 data.extend(snapshot.clone());
             }
             data["rollout_change"] = json!(query.get("rollout_change").filter(|id| change_id(id)));
+            data["maintenance_schedules"] = json!(crate::maintenance_schedules::list(
+                &crate::database::read::Connection::Sqlite(&db),
+                false
+            )?);
             csrf = json!({"policy":settings::policy_token(headers),"rollout":auth::form_token(headers,"settings-rollout"),
                 "rollout-cancel":auth::form_token(headers,"settings-rollout-cancel")});
             "settings-policy"
@@ -2671,8 +3379,11 @@ fn application_response(
         "/app/users"
         | "/settings"
         | "/settings/policy"
+        | crate::monitoring::PATH
+        | crate::worker_pools::PATH
         | "/settings/connections"
         | "/settings/getting-started"
+        | crate::operational_audit::PATH
         | "/settings/access"
         | "/settings/secrets"
         | "/app/clusters"
@@ -2705,7 +3416,7 @@ fn application_response(
         csrf["native-vault-store"] =
             json!(auth::form_token(headers, crate::secrets::STORE_PURPOSE));
     }
-    let links = [
+    let mut links = [
         ("/", "Overview", "◫", "overview"),
         ("/findings", "Vulnerabilities", "◇", "findings"),
         ("/binaries", "Standalone executables", "▣", "binaries"),
@@ -2716,10 +3427,16 @@ fn application_response(
     ]
     .map(
         |(url, label, icon, key)| json!({"url":url,"label":label,"icon":icon,"active":view == key || (view == "asset" && key == "assets") || (view == "change" && key == "remediations") || (view == "finding" && key == "findings")}),
-    );
+    ).to_vec();
+    if !admin && principal.can_read_audit() {
+        links.push(json!({"url":crate::operational_audit::PATH,"label":"Audit history","active":view == "audit-review"}));
+    }
     let settings = if admin {
         vec![
             json!({"key":"getting-started","url":"/settings/getting-started","label":"Getting started","active":view == "settings-getting-started"}),
+            json!({"key":"audit","url":crate::operational_audit::PATH,"label":"Audit history","active":view == "settings-audit"}),
+            json!({"key":"monitoring","url":crate::monitoring::PATH,"label":"Monitoring","active":view == "settings-monitoring"}),
+            json!({"key":"worker-pools","url":crate::worker_pools::PATH,"label":"Worker pools","active":view == "settings-worker-pools"}),
             json!({"key":"connections","url":"/settings/connections","label":"Connections","active":view == "settings-local-repositories"}),
             json!({"key":"policy","url":"/settings/policy","label":"Policy and rollout","active":view == "settings-policy"}),
             json!({"key":"integrations","url":"/settings/release-polling","label":"Release polling","active":view == "release-polling"}),
@@ -2754,13 +3471,18 @@ fn remediation(
     db: &rusqlite::Connection,
     id: &str,
     query: &read_api::Query,
-    role: &str,
+    principal: &auth::Principal,
     headers: &HeaderMap,
 ) -> Result<Option<(Value, Value)>, approval::Error> {
+    let role = principal.role.as_str();
     let Some(mut data) = read_api::remediation(db, id, query, role)? else {
         return Ok(None);
     };
     let mut csrf = json!({});
+    if role == "admin" {
+        data["actions"]["assignment"] = json!(format!("/remediations/{id}/assignment"));
+        csrf["assignment"] = json!(auth::form_token(headers, &format!("assignment-{id}")));
+    }
     if matches!(role, "admin" | "operator") && data["change"]["native_executable"] == true {
         if matches!(
             data["change"]["status"].as_str(),
@@ -2783,13 +3505,16 @@ fn remediation(
         matches!(role, "admin" | "operator"),
         role == "admin",
     )? {
-        if ["publish_repositories", "merge_repositories"]
-            .iter()
-            .any(|key| {
-                publication[*key]
-                    .as_array()
-                    .is_some_and(|rows| !rows.is_empty())
-            })
+        let can_stop_confirmation = matches!(role, "admin" | "operator")
+            && publication["scheduled_merge"]["status"] == "confirming";
+        if can_stop_confirmation
+            || ["publish_repositories", "merge_repositories"]
+                .iter()
+                .any(|key| {
+                    publication[*key]
+                        .as_array()
+                        .is_some_and(|rows| !rows.is_empty())
+                })
         {
             data["actions"]["pull_request"] = json!(format!("/remediations/{id}/pull-request"));
             csrf["pull_request"] = json!(auth::form_token(headers, &format!("pull-request-{id}")));
@@ -2816,7 +3541,12 @@ fn remediation(
         };
         let operation = match status {
             "approved" if matches!(role, "admin" | "operator") => Some("stage"),
-            "monitoring" if matches!(role, "admin" | "operator") => Some("observe"),
+            "monitoring"
+                if matches!(role, "admin" | "operator")
+                    && data["rollout"]["staged_authorized"] != true =>
+            {
+                Some("observe")
+            }
             "deployed" | "rolling_back" if role == "admin" && rollback.is_some() => {
                 Some("rollback")
             }
@@ -2826,6 +3556,51 @@ fn remediation(
             data["docker_deployment"] = json!({
                 "operation":operation,"action":format!("/remediations/{id}/docker-deployment/{operation}"),
             });
+            {
+                let kind = if operation == "rollback" {
+                    crate::deployment::placed_rollback::KIND
+                } else if operation == "stage" {
+                    crate::deployment::placed_staging::KIND
+                } else {
+                    crate::deployment::placed_observation::KIND
+                };
+                data["docker_deployment"]["placement"] =
+                    crate::deployment::placed_observation::dashboard(
+                        &crate::database::read::Connection::Sqlite(db),
+                        id,
+                        kind,
+                    )?;
+
+                if !auth::docker_access::filter_placement(
+                    &crate::database::read::Connection::Sqlite(db),
+                    principal,
+                    id,
+                    &mut data["docker_deployment"]["placement"],
+                )? {
+                    data["docker_deployment"] = Value::Null;
+                }
+                let placement_status = &data["docker_deployment"]["placement"]["status"];
+                if placement_status["pending"] == true
+                    || (placement_status["job"].is_number() && placement_status["error"].is_null())
+                {
+                    data["progress"]["active"] = json!(true);
+                }
+            }
+            if role == "admin"
+                && let Some(url) = crate::deployment::placed_observation::cancellation_audit_url(
+                    &data["docker_deployment"]["placement"]["status"],
+                )
+            {
+                data["docker_deployment"]["cancellation_audit"] = json!(url);
+            }
+            if role == "admin"
+                && data["docker_deployment"]["placement"]["status"]["cancelable"] == true
+            {
+                data["docker_deployment"]["cancel_action"] =
+                    json!(format!("/remediations/{id}/docker-deployment/cancel"));
+                csrf["docker_cancel"] =
+                    json!(auth::form_token(headers, &format!("docker-cancel-{id}")));
+            }
             csrf["docker_deployment"] = json!(auth::form_token(
                 headers,
                 &format!("docker-{operation}-{id}")
@@ -2840,21 +3615,37 @@ fn remediation(
         if data["approval"]["hold"].is_null() {
             data["actions"]["approve"] = json!(format!("/remediations/{id}/approve"));
             csrf["approve"] = json!(auth::form_token(headers, &format!("approve-{id}")));
-        } else if matches!(
+        }
+        if matches!(
             data["change"]["strategy"].as_str(),
             Some("composer" | "npm" | "iac-image" | "standalone-binary" | "docker-base")
         ) && data["patch"].is_string()
         {
             use rusqlite::OptionalExtension;
-            let latest:Option<(Option<i64>,Option<i64>,Option<String>)>=db.query_row(
-                "SELECT claimed_at,finished_at,failure FROM rust_jobs WHERE kind='verify-dependency'
+            let latest = db
+                .query_row(
+                    "SELECT j.id, j.claimed_at,j.finished_at,j.failure,
+                    EXISTS(SELECT 1 FROM audit a WHERE a.change_id=?1 AND a.kind IN
+                        ('independent_queued','independent','independent_unavailable')
+                      AND json_extract(a.data,'$.job')=j.id)
+                    FROM rust_jobs j WHERE j.kind='verify-dependency'
                     AND json_extract(payload,'$.id')=?1 AND json_extract(payload,'$.patch_sha256')=(
                     SELECT json_extract(data,'$.patch_sha256') FROM changes WHERE id=?1)
-                    ORDER BY id DESC LIMIT 1",[id],
-                |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
-            ).optional()?;
-            let active = matches!(latest, Some((_, None, _)));
-            if let Some((claimed, finished, failure)) = latest {
+                    ORDER BY id DESC LIMIT 1",
+                    [id],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, bool>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let active = matches!(latest, Some((_, _, None, _, _)));
+            if let Some((job, claimed, finished, failure, audited)) = latest {
                 let state = if finished.is_none() {
                     if claimed.is_some() {
                         "running"
@@ -2866,14 +3657,11 @@ fn remediation(
                 } else {
                     "passed"
                 };
-                data["approval"]["verification"] = json!({"state":state,"note":failure});
+                data["approval"]["verification"] = json!({"state":state,"note":failure,"audit_url":audited.then(|| crate::independent::audit_job_url(job))});
                 data["progress"]["active"] =
                     json!(active || data["progress"]["active"].as_bool().unwrap_or_default());
-                use sha2::{Digest, Sha256};
-                data["progress"]["version"] =
-                    json!(format!("{:x}", Sha256::digest(data.to_string())));
             }
-            if !active {
+            if !active && !data["approval"]["hold"].is_null() {
                 data["actions"]["independent_verification"] =
                     json!(format!("/remediations/{id}/independent-verification"));
                 csrf["independent_verification"] = json!(auth::form_token(
@@ -2883,7 +3671,11 @@ fn remediation(
             }
         }
     }
-    if data["rollout"].is_object() && !data["rollout"]["verified"].as_bool().unwrap_or_default() {
+    attach_staged_target_action(&mut data, &mut csrf, headers, id);
+    if data["change"]["strategy"] == "iac-image"
+        && data["rollout"].is_object()
+        && !data["rollout"]["verified"].as_bool().unwrap_or_default()
+    {
         let clusters = crate::kubernetes::connections_for_iac(db, id)?;
         data["rollout"]["clusters"] = json!(clusters);
         data["rollout"]["native_connections"] = json!(true);
@@ -2909,6 +3701,14 @@ fn remediation(
         data["actions"]["release_tracking"] = json!(format!("/remediations/{id}/tracking"));
         data["urls"]["release_tracking_token"] =
             json!(format!("/api/remediations/{id}/tracking-token"));
+        if role == "admin" {
+            data["vault_destinations"] = json!(crate::secrets::write_destinations(
+                &crate::database::read::Connection::Sqlite(db),
+            )?);
+            csrf["native-vault-store"] =
+                json!(auth::form_token(headers, crate::secrets::STORE_PURPOSE));
+            csrf["manager-test"] = json!(auth::form_token(headers, reference_check::PURPOSE));
+        }
         csrf["release_tracking"] =
             json!(auth::form_token(headers, &format!("release-tracking-{id}")));
         data["release"]["can_pause"] = json!(role == "admin");
@@ -2923,7 +3723,41 @@ fn remediation(
             &format!("retry-preparation-{id}")
         ));
     }
+    stamp_remediation_progress(&mut data);
     Ok(Some((data, csrf)))
+}
+
+pub(crate) fn stamp_remediation_progress(data: &mut Value) {
+    use sha2::{Digest, Sha256};
+    let scheduled = &data["pull_request"]["scheduled_merge"];
+    if data["progress"]["active"] != true
+        && scheduled["status"] == "queued"
+        && let Some(starts_at) = scheduled["window"]["starts_at"].as_i64()
+    {
+        data["progress"]["next_due_at"] = json!(starts_at);
+    }
+    if matches!(
+        data["pull_request"]["scheduled_merge"]["status"].as_str(),
+        Some("queued" | "running" | "confirming")
+    ) {
+        data["progress"]["active"] = json!(true);
+    }
+    let version = format!("{:x}", Sha256::digest(data.to_string()));
+    data["progress"]["version"] = json!(version);
+}
+
+pub(crate) fn remediation_progress_response(
+    data: Value,
+    csrf: Value,
+    query: &read_api::Query,
+) -> Response {
+    let known = query.get("known").map(String::as_str);
+    let response = if known.is_some() && known == data["progress"]["version"].as_str() {
+        json!({"unchanged":true})
+    } else {
+        json!({"data":data,"csrf":csrf})
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
 }
 
 pub(crate) fn api_error(status: StatusCode, message: &str) -> Response {

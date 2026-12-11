@@ -81,8 +81,11 @@ pub(crate) const TRACKER_STATUS: &str = concat!(
 );
 
 pub(crate) fn get(db: &Connection<'_>, id: &str) -> Result<Option<Value>> {
-    let candidate = db.one(&format!("SELECT r.data, {TRACKER_STATUS}, r.next_at, r.lease_until, unixepoch(),
-        CASE WHEN r.next_at>0 THEN to_char(to_timestamp(r.next_at) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00' END,
+    use crate::release_poll::postgres::{NATIVE, POLLABLE};
+    let active = format!("({POLLABLE} AND {NATIVE})");
+    let candidate = db.one(&format!("SELECT r.data, {TRACKER_STATUS},
+        CASE WHEN {active} THEN r.next_at ELSE 0 END, CASE WHEN {active} THEN r.lease_until ELSE 0 END, unixepoch(),
+        CASE WHEN {active} AND r.next_at>0 THEN to_char(to_timestamp(r.next_at) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00' END,
         CAST(c.data AS jsonb)->>'source_url',
         (SELECT CAST(a.data AS jsonb)->>'url' FROM audit a WHERE a.change_id=c.id AND a.kind='export' ORDER BY a.id DESC LIMIT 1)
         FROM release_tracking r JOIN changes c ON c.id=r.id WHERE r.id=?1"),&[&id],|row|Ok((

@@ -4,16 +4,20 @@ const REMEDIATIONS: &str = "
     SELECT c.id,coalesce(c.data::jsonb->>'title',c.data::jsonb#>>'{finding,advisory}',left(c.id,8)) AS title,
            c.strategy,'prepare' AS work,c.status AS stage,
            CASE WHEN c.status IN ('queued','failed') THEN c.status ELSE 'running' END AS state,
-           coalesce((SELECT a.created_at FROM audit a WHERE a.change_id=c.id ORDER BY a.id DESC LIMIT 1),c.created_at) AS updated_at
+           coalesce((SELECT a.created_at FROM audit a WHERE a.change_id=c.id ORDER BY a.id DESC LIMIT 1),c.created_at) AS updated_at,
+           (SELECT j.payload::jsonb->>'worker_installation' FROM rust_jobs j
+            WHERE j.kind IN ('prepare-dependency','prepare-docker-base','prepare-executable','prepare-iac-image') AND j.payload::jsonb->>'id'=c.id
+              ORDER BY j.id DESC LIMIT 1) AS worker_installation
     FROM changes c WHERE c.status IN ('queued','patching','verifying','adapting','failed')
     UNION ALL
     SELECT c.id,coalesce(c.data::jsonb->>'title',c.data::jsonb#>>'{finding,advisory}',left(c.id,8)),
            c.strategy,'independent',NULL,
            CASE WHEN n.finished_at IS NOT NULL THEN 'failed' WHEN n.claimed_at IS NULL THEN 'queued'
                 WHEN n.lease_until<=$1::bigint THEN 'interrupted' ELSE 'running' END,
-           to_char(to_timestamp(coalesce(n.finished_at,n.claimed_at,n.available_at)) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00'
+           to_char(to_timestamp(coalesce(n.finished_at,n.claimed_at,n.available_at)) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS') || '+00:00', n.worker_installation
     FROM changes c JOIN LATERAL (
-        SELECT finished_at,failure,claimed_at,lease_until,available_at FROM rust_jobs
+        SELECT finished_at,failure,claimed_at,lease_until,available_at,
+               payload::jsonb->>'worker_installation' AS worker_installation FROM rust_jobs
         WHERE kind='verify-dependency' AND payload::jsonb->>'id'=c.id
           AND payload::jsonb->>'patch_sha256'=c.data::jsonb->>'patch_sha256'
         ORDER BY id DESC LIMIT 1
@@ -71,6 +75,7 @@ pub(super) fn remediation(
 }
 
 pub(super) fn releases(tx: &mut Transaction<'_>, query: &Query, now: i64) -> Result<Value, Error> {
+    use crate::release_poll::postgres::{NATIVE, POLLABLE};
     let state = choice(query, "release_state", RELEASE_STATES);
     let search = value(query, "release_q").trim();
     let needle = search.to_ascii_lowercase();
@@ -92,11 +97,16 @@ pub(super) fn releases(tx: &mut Transaction<'_>, query: &Query, now: i64) -> Res
                                  f.data::jsonb->>'advisory',left(c.id,8)) AS title,
                    coalesce(c.data::jsonb#>>'{{finding,advisory}}',f.data::jsonb->>'advisory') AS advisory,
                    r.next_at,{status} AS last_status,
+                   (SELECT j.payload::jsonb->>'worker_installation' FROM rust_jobs j
+                    WHERE j.kind='poll-release' AND j.finished_at IS NULL AND j.payload::jsonb->>'id'=r.id
+                    ORDER BY j.id DESC LIMIT 1) AS worker_installation,
                    r.data::jsonb#>>'{{result,stage}}' AS stage,r.data::jsonb#>>'{{result,checked_at}}' AS checked_at,
                    CASE WHEN r.data::jsonb#>>'{{result,status}}'='verified' AND {status}='blocked' THEN $7
                         WHEN {status} IN ('blocked','waiting','closed') THEN r.data::jsonb#>>'{{result,note}}' END AS note,
-                   CASE WHEN r.lease_until>$1::bigint THEN 'running' WHEN r.next_at>0 AND r.next_at<=$1::bigint THEN 'due'
-                        WHEN r.next_at>0 THEN 'scheduled' WHEN {status} IN ('closed','verified') THEN 'complete'
+                   CASE WHEN {status} IN ('closed','verified') THEN 'complete'
+                        WHEN NOT ({POLLABLE} AND {NATIVE}) THEN 'paused'
+                        WHEN r.lease_until>$1::bigint THEN 'running' WHEN r.next_at>0 AND r.next_at<=$1::bigint THEN 'due'
+                        WHEN r.next_at>0 THEN 'scheduled'
                         ELSE 'paused' END AS poll_state
             FROM release_tracking r JOIN changes c ON c.id=r.id LEFT JOIN findings f ON f.id=c.finding_id
         ) SELECT row_to_json(tracker)::text FROM (
@@ -111,13 +121,7 @@ pub(super) fn releases(tx: &mut Transaction<'_>, query: &Query, now: i64) -> Res
             LIMIT 51 OFFSET $6
         ) tracker"),
         &[&now,&state,&search,&exact,&prefix,&offset(page),&crate::release::INCOMPLETE_NOTE])?;
-    let poller = scheduler(
-        tx,
-        "release-poller",
-        "SELECT count(*),min(next_at)
-        FROM release_tracking WHERE next_at>0 AND next_at<=$1::bigint AND lease_until<=$1::bigint",
-        now,
-    )?;
+    let poller = crate::release_poll::postgres::scheduler_summary(tx, now)?;
     Ok(
         json!({"rows":trackers,"state":state,"states":RELEASE_STATES,"search":search,"page":page,"next":next,"poller":poller}),
     )
@@ -126,7 +130,9 @@ pub(super) fn releases(tx: &mut Transaction<'_>, query: &Query, now: i64) -> Res
 const CONNECTION_SCANS: &str = "
     WITH scheduled AS (
         SELECT id,name,kind,data::jsonb AS info FROM inventory_connections
-        WHERE kind IN ('repository','registry','vm','cluster') AND data::jsonb->>'native_scan_schedule'='true'
+        WHERE kind IN ('repository','registry','vm','cluster')
+          AND (data::jsonb->>'native_scan_schedule'='true'
+            OR (kind IN ('repository','registry','cluster') AND data::jsonb->>'scheduled_worker_pool' IS NOT NULL))
           AND CASE WHEN data::jsonb->>'interval' ~ '^[0-9]{1,5}$'
               THEN (data::jsonb->>'interval')::bigint BETWEEN 1 AND 43200 ELSE false END
           AND data::jsonb->>'next_at' ~ '^[0-9]{1,18}$'
@@ -140,7 +146,16 @@ const CONNECTION_SCANS: &str = "
                CASE WHEN info->>'status' IN ('queued','running') AND queued>$1::bigint-3600 THEN queued END AS queued_at,
                CASE WHEN info->>'status' IN ('queued','running') AND queued>$1::bigint-3600
                     THEN info->>'status' WHEN next_at<=$1::bigint THEN 'due' ELSE 'scheduled' END AS state,
-               info#>>'{last_scan,failure_reason}' AS failure_reason
+               info#>>'{last_scan,failure_reason}' AS failure_reason,
+               info->>'scheduled_worker_pool' AS schedule_worker_pool,
+               info#>>'{last_scan,worker_pool}' AS retry_worker_pool,
+               CASE WHEN info->>'status' IN ('queued','running') AND queued>$1::bigint-3600 THEN (
+                   SELECT job.payload::jsonb->>'worker_pool' FROM rust_jobs job
+                   WHERE job.finished_at IS NULL AND job.queue_name LIKE 'worker-pool:%'
+                     AND job.payload::jsonb->>'connection_id'=scans.id
+                     AND job.payload::jsonb->>'token'=scans.info->>'token'
+                   ORDER BY job.id DESC LIMIT 1
+               ) END AS worker_pool
         FROM scans
     )
 ";
@@ -154,7 +169,7 @@ pub(super) fn scans(
     let state = choice(
         query,
         "scan_state",
-        &["due", "running", "queued", "scheduled"],
+        &["due", "running", "queued", "scheduled", "inactive"],
     );
     let target = choice(query, "scan_target", &["asset", "connection"]);
     let result = choice(
@@ -172,16 +187,19 @@ pub(super) fn scans(
                 SELECT s.id,a.name,a.kind,s.next_at,NULL AS operation,
                        s.data::jsonb->>'outcome' AS outcome,s.data::jsonb->>'attempted_at' AS checked_at,
                        CASE WHEN $2 THEN s.data::jsonb->>'failure_reason' END AS failure_reason,
-                       NULL::bigint AS queued_at,
-                       CASE WHEN job.id IS NOT NULL AND job.claimed_at IS NULL THEN 'queued'
-                            WHEN job.id IS NOT NULL AND job.lease_until>$1::bigint THEN 'running'
-                            WHEN s.lease_until>$1::bigint THEN 'running' WHEN s.next_at<=$1::bigint THEN 'due' ELSE 'scheduled' END AS state,
-                       'asset' AS target_type,s.data::jsonb->>'native'='true' AS native_retry
+                       (job.payload::jsonb->>'queued_at')::bigint AS queued_at,
+                       CASE WHEN job.lease_until>$1::bigint THEN 'running' WHEN job.id IS NOT NULL THEN 'queued'
+                            WHEN s.lease_until>$1::bigint THEN 'running'
+                            WHEN a.kind NOT IN ('image','repository') OR s.data::jsonb->>'native' IS DISTINCT FROM 'true' THEN 'inactive'
+                            WHEN s.next_at<=$1::bigint THEN 'due' ELSE 'scheduled' END AS state,
+                       'asset' AS target_type,s.data::jsonb->>'native'='true' AS native_retry,
+                       NULL::text AS schedule_worker_pool,NULL::text AS retry_worker_pool,job.payload::jsonb->>'worker_pool' AS worker_pool
                 FROM scan_schedules s JOIN assets a ON a.id=s.id LEFT JOIN rust_jobs job
-                   ON job.id::text=s.data::jsonb->>'job_id' AND job.finished_at IS NULL
+                   ON job.id=(SELECT id FROM rust_jobs WHERE kind='scan-asset' AND finished_at IS NULL
+                       AND payload::jsonb->>'id'=s.id ORDER BY id DESC LIMIT 1)
                 UNION ALL
                 SELECT id,name,kind,next_at,operation,outcome,checked_at,CASE WHEN $2 THEN failure_reason END,
-                       queued_at,state,'connection',true FROM connection_scans
+                       queued_at,state,'connection',true,schedule_worker_pool,retry_worker_pool,worker_pool FROM connection_scans
             ) targets
             WHERE ($3='' OR state=$3) AND ($4='' OR target_type=$4)
               AND CASE $5 WHEN 'failed' THEN outcome='failed' WHEN 'successful' THEN outcome IN ('complete','passed')
@@ -190,9 +208,7 @@ pub(super) fn scans(
             ORDER BY CASE state WHEN 'due' THEN 0 WHEN 'running' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
                      next_at NULLS LAST,id,target_type LIMIT 51 OFFSET $8
         ) schedule"), &[&now,&admin,&state,&target,&result,&exact,&search,&offset(page)])?;
-    let scheduler=scheduler(tx,"scan-scheduler","SELECT count(*),min(s.next_at) FROM scan_schedules s
-        JOIN assets a ON a.id=s.id WHERE s.next_at<=$1::bigint AND s.lease_until<=$1::bigint
-          AND NOT EXISTS (SELECT 1 FROM rust_jobs j WHERE j.finished_at IS NULL AND j.id::text=s.data::jsonb->>'job_id')",now)?;
+    let scheduler = crate::asset_schedules::postgres::scheduler_summary(tx, now)?;
     let connections=tx.query_one(&format!("{CONNECTION_SCANS}
         SELECT count(*),count(*) FILTER(WHERE state='due'),min(next_at) FILTER(WHERE state='due') FROM connection_scans"),
         &[&now])?;
@@ -203,14 +219,6 @@ pub(super) fn scans(
         json!({"total":connections.try_get::<_,i64>(0)?,"due_count":connections.try_get::<_,i64>(1)?,
             "oldest_due":connections.try_get::<_,Option<i64>>(2)?}),
     ))
-}
-
-fn scheduler(tx: &mut Transaction<'_>, key: &str, sql: &str, now: i64) -> Result<Value, Error> {
-    let due = tx.query_one(sql, &[&now])?;
-    let latest = crate::queue::scheduler::latest(tx, key)?;
-    Ok(
-        json!({"due_count":due.try_get::<_,i64>(0)?,"oldest_due":due.try_get::<_,Option<i64>>(1)?,"latest":latest}),
-    )
 }
 
 pub(super) fn packages(tx: &mut Transaction<'_>, query: &Query, now: i64) -> Result<Value, Error> {

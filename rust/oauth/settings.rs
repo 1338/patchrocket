@@ -1,3 +1,4 @@
+use super::super::account;
 use std::collections::{BTreeMap, HashMap};
 
 use axum::{
@@ -159,21 +160,26 @@ async fn save_provider(
         match &mut db {
             LocalDatabase::Sqlite(db) => {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if let Some(response) = guard(super::super::principal(&tx, &headers)?, &headers, EDIT, token) {
-                    return Ok(response);
-                }
+                let principal = match guard(super::super::principal(&tx, &headers)?, &headers, EDIT, token) {
+                    Ok(principal) => principal,
+                    Err(response) => return Ok(response),
+                };
                 let config = match parse_provider(&fields, |alias| get_provider(&tx, alias)) {
                     Ok(config) => config,
                     Err(issue) => return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, issue.0)),
                 };
                 write_provider(&tx, &config)?;
+                account::audit(&tx, "provider.saved", json!({
+                    "actor":principal.actor(), "provider":config.alias, "type":config.kind
+                }))?;
                 tx.commit()?;
             }
             LocalDatabase::Postgres(db) => {
                 let mut tx = db.transaction()?;
-                if let Some(response) = guard(crate::auth::postgres::principal(&mut tx, &headers)?, &headers, EDIT, token) {
-                    return Ok(response);
-                }
+                let principal = match guard(crate::auth::postgres::principal(&mut tx, &headers)?, &headers, EDIT, token) {
+                    Ok(principal) => principal,
+                    Err(response) => return Ok(response),
+                };
                 let alias = field(&fields, "alias").trim().to_ascii_lowercase();
                 if valid_alias(&alias) {
                     super::storage::lock_provider(&mut tx, &alias)?;
@@ -184,6 +190,9 @@ async fn save_provider(
                 };
                 tx.execute("INSERT INTO operator_settings(id,data) VALUES ($1,$2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
                      &[&format!("auth:idp:{}", config.alias), &serde_json::to_string(&config)?])?;
+                account::postgres_account::audit(&mut tx, "provider.saved", json!({
+                    "actor":principal.actor(), "provider":config.alias, "type":config.kind
+                }))?;
                 tx.commit()?;
             }
         }
@@ -210,7 +219,7 @@ async fn remove_provider(
 ) -> Response {
     run_auth(headers, move |headers| {
         let mut db = state.backend.open()?;
-        if let Some(response) = guard(db.principal(&headers)?, &headers, REMOVE, &form.token) {
+        if let Err(response) = guard(db.principal(&headers)?, &headers, REMOVE, &form.token) {
             return Ok(response);
         }
         if !valid_alias(&form.alias) {
@@ -223,29 +232,47 @@ async fn remove_provider(
         match &mut db {
             LocalDatabase::Sqlite(db) => {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if let Some(response) = guard(
+                let principal = match guard(
                     super::super::principal(&tx, &headers)?,
                     &headers,
                     REMOVE,
                     &form.token,
                 ) {
-                    return Ok(response);
+                    Ok(principal) => principal,
+                    Err(response) => return Ok(response),
+                };
+                if tx.execute("DELETE FROM operator_settings WHERE id=?1", [&id])? > 0 {
+                    account::audit(
+                        &tx,
+                        "provider.removed",
+                        json!({
+                            "actor":principal.actor(), "provider":form.alias
+                        }),
+                    )?;
                 }
-                tx.execute("DELETE FROM operator_settings WHERE id=?1", [&id])?;
                 tx.commit()?;
             }
             LocalDatabase::Postgres(db) => {
                 let mut tx = db.transaction()?;
-                if let Some(response) = guard(
+                let principal = match guard(
                     crate::auth::postgres::principal(&mut tx, &headers)?,
                     &headers,
                     REMOVE,
                     &form.token,
                 ) {
-                    return Ok(response);
-                }
+                    Ok(principal) => principal,
+                    Err(response) => return Ok(response),
+                };
                 super::storage::lock_provider(&mut tx, &form.alias)?;
-                tx.execute("DELETE FROM operator_settings WHERE id=$1", &[&id])?;
+                if tx.execute("DELETE FROM operator_settings WHERE id=$1", &[&id])? > 0 {
+                    account::postgres_account::audit(
+                        &mut tx,
+                        "provider.removed",
+                        json!({
+                            "actor":principal.actor(), "provider":form.alias
+                        }),
+                    )?;
+                }
                 tx.commit()?;
             }
         }
@@ -259,29 +286,27 @@ fn guard(
     headers: &HeaderMap,
     purpose: &str,
     token: &str,
-) -> Option<Response> {
+) -> Result<crate::auth::Principal, Response> {
     let Some(user) = user else {
-        return Some(
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error":"Sign in to continue.","login":"/login"})),
-            )
-                .into_response(),
-        );
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"Sign in to continue.","login":"/login"})),
+        )
+            .into_response());
     };
     if user.role != "admin" {
-        return Some(error(
+        return Err(error(
             StatusCode::FORBIDDEN,
             "Your dashboard role does not allow this action.",
         ));
     }
     if !super::super::valid_form_token(headers, purpose, token) {
-        return Some(error(
+        return Err(error(
             StatusCode::FORBIDDEN,
             "Your settings session expired. Reload the page and try again.",
         ));
     }
-    None
+    Ok(user)
 }
 
 fn error(status: StatusCode, message: &str) -> Response {

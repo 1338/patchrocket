@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { assetScanStates, Severity } from './evidence-labels.jsx';
 import { ActiveFilters, FindingCell, findingColumns, FindingRow, InventoryTime, Pager, remediationResultPrefix, RemediationTable, Table } from './inventory.jsx';
-import { filteredListUrl, fromFilteredList, withReturnPath } from './navigation.js';
+import { filteredListUrl, fromFilteredList, inventoryJobsSection, withReturnPath } from './navigation.js';
 import { CopyLink } from './copy-link.jsx';
 import { useResource } from './api.js';
 
@@ -77,10 +77,14 @@ function Metrics({ title, items }) {
 }
 
 function InventorySetup({ setup }) {
-    const { has_connections: hasConnections, discovery_active: discoveryActive, discovery_attention: attention, url } = setup;
+    const { has_connections: hasConnections, discovery_active: discoveryActive, discovery_attention: attention,
+        scan_pending: scanPending, url } = setup;
     let nextStep = 'Connect a source or target';
     let guidance = 'Start with a source repository or infrastructure target.';
-    if (attention === 'credential_required') {
+    if (scanPending) {
+        nextStep = 'Resume inventory setup';
+        guidance = 'Inventory is available. Review discovered assets and run your first vulnerability scan.';
+    } else if (attention === 'credential_required') {
         nextStep = 'Configure discovery credentials';
         guidance = 'Add a managed credential reference to a saved connection before running discovery.';
     } else if (attention) {
@@ -99,11 +103,77 @@ function InventorySetup({ setup }) {
     </section>;
 }
 
-export function Overview({ data, canManageSettings }) {
+function OverviewWork({ work, canManageSettings }) {
+    const { failed_assets: failedAssets, failed_connections: failedConnections, approval,
+        unassigned_approvals: unassignedApprovals, runtime } = work;
+    if (!failedAssets.length && !failedConnections.length && !approval.length && !runtime.length) return null;
+
+    return <section id="overview-work" class="panel" tabIndex={-1} aria-labelledby="overview-work-title">
+        <header><h2 id="overview-work-title">Work requiring attention</h2></header>
+        <div class="settings-content overview-work">
+            {(failedAssets.length > 0 || failedConnections.length > 0) && <div>
+                <h3>Failed scans</h3>
+                <ul class="setup-checks">
+                    {failedAssets.map(asset => <li key={'asset-' + asset.id}>
+                        <div>
+                            <a class="anywhere" href={assetUrl(asset.id) + '#asset-vulnerabilities'}>{asset.name}</a>
+                            {asset.failed_at && <p><InventoryTime value={asset.failed_at}/></p>}
+                        </div>
+                        {asset.failed_schedule === 1 && <a href={filteredListUrl('/app/queue',
+                            { scan_target: 'asset', scan_result: 'failed', scan_q: asset.id }, '#scheduled-scans')}>Review scheduled scan</a>}
+                    </li>)}
+                    {failedConnections.map(connection => <li key={'connection-' + connection.id}>
+                        <div><a class="anywhere" href={filteredListUrl('/app/queue',
+                            { inventory_connection: connection.id }, '#' + inventoryJobsSection + '/' + connection.id)}>{connection.name}</a>
+                            <p>Connection scan</p>
+                        </div>
+                        {canManageSettings && <a href={filteredListUrl('/settings/getting-started',
+                            { connection: connection.id }, '#getting-started-discovery/' + connection.id)}>Review connection</a>}
+                    </li>)}
+                </ul>
+                {failedAssets.length === 4 && <a href={filteredListUrl('/assets', { scan: 'failed' }, '#asset-results')}>All failed asset scans</a>}
+                {failedConnections.length === 4 && <p><a href={filteredListUrl('/app/queue',
+                    { inventory_state: 'failed', inventory_operation: 'scan' }, '#' + inventoryJobsSection)}>Failed inventory scan jobs</a></p>}
+            </div>}
+            {[[approval, 'Approval review', 'awaiting_approval'], [runtime, 'Delivery or runtime evidence pending', 'runtime_pending']]
+                .filter(([items]) => items.length > 0).map(([items, title, status]) => <div key={status}>
+                    <h3>{title}</h3>
+                    <ul class="setup-checks">
+                        {items.map(item => <li key={item.id}><div>
+                            <a class="anywhere" href={withReturnPath('/remediations/' + item.id
+                                + (item.review_section ? '#' + item.review_section : ''), '/#overview-work')}>{item.title}</a>
+                            {item.asset_name && <p class="anywhere">{item.asset_name}</p>}
+                            <p>{item.owner ? 'Owner ' + item.owner : 'Unassigned'}</p>
+                            {status === 'awaiting_approval' && <p>{item.approval_wait_started_at != null
+                                ? <>Waiting since <InventoryTime value={new Date(item.approval_wait_started_at * 1000).toISOString()}/></>
+                                : 'Approval wait start unknown'}</p>}
+                            {item.approval_hold && <p>{item.approval_hold}</p>}
+                        </div></li>)}
+                    </ul>
+                    {(status === 'awaiting_approval' || items.length === 4) && <a href={filteredListUrl('/remediations', {
+                        status, sort: status === 'awaiting_approval' ? 'approval-wait' : undefined,
+                    }, '#remediation-results')}>
+                        {status === 'awaiting_approval' ? 'All approval reviews' : 'All attempts awaiting delivery or runtime evidence'}
+                    </a>}
+                    {status === 'awaiting_approval' && unassignedApprovals > 0 && <p>
+                        <a href={filteredListUrl('/remediations', {
+                            status, ownership: 'unassigned', sort: 'approval-wait',
+                        }, '#remediation-results')}>Unassigned approval reviews ({unassignedApprovals})</a>
+                    </p>}
+                </div>)}
+        </div>
+    </section>;
+}
+
+export function Overview({ data, canManageSettings, account }) {
     const hash = useLocationHash();
     const selectedFinding = /^#finding-result-([a-f0-9]{64})$/.exec(hash)?.[1];
     const selectedAttempt = /^#remediation-result-([a-f0-9]{24})$/.exec(hash)?.[1];
     useLayoutEffect(() => {
+        if (hash === '#overview-work') {
+            document.getElementById('overview-work')?.focus();
+            return;
+        }
         if (/^#overview-scan-(?:recorded|failed|unscanned|assets-due|connections-due)$/.test(hash)) {
             const frame = requestAnimationFrame(() => {
                 const coverage = document.getElementById('scan-coverage');
@@ -141,9 +211,18 @@ export function Overview({ data, canManageSettings }) {
         { label: 'Critical findings', value: data.severity.CRITICAL ?? 0, href: findingsUrl({ severity: 'CRITICAL' }, resultsAnchor), tone: 'danger' },
         { label: 'Fix available', value: data.fixable, href: findingsUrl({ fix: 1 }, resultsAnchor) },
     ];
-    const remediationList = status => filteredListUrl('/remediations', { status }, '#remediation-results');
+    const remediationList = status => filteredListUrl('/remediations', {
+        status, sort: status === 'awaiting_approval' ? 'approval-wait' : undefined,
+    }, '#remediation-results');
     const remediation = [
-        { label: 'Awaiting approval', value: data.pending, href: remediationList('awaiting_approval'), tone: 'warning' },
+        { label: 'Awaiting approval', value: data.pending, href: remediationList('awaiting_approval'), tone: 'warning',
+            detail: ['admin', 'operator'].includes(account?.role) && account.label ? {
+                label: 'My approval reviews',
+                href: filteredListUrl('/remediations', {
+                    status: 'awaiting_approval', owner: account.label, sort: 'approval-wait',
+                }, '#remediation-results'),
+            } : undefined,
+        },
         { label: 'Active remediation jobs', value: data.running, href: remediationList('active') },
         { label: 'Verified patches', value: data.verified, href: remediationList('verified'), tone: 'success', detail: {
             label: `${data.deployed} verified ${data.deployed === 1 ? 'deployment or installation' : 'deployments or installations'}`,
@@ -158,6 +237,7 @@ export function Overview({ data, canManageSettings }) {
             <a class="button secondary" href="/">Refresh</a>
         </header>
         {data.inventory_setup && <InventorySetup setup={data.inventory_setup}/>}
+        {data.work && <OverviewWork work={data.work} canManageSettings={canManageSettings}/>}
         <Metrics title="Exposure" items={exposure}/>
         <section class="scan-coverage" id="scan-coverage" tabIndex={-1} aria-labelledby="scan-coverage-title">
             <h2 id="scan-coverage-title">Scan coverage</h2>

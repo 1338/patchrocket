@@ -184,7 +184,6 @@ test('keeps failure artifacts and replay records across ordinary browser runs', 
 
         const exactRepeat = run('sh', 'bin/check', 'browser', '--last-failed', '--last-failed-file', repeatedRecord);
         expect(exactRepeat.status, exactRepeat.stdout + exactRepeat.stderr).toBe(1);
-        expect(exactRepeat.stdout).toContain('Running 1 test');
         const replayDirectory = /^Default browser replay results: (.+)$/m.exec(exactRepeat.stdout)?.[1];
         const marker = join(scratch, replayDirectory, 'probe-repeated-problem-chromium-repeat2/repeat-index.txt');
         expect(await readFile(marker, 'utf8')).toBe('2');

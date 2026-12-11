@@ -55,8 +55,17 @@ pub(super) fn data(db: &ReadConnection<'_>, admin: bool) -> ReadResult<Value> {
         &[],
     )?;
     remediations::read_holds(db, &mut recent)?;
+    let work = work(db)?;
     let inventory_setup = if admin && total_assets == 0 {
         Some(inventory_setup(db)?)
+    } else if admin
+        && coverage["unscanned"] + coverage["failed"] > 0
+        && !crate::onboarding::first_scan_complete(db)?
+    {
+        Some(json!({
+            "scan_pending": true,
+            "url": "/settings/getting-started",
+        }))
     } else {
         None
     };
@@ -72,8 +81,65 @@ pub(super) fn data(db: &ReadConnection<'_>, admin: bool) -> ReadResult<Value> {
         "inventory_setup":inventory_setup,"scans_due":{"assets":due_assets,"connections":due_connections},
         "scan_oldest_due":{"assets":oldest_assets,"connections":oldest_connections},"total_findings":severity.values().sum::<i64>(),
         "fixable":fixable,"pending":sum(&["awaiting_approval"]),"running":sum(remediations::ACTIVE),"verified":sum(remediations::VERIFIED),
-        "failed":sum(&["failed"]),"deployed":sum(remediations::DEPLOYED),"recent":recent
+        "failed":sum(&["failed"]),"deployed":sum(remediations::DEPLOYED),"recent":recent,"work":work
     }))
+}
+
+fn work(db: &ReadConnection<'_>) -> ReadResult<Value> {
+    let failed_assets = read_rows(
+        db,
+        &format!(
+            "SELECT a.id, a.name, a.kind, {} AS failed_at,
+        CASE WHEN json_extract(s.data, '$.outcome') = 'failed'
+          AND json_extract(s.data, '$.attempted_at') = ({}) THEN 1 ELSE 0 END AS failed_schedule
+        FROM assets a LEFT JOIN scan_schedules s ON s.id = a.id
+        WHERE ({}) = 'failed' ORDER BY failed_at DESC NULLS LAST, a.id LIMIT 4",
+            assets::FAILED_AT,
+            assets::FAILED_AT,
+            assets::scan_state()
+        ),
+        &[],
+    )?;
+    let failed_connections = read_rows(
+        db,
+        "SELECT id, name FROM inventory_connections
+        WHERE json_extract(data, '$.operation') = 'scan'
+          AND json_extract(data, '$.status') = 'failed'
+        ORDER BY CAST(json_extract(data, '$.finished_at') AS BIGINT) DESC NULLS LAST, id LIMIT 4",
+        &[],
+    )?;
+    let review = remediations::review_query_with(remediations::display_status(db));
+    let attempts = |condition: &str| {
+        read_rows(
+            db,
+            &format!(
+                "SELECT id, title, asset_name, review_section, created_at, status, {} AS owner
+             FROM ({review}) work WHERE {condition} ORDER BY created_at, id LIMIT 4",
+                crate::assignment::owner_sql("work.id")
+            ),
+            &[],
+        )
+    };
+    let (waits, encoded) = remediations::approval_wait_rows(db)?;
+    let mut approval = read_rows(
+        db,
+        &format!(
+            "SELECT work.id, title, asset_name, review_section, created_at, status,
+            approval_wait_started_at, {} AS owner
+            FROM ({review}) work LEFT JOIN ({waits}) waits ON waits.attempt=work.id
+            WHERE display_status='awaiting_approval' ORDER BY {} LIMIT 4",
+            crate::assignment::owner_sql("work.id"),
+            remediations::APPROVAL_WAIT_ORDER
+        ),
+        &[encoded],
+    )?;
+    remediations::read_holds(db, &mut approval)?;
+    let unassigned_approvals = crate::approval::unassigned_pending_count(db)?;
+    let runtime = attempts(remediations::RUNTIME_PENDING)?;
+    Ok(
+        json!({"failed_assets":failed_assets,"failed_connections":failed_connections,
+        "approval":approval,"unassigned_approvals":unassigned_approvals,"runtime":runtime}),
+    )
 }
 
 fn counts(db: &ReadConnection<'_>, sql: &str) -> ReadResult<BTreeMap<String, i64>> {

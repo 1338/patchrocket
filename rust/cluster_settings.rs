@@ -28,12 +28,49 @@ pub struct Form {
     pub platform: Option<String>,
     pub interval: Option<String>,
     pub host_asset: Option<String>,
+    pub inventory_worker: Option<String>,
+    pub worker_pool: Option<String>,
+    pub scheduled_worker_pool: Option<String>,
+    pub rollout_worker_pool: Option<String>,
     #[serde(default)]
     pub mode: String,
     #[serde(default)]
     pub action: String,
     #[serde(default)]
     pub _token: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SaveForm {
+    #[serde(flatten)]
+    pub connection: Form,
+    #[serde(default)]
+    return_to_setup: String,
+}
+
+impl SaveForm {
+    pub(crate) fn destination(&self, id: &str) -> String {
+        if self.return_to_setup == "1"
+            && matches!(self.connection.action.as_str(), "" | "save")
+            && crate::onboarding::allowed_id(id)
+        {
+            crate::onboarding::connection_url(id)
+        } else {
+            "/app/clusters".to_owned()
+        }
+    }
+}
+
+pub(crate) fn saved_contexts(
+    db: &crate::database::read::Connection<'_>,
+) -> Result<Vec<String>, Error> {
+    db.query(
+        "SELECT DISTINCT json_extract(data, '$.target') AS context FROM inventory_connections
+         WHERE kind='cluster' AND NULLIF(json_extract(data, '$.target'), '') IS NOT NULL
+         ORDER BY context",
+        &[],
+        |row| row.get(0),
+    )
 }
 
 pub fn data(db: &Connection, edit: Option<&str>) -> Result<Value, Error> {
@@ -48,16 +85,35 @@ pub fn data(db: &Connection, edit: Option<&str>) -> Result<Value, Error> {
             row.get::<_, String>(2)?,
         ))
     })?;
-    settings_data(rows.map(|row| row.map_err(Into::into)), edit)
+    let mut result = settings_data(rows.map(|row| row.map_err(Into::into)), edit)?;
+    populate_pickers(&crate::database::read::Connection::Sqlite(db), &mut result)?;
+    Ok(result)
 }
 
 pub(crate) fn data_postgres(db: &mut postgres::Client, edit: Option<&str>) -> Result<Value, Error> {
     let rows = db.query("SELECT id,name,data FROM inventory_connections WHERE kind='cluster' ORDER BY lower(name),id LIMIT 250",&[])?;
-    settings_data(
+    let mut result = settings_data(
         rows.into_iter()
             .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))),
         edit,
-    )
+    )?;
+    populate_pickers(
+        &crate::database::read::Connection::borrowed_postgres(db),
+        &mut result,
+    )?;
+    Ok(result)
+}
+
+fn populate_pickers(
+    db: &crate::database::read::Connection<'_>,
+    result: &mut Value,
+) -> Result<(), Error> {
+    crate::repository_links::populate_repository_picker(db, result)?;
+    result["check_workers"] = json!(crate::queue::installations(db)?);
+    result["worker_pools"] = crate::worker_pools::options(db)?;
+    result["selected_host"] =
+        crate::repository_links::saved_choice(db, &result["editing"]["host_asset"], "linux")?;
+    Ok(())
 }
 
 fn settings_data(
@@ -96,7 +152,7 @@ fn settings_data(
                 });
         entries.push(
             json!({"id":id,"name":name,"target":data["target"],"namespaces":namespaces,"mode":mode,
-            "credential_mode":credential_mode,"credential":credential,"status":data["status"],"result":data["result"],"asset":data["last_discovery"]["asset_id"].as_str().or(data["last_scan"]["asset_id"].as_str()),"operation":data["operation"],
+            "credential_mode":credential_mode,"credential":credential,"inventory_worker":data["inventory_worker"],"scheduled_worker_pool":data["scheduled_worker_pool"],"rollout_worker_pool":data["rollout_worker_pool"],"status":data["status"],"result":data["result"],"asset":data["last_discovery"]["asset_id"].as_str().or(data["last_scan"]["asset_id"].as_str()),"operation":data["operation"],
             "connection_check":data["last_connection_check"],"argo_namespace":data["argo_namespace"],"argo_credential":data["argo_credential"],"build_trace":data["build_trace"],"repository":data["repository"],"registries":data["registries"],"platform":data["platform"],"interval":data["interval"],"host_asset":data["host_asset"]}),
         );
     }
@@ -107,13 +163,138 @@ fn settings_data(
 }
 
 pub fn save(db: &mut Connection, form: &Form) -> Result<String, Error> {
+    save_as(db, form, "Local CLI")
+}
+
+pub(crate) fn save_as(db: &mut Connection, form: &Form, actor: &str) -> Result<String, Error> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = save_sqlite(&tx, form)?;
+    let id = save_sqlite_as(&tx, form, actor)?;
     tx.commit()?;
     Ok(id)
 }
 
 pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result<String, Error> {
+    save_sqlite_as(tx, form, "Local operator")
+}
+
+pub(crate) const POOL_AUDIT: &str = "kubernetes_pool_inventory";
+pub(crate) const POOL_CHANGE_AUDIT: &str = "kubernetes_inventory_pool_changed";
+pub(crate) const ROLLOUT_POOL_AUDIT: &str = "kubernetes_rollout_pool_changed";
+
+fn choose_request_pool<'a>(
+    db: &crate::database::read::Connection<'_>,
+    selected: Option<&'a str>,
+    data: &'a Value,
+) -> Result<Option<&'a str>, Error> {
+    let pool = selected.or(data["scheduled_worker_pool"].as_str());
+    if let Some(pool) = pool
+        && crate::worker_pools::pool_name(db, pool)?.is_none()
+    {
+        return Err(PlacementError("Choose a saved Kubernetes inventory pool.").into());
+    }
+    Ok(pool)
+}
+
+fn pool_change(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+    raw: Option<&str>,
+    after: &Value,
+    setting: &str,
+) -> Result<Option<Value>, Error> {
+    let before = raw
+        .map(serde_json::from_str::<Value>)
+        .transpose()?
+        .and_then(|data| data[setting].as_str().map(str::to_owned));
+    match crate::worker_pools::scan_pool_feedback(db, id, before.as_deref(), after.as_str())? {
+        Some("inventory-worker-busy") => Err(PlacementError(
+            "Wait for queued or running Kubernetes work before changing its worker pool.",
+        )
+        .into()),
+        Some(_) => Err(PlacementError("Choose a saved Kubernetes worker pool.").into()),
+        None => Ok((before.as_deref() != after.as_str())
+            .then(|| json!({"connection":id,"before":before,"after":after}))),
+    }
+}
+
+fn request_pool<'a>(
+    db: &crate::database::read::Connection<'_>,
+    form: &'a Form,
+    saved: bool,
+) -> Result<Option<&'a str>, Error> {
+    if form.action == "remove" {
+        return Ok(None);
+    }
+    let Some(pool) = form.worker_pool.as_deref().filter(|pool| !pool.is_empty()) else {
+        return Ok(None);
+    };
+    if !saved
+        || !matches!(form.action.as_str(), "discover" | "scan" | "delivery")
+        || crate::worker_pools::pool_name(db, pool)?.is_none()
+    {
+        return Err(
+            PlacementError("Choose a saved worker pool for this Kubernetes request.").into(),
+        );
+    }
+    Ok(Some(pool))
+}
+
+pub(crate) fn retry_scan_sqlite(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    actor: &str,
+) -> Result<bool, Error> {
+    let Some(raw) = tx
+        .query_row(
+            "SELECT data FROM inventory_connections WHERE id=?1 AND kind='cluster'",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let data: Value = serde_json::from_str(&raw)?;
+    let now = crate::worker::now();
+    if !data["interval"]
+        .as_i64()
+        .is_some_and(|minutes| (1..=43200).contains(&minutes))
+        || (data["native_scan_schedule"] != true && !data["scheduled_worker_pool"].is_string())
+        || data["last_scan"]["status"] != "failed"
+        || matches!(data["status"].as_str(), Some("queued" | "running"))
+            && data["queued_at"]
+                .as_i64()
+                .is_some_and(|queued| now.saturating_sub(queued) < 3600)
+    {
+        return Ok(false);
+    }
+    crate::cluster_scan::policy(&data)?;
+    let pool = choose_request_pool(
+        &crate::database::read::Connection::Sqlite(tx),
+        crate::connections::retry_scan_pool(&data),
+        &data,
+    )?;
+    let job = crate::connections::enqueue_connection_job_in(
+        tx,
+        id,
+        crate::cluster_scan::KIND,
+        "scan",
+        now,
+        None,
+        pool,
+    )?;
+    if pool.is_some() {
+        crate::worker_pools::audit_inventory_sqlite(tx, POOL_AUDIT, id, job, actor, now, "queued")?;
+    }
+    Ok(true)
+}
+
+fn save_sqlite_as(
+    tx: &rusqlite::Transaction<'_>,
+    form: &Form,
+    actor: &str,
+) -> Result<String, Error> {
+    let read = crate::database::read::Connection::Sqlite(tx);
     let raw: Option<String> = tx
         .query_row(
             "SELECT data FROM inventory_connections WHERE id=?1 AND kind='cluster'",
@@ -124,6 +305,7 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
     if !form.id.is_empty() && raw.is_none() {
         return Err("Choose an existing Kubernetes connection.".into());
     }
+    let selected_pool = request_pool(&read, form, raw.is_some())?;
     if matches!(form.action.as_str(), "discover" | "scan" | "delivery") {
         let data: Value = raw
             .as_deref()
@@ -144,7 +326,8 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
         {
             return Ok(form.id.clone());
         }
-        crate::connections::enqueue_connection_job(
+        let pool = choose_request_pool(&read, selected_pool, &data)?;
+        let job = crate::connections::enqueue_connection_job_in(
             tx,
             &form.id,
             match form.action.as_str() {
@@ -155,13 +338,20 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
             &form.action,
             now,
             None,
+            pool,
         )?;
+        if pool.is_some() {
+            crate::worker_pools::audit_inventory_sqlite(
+                tx, POOL_AUDIT, &form.id, job, actor, now, "queued",
+            )?;
+        }
         return Ok(form.id.clone());
     }
     if form.action == "remove" {
         if raw.is_none() {
             return Err("Choose a saved connection.".into());
         }
+        placement_change(&read, &form.id, raw.as_deref(), &Value::Null)?;
         tx.execute("DELETE FROM inventory_connections WHERE id=?1", [&form.id])?;
         return Ok(form.id.clone());
     }
@@ -175,6 +365,24 @@ pub(crate) fn save_sqlite(tx: &rusqlite::Transaction<'_>, form: &Form) -> Result
             |row| row.get(0),
         )?)
     })?;
+    let audit = placement_change(&read, &id, raw.as_deref(), &data["inventory_worker"])?;
+    if let Some((before, after)) = audit {
+        tx.execute(
+            "INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES (?1,'cluster_inventory_worker',?2,?3,?4)",
+            params![crate::connections::random_id()?, actor, crate::worker::now(), json!({"connection":id,"name":name,"before":before,"after":after}).to_string()],
+        )?;
+    }
+    for (setting, event) in [
+        ("scheduled_worker_pool", POOL_CHANGE_AUDIT),
+        ("rollout_worker_pool", ROLLOUT_POOL_AUDIT),
+    ] {
+        if let Some(record) = pool_change(&read, &id, raw.as_deref(), &data[setting], setting)? {
+            tx.execute(
+                "INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES (?1,?2,?3,?4,?5)",
+                params![crate::connections::random_id()?, event, actor, crate::worker::now(), record.to_string()],
+            )?;
+        }
+    }
     tx.execute(
         "INSERT INTO inventory_connections (id,kind,name,data) VALUES (?1,'cluster',?2,?3)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name,data=excluded.data",
@@ -187,6 +395,15 @@ pub(crate) fn save_postgres(
     tx: &mut postgres::Transaction<'_>,
     form: &Form,
 ) -> Result<String, Error> {
+    save_postgres_as(tx, form, "Local operator")
+}
+
+pub(crate) fn save_postgres_as(
+    tx: &mut postgres::Transaction<'_>,
+    form: &Form,
+    actor: &str,
+) -> Result<String, Error> {
+    crate::worker_pools::lock_catalog(tx)?;
     let raw: Option<String> = tx
         .query_opt(
             "SELECT data FROM inventory_connections WHERE id=$1 AND kind='cluster' FOR UPDATE",
@@ -197,6 +414,11 @@ pub(crate) fn save_postgres(
     if !form.id.is_empty() && raw.is_none() {
         return Err("Choose an existing Kubernetes connection.".into());
     }
+    let selected_pool = request_pool(
+        &crate::database::read::Connection::borrowed_transaction(tx),
+        form,
+        raw.is_some(),
+    )?;
     if matches!(form.action.as_str(), "discover" | "delivery" | "scan") {
         let raw = raw.ok_or("Choose a saved Kubernetes connection.")?;
         let mut data: Value = serde_json::from_str(&raw)?;
@@ -216,10 +438,28 @@ pub(crate) fn save_postgres(
             }
             _ => "discover-kubernetes",
         };
-        crate::postgres_worker::enqueue(tx, &form.id, kind, &mut data, at)?;
+        let pool = choose_request_pool(
+            &crate::database::read::Connection::borrowed_transaction(tx),
+            selected_pool,
+            &data,
+        )?
+        .map(str::to_owned);
+        let job =
+            crate::postgres_worker::enqueue_in(tx, &form.id, kind, &mut data, at, pool.as_deref())?;
+        if pool.is_some() {
+            crate::worker_pools::audit_inventory_postgres(
+                tx, POOL_AUDIT, &form.id, job, actor, at, "queued",
+            )?;
+        }
         return Ok(form.id.clone());
     }
     if form.action == "remove" && raw.is_some() {
+        placement_change(
+            &crate::database::read::Connection::borrowed_transaction(tx),
+            &form.id,
+            raw.as_deref(),
+            &Value::Null,
+        )?;
         tx.execute(
             "DELETE FROM inventory_connections WHERE id=$1 AND kind='cluster'",
             &[&form.id],
@@ -237,10 +477,71 @@ pub(crate) fn save_postgres(
             )?
             .try_get(0)?)
     })?;
+    let audit = placement_change(
+        &crate::database::read::Connection::borrowed_transaction(tx),
+        &id,
+        raw.as_deref(),
+        &data["inventory_worker"],
+    )?;
+    if let Some((before, after)) = audit {
+        tx.execute(
+            "INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES ($1,'cluster_inventory_worker',$2,$3,$4)",
+            &[&crate::connections::random_id()?, &actor, &crate::worker::now(), &json!({"connection":id,"name":name,"before":before,"after":after}).to_string()],
+        )?;
+    }
+    for (setting, event) in [
+        ("scheduled_worker_pool", POOL_CHANGE_AUDIT),
+        ("rollout_worker_pool", ROLLOUT_POOL_AUDIT),
+    ] {
+        if let Some(record) = pool_change(
+            &crate::database::read::Connection::borrowed_transaction(tx),
+            &id,
+            raw.as_deref(),
+            &data[setting],
+            setting,
+        )? {
+            tx.execute(
+                "INSERT INTO operational_audit (id,kind,actor,created_at,data) VALUES ($1,$2,$3,$4,$5)",
+                &[&crate::connections::random_id()?, &event, &actor, &crate::worker::now(), &record.to_string()],
+            )?;
+        }
+    }
     tx.execute("INSERT INTO inventory_connections(id,kind,name,data) VALUES ($1,'cluster',$2,$3)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name,data=excluded.data WHERE inventory_connections.kind='cluster'",
         &[&id,&name,&data.to_string()])?;
     Ok(id)
+}
+
+#[derive(Debug)]
+pub(crate) struct PlacementError(pub(crate) &'static str);
+
+impl std::fmt::Display for PlacementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PlacementError {}
+
+fn placement_change(
+    db: &crate::database::read::Connection<'_>,
+    id: &str,
+    raw: Option<&str>,
+    selected: &Value,
+) -> Result<Option<(Value, Value)>, Error> {
+    let previous: Value = raw
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    let before = &previous["inventory_worker"];
+    match crate::queue::repository_placement_feedback(db, id, before, selected.as_str())? {
+        Some("inventory-worker-busy") => Err(PlacementError(
+            "Wait for queued or running Kubernetes work before changing its worker assignment.",
+        )
+        .into()),
+        Some(_) => Err(PlacementError("Choose a recently connected worker installation.").into()),
+        None => Ok((before != selected).then(|| (before.clone(), selected.clone()))),
+    }
 }
 
 fn connection_record<'a>(
@@ -328,14 +629,31 @@ fn connection_record<'a>(
         repository_changed = data["repository"] != json!(next);
         data["repository"] = json!(next);
     }
-    let mut scans_changed = crate::cluster_scan::configure(&mut data, form)?;
+    let previous_pool = data["scheduled_worker_pool"].clone();
+    if let Some(pool) = form.scheduled_worker_pool.as_deref() {
+        data["scheduled_worker_pool"] = json!((!pool.is_empty()).then_some(pool));
+    }
+    if let Some(pool) = form.rollout_worker_pool.as_deref() {
+        data["rollout_worker_pool"] = json!((!pool.is_empty()).then_some(pool));
+    }
+    let scans_changed = crate::cluster_scan::configure(&mut data, form)?;
+    if previous_pool != data["scheduled_worker_pool"]
+        && let Some(fields) = data.as_object_mut()
+    {
+        fields.remove("last_connection_check");
+    }
+    let mut host_changed = false;
     if let Some(host) = form.host_asset.as_deref().map(str::trim) {
         if !host.is_empty() && (!crate::server::asset_id(host) || !asset_exists(host, "linux")?) {
             return Err("Choose a recorded Linux host asset.".into());
         }
         let host = json!((!host.is_empty()).then_some(host));
-        scans_changed |= data["host_asset"] != host;
+        host_changed = data["host_asset"] != host;
         data["host_asset"] = host;
+    }
+    let previous_worker = data["inventory_worker"].clone();
+    if let Some(worker) = form.inventory_worker.as_deref() {
+        data["inventory_worker"] = json!((!worker.is_empty()).then_some(worker));
     }
     let old_target = data["target"].clone();
     let old_scope = data["namespaces"].clone();
@@ -352,8 +670,9 @@ fn connection_record<'a>(
     data["namespace_mode"] = json!(form.mode);
     data["namespaces"] = json!(selected);
     data["namespace"] = json!(selected.first().copied().unwrap_or("default"));
-    if argo_changed
-        || scans_changed
+    if previous_worker != data["inventory_worker"]
+        || argo_changed
+        || host_changed
         || repository_changed
         || old_target != data["target"]
         || old_scope != data["namespaces"]
@@ -366,8 +685,17 @@ fn connection_record<'a>(
             "result",
             "last_discovery",
             "last_connection_check",
+            "last_scan",
         ] {
             if let Some(object) = data.as_object_mut() {
+                object.remove(field);
+            }
+        }
+    }
+    if scans_changed && let Some(object) = data.as_object_mut() {
+        object.remove("last_scan");
+        if object.get("operation").is_some_and(|value| value == "scan") {
+            for field in ["token", "status", "operation", "result"] {
                 object.remove(field);
             }
         }

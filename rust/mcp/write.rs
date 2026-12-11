@@ -121,29 +121,29 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         tool(
             "deployment_stage",
-            "Scan the rebuilt image and record its digest for the approved candidate.",
-            json!({"change_id":change,"image":text(512)}),
+            "Scan the rebuilt image and record its digest for the approved candidate. Set connection_id to queue on a saved Docker host.",
+            json!({"change_id":change,"image":text(512),"connection_id":connection}),
             &["change_id", "image"],
             false,
         ),
         tool(
             "deployment_observe",
-            "Check a running Docker container against the staged digest and health evidence.",
-            json!({"change_id":change,"container":text(255)}),
+            "Check a running Docker container against the staged digest and health evidence. Set connection_id to queue on a saved Docker host.",
+            json!({"change_id":change,"container":text(255),"connection_id":connection}),
             &["change_id", "container"],
             false,
         ),
         tool(
             "deployment_rollout",
-            "Deploy a staged Docker replacement using the recorded digest and health checks.",
-            json!({"change_id":change,"previous":text(255),"replacement":text(255),"confirm":confirm}),
+            "Deploy a staged Docker replacement using the recorded digest and health checks. Set connection_id to queue on a saved Docker host.",
+            json!({"change_id":change,"previous":text(255),"replacement":text(255),"confirm":confirm,"connection_id":connection}),
             &["change_id", "previous", "replacement", "confirm"],
             true,
         ),
         tool(
             "deployment_rollback",
-            "Restore the recorded Docker predecessor after verifying its health.",
-            json!({"change_id":change,"confirm":confirm}),
+            "Restore the recorded Docker predecessor after verifying its health. Set connection_id to queue on the saved Docker host.",
+            json!({"change_id":change,"confirm":confirm,"connection_id":connection}),
             &["change_id", "confirm"],
             true,
         ),
@@ -174,6 +174,7 @@ pub(super) fn execute(
                 store,
                 connection,
                 arg(args, "operation"),
+                crate::kubernetes::discovery::check::MCP_ACTOR,
             )
             .map_err(|_| {
                 ToolError(
@@ -223,6 +224,7 @@ pub(super) fn execute(
                         .start()?,
                     id,
                     ACTOR,
+                    None,
                 )?,
             };
             match result {
@@ -237,18 +239,29 @@ pub(super) fn execute(
         "pull_request_publish" => {
             let base = arg(args, "base");
             let url = match store {
-                Store::Sqlite(db) => publication::publish(db, id, connection, base)?,
-                Store::Postgres(db) => publication::postgres::publish(db, id, connection, base)?,
+                Store::Sqlite(db) => publication::publish(db, id, connection, base, ACTOR)?,
+                Store::Postgres(db) => {
+                    publication::postgres::publish(db, id, connection, base, ACTOR)?
+                }
             };
-            Ok(json!({"url":url}))
+            Ok(url.response())
         }
         "pull_request_check" | "pull_request_merge" => {
             let check = name == "pull_request_check";
             match store {
-                Store::Sqlite(db) => publication::merge(db, id, connection, check)?,
-                Store::Postgres(db) => publication::postgres::merge(db, id, connection, check)?,
+                Store::Sqlite(db) => publication::merge(db, id, connection, check, ACTOR)?,
+                Store::Postgres(db) => {
+                    publication::postgres::merge(db, id, connection, check, ACTOR)?
+                }
             }
-            remediation(read, id)
+            let mut result = remediation(read, id)?;
+            if check {
+                let worker = publication::placed::view(read, id, publication::placed::CHECK_KIND)?;
+                if worker.is_object() {
+                    result["worker_merge_check"] = worker;
+                }
+            }
+            Ok(result)
         }
         "deployment_tracking_check" => {
             let result = match store {
@@ -260,8 +273,8 @@ pub(super) fn execute(
         "deployment_tracking_schedule" => tracking_schedule(store, id, args["enabled"] == true),
         "deployment_verify" => {
             let outcome = match store {
-                Store::Sqlite(db) => kubernetes::verify_iac(db, id, connection)?,
-                Store::Postgres(db) => kubernetes::postgres::verify(db, id, connection)?,
+                Store::Sqlite(db) => kubernetes::verify_iac_as(db, id, connection, ACTOR)?,
+                Store::Postgres(db) => kubernetes::postgres::verify(db, id, connection, ACTOR)?,
             };
             Ok(
                 json!({"runtime_verified":outcome == kubernetes::Outcome::Verified,"outcome":outcome}),
@@ -313,7 +326,32 @@ fn verify(store: &mut Store, read: &Connection<'_>, id: &str) -> ToolResult {
                 )?
                 .flatten();
             let patch = patch.ok_or(ToolError("No verified patch is available."))?;
-            match independent::verify(db, id, &patch)? {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut placement = json!({});
+            let transport = independent::verification_placement(
+                &Connection::Sqlite(&tx),
+                id,
+                &mut placement,
+                false,
+            )?;
+            if placement["placement_conflict"] == true {
+                return Err(ToolError(independent::WORKER_CHANGED).into());
+            }
+            if transport != "jobs" {
+                independent::enqueue_sqlite(&tx, id, &patch, ACTOR)?;
+                tx.commit()?;
+                return Ok(json!({"change_id":id,"independent_verification":"queued"}));
+            }
+            tx.commit()?;
+            match independent::verify(
+                db,
+                id,
+                &patch,
+                independent::VerificationAudit {
+                    actor: ACTOR,
+                    job: None,
+                },
+            )? {
                 independent::Outcome::Passed => "passed",
                 independent::Outcome::Unavailable(reason)
                 | independent::Outcome::Rejected(reason) => return Err(ToolError(reason).into()),
@@ -327,7 +365,7 @@ fn verify(store: &mut Store, read: &Connection<'_>, id: &str) -> ToolResult {
         }
         Store::Postgres(db) => {
             let mut tx = db.transaction()?;
-            if !independent::postgres::enqueue(&mut tx, id)? {
+            if !independent::postgres::enqueue(&mut tx, id, ACTOR)? {
                 return Err(ToolError("Choose a supported candidate awaiting approval.").into());
             }
             tx.commit()?;
@@ -340,10 +378,15 @@ fn verify(store: &mut Store, read: &Connection<'_>, id: &str) -> ToolResult {
 fn tracking_schedule(store: &mut Store, id: &str, enabled: bool) -> ToolResult {
     let at = if enabled { worker::now() } else { 0 };
     let saved = match store {
-        Store::Sqlite(db) => release_poll::set_schedule(db, id, at)?,
+        Store::Sqlite(db) => {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let saved = release_poll::set_schedule(&tx, id, at, ACTOR)?;
+            tx.commit()?;
+            saved
+        }
         Store::Postgres(db) => {
             let mut tx = db.transaction()?;
-            let saved = release_poll::postgres::set_schedule(&mut tx, id, at)?;
+            let saved = release_poll::postgres::set_schedule(&mut tx, id, at, ACTOR)?;
             tx.commit()?;
             saved
         }
@@ -361,6 +404,74 @@ fn docker_action(store: &mut Store, id: &str, name: &str, args: &Value) -> ToolR
         Outcome, StageOutcome,
         rollout::{self, ResultState},
     };
+    let connection = arg(args, "connection_id");
+    if name == "deployment_rollout" && !connection.is_empty() {
+        use crate::rollout_schedule::{Mutation, placed};
+        let request = placed::Request::immediate(
+            id,
+            connection,
+            [arg(args, "previous"), arg(args, "replacement")],
+            ACTOR,
+        );
+        let outcome = match store {
+            Store::Sqlite(db) => placed::enqueue_sqlite(db, &request)?,
+            Store::Postgres(db) => placed::enqueue_postgres(db, &request)?,
+        };
+        return match outcome {
+            Mutation::TargetCheckQueued { job } => {
+                Ok(json!({"change_id":id,"status":"target_check_queued","job":job}))
+            }
+            Mutation::Held { reason } => Err(ToolError(reason).into()),
+            _ => Err(ToolError("The Docker rollout was not queued.").into()),
+        };
+    }
+    if !connection.is_empty() {
+        let queued = match (name, store) {
+            ("deployment_stage", Store::Sqlite(db)) => deployment::placed_staging::enqueue_sqlite(
+                db,
+                id,
+                connection,
+                arg(args, "image"),
+                &crate::auth::docker_access::Request::local(ACTOR),
+            )?,
+            ("deployment_stage", Store::Postgres(db)) => {
+                deployment::placed_staging::enqueue_postgres(
+                    db,
+                    id,
+                    connection,
+                    arg(args, "image"),
+                    &crate::auth::docker_access::Request::local(ACTOR),
+                )?
+            }
+            ("deployment_observe", Store::Sqlite(db)) => {
+                deployment::placed_observation::enqueue_sqlite(
+                    db,
+                    id,
+                    connection,
+                    arg(args, "container"),
+                    &crate::auth::docker_access::Request::local(ACTOR),
+                )?
+            }
+            ("deployment_observe", Store::Postgres(db)) => {
+                deployment::placed_observation::enqueue_postgres(
+                    db,
+                    id,
+                    connection,
+                    arg(args, "container"),
+                    &crate::auth::docker_access::Request::local(ACTOR),
+                )?
+            }
+            ("deployment_rollback", Store::Sqlite(db)) => {
+                deployment::placed_rollback::enqueue_sqlite(db, id, connection, ACTOR)?
+            }
+            ("deployment_rollback", Store::Postgres(db)) => {
+                deployment::placed_rollback::enqueue_postgres(db, id, connection, ACTOR)?
+            }
+            _ => return Err(ToolError("This Docker action does not accept a saved host.").into()),
+        };
+        let job = queued.map_err(ToolError)?;
+        return Ok(json!({"change_id":id,"status":"queued","job":job}));
+    }
     match name {
         "deployment_stage" => {
             let image = arg(args, "image");
@@ -398,13 +509,13 @@ fn docker_action(store: &mut Store, id: &str, name: &str, args: &Value) -> ToolR
                 (Store::Postgres(db), false) => rollout::postgres::deploy(
                     db,
                     id,
-                    previous,
-                    replacement,
+                    [previous, replacement],
+                    None,
                     |_| true,
                     |_| Ok(true),
                 )?,
-                (Store::Sqlite(db), true) => rollout::rollback(db, id)?,
-                (Store::Postgres(db), true) => rollout::postgres::rollback(db, id)?,
+                (Store::Sqlite(db), true) => rollout::rollback_as(db, id, ACTOR)?,
+                (Store::Postgres(db), true) => rollout::postgres::rollback_as(db, id, ACTOR)?,
             };
             match result {
                 ResultState::Deployed => Ok(json!({"change_id":id,"runtime_verified":true})),

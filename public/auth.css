@@ -4,3 +4,5 @@
 .auth-shell .settings-form button { justify-self: start; }
 .auth-shell .panel > header h1 { font-size: 1.4rem; }
 .auth-provider-list { display: grid; gap: .5rem; padding-top: 1rem; margin-top: 1rem; border-top: 1px solid var(--line); }
+.auth-setup-command { margin-block: .75rem; }
+.auth-setup-command p { overflow-wrap: anywhere; }

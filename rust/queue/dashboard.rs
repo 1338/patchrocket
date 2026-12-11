@@ -10,7 +10,9 @@ use super::backlog;
 
 const PAGE_SIZE: i64 = 50;
 pub(crate) const RECENT_SECONDS: i64 = 45;
-const INVENTORY_STATES: &[&str] = &["queued", "running", "complete", "failed", "overdue"];
+const INVENTORY_STATES: &[&str] = &[
+    "queued", "running", "complete", "failed", "canceled", "overdue",
+];
 const INVENTORY_OPERATIONS: &[&str] = &["discover", "scan", "argo", "delivery", "docker-inventory"];
 const RELEASE_STATES: &[&str] = &[
     "blocked",
@@ -21,6 +23,21 @@ const RELEASE_STATES: &[&str] = &[
     "complete",
 ];
 
+fn waiting_docker_worker_update_needed(
+    db: &crate::database::read::Connection<'_>,
+    now: i64,
+    installation: Option<&str>,
+) -> crate::database::read::Result<bool> {
+    let transport = super::docker_request_queue(installation);
+    let waiting = db.one(
+        "SELECT id FROM rust_jobs WHERE queue_name=?1 AND finished_at IS NULL
+           AND available_at<=?2 AND (lease_until IS NULL OR lease_until<=?2) LIMIT 1",
+        &[&transport, &now],
+        |row| row.get::<_, i64>(0),
+    )?;
+    Ok(waiting.is_some() && super::docker_request_worker_update_needed(db, now, installation)?)
+}
+
 type Query = BTreeMap<String, String>;
 
 /// Build the existing Preact Queue response from durable records, without enabling mutating controls.
@@ -29,12 +46,17 @@ pub fn snapshot(
     query: &Query,
     now: i64,
     admin_actor: Option<&str>,
-) -> rusqlite::Result<Value> {
+) -> Result<Value, crate::approval::Error> {
     let tx = db.unchecked_transaction()?;
     let counts = backlog(&tx, now)?;
     let mut queues = Map::new();
     for (queue, transport, name) in [
         ("patches", "jobs", "Inventory, scans and remediation"),
+        (
+            crate::release_poll::QUEUE,
+            crate::release_poll::QUEUE,
+            "Release checks",
+        ),
         (
             "kubernetes_checks",
             "kubernetes_checks",
@@ -56,22 +78,74 @@ pub fn snapshot(
         queues.insert(queue.to_owned(), stats);
     }
     let terminal_failures = tx.query_row(
-        "SELECT count(*) FROM rust_jobs WHERE finished_at IS NOT NULL AND failure IS NOT NULL",
-        [],
+        "SELECT count(*) FROM rust_jobs WHERE finished_at IS NOT NULL AND failure NOT IN (?1, ?2, ?3)",
+        [
+            crate::deployment::placed_observation::CANCELED,
+            crate::release_poll::CANCELED,
+            crate::console_changes::inventory::archive::staging::CANCELED,
+        ],
         |row| row.get::<_, i64>(0),
     )?;
     queues.insert(
         "failed".to_owned(),
         json!({"name": "Failed messages", "transport": null, "total": counts.get("failed").map_or(0, |stats| stats.total) + terminal_failures}),
     );
-    let (workers, worker_transport, worker_page, worker_next) = workers(&tx, query, now)?;
+    let worker_installation = installation_filter(query);
+    let mut assigned_installations: Vec<_> = counts
+        .iter()
+        .filter_map(|(queue, stats)| {
+            let id = queue.strip_prefix("worker-installation:")?;
+            super::valid_installation(id).then_some((id, stats.total))
+        })
+        .collect();
+    assigned_installations.sort_by_key(|&(id, total)| (std::cmp::Reverse(total), id));
+    assigned_installations.truncate(50);
+    let assigned_installations: Vec<_> = assigned_installations
+        .into_iter()
+        .map(|(id, total)| json!({"id":id,"total":total}))
+        .collect();
+    let installation_backlog = (!worker_installation.is_empty()).then(|| {
+        counts
+            .get(&super::installation_queue(worker_installation))
+            .map_or_else(|| json!(super::QueueStats::default()), |stats| json!(stats))
+    });
+    let (workers, worker_transport, worker_page, worker_next) =
+        workers(&tx, query, now, worker_installation)?;
+    let installation_recent_workers = if worker_installation.is_empty() {
+        None
+    } else {
+        Some(tx.query_row(
+            "SELECT count(*) FROM operator_settings w
+             WHERE w.id LIKE 'worker-presence:%' AND coalesce(json_extract(w.data, '$.stopped'), 0) = 0
+               AND CAST(json_extract(w.data, '$.seen') AS INTEGER) >= ?1
+               AND json_extract(w.data, '$.installation_id') = ?2
+               AND (?3 = '' OR EXISTS (SELECT 1 FROM json_each(w.data, '$.transports') WHERE value = ?3))",
+            params![now - RECENT_SECONDS + 1, worker_installation, worker_transport],
+            |row| row.get::<_, i64>(0),
+        )?)
+    };
+    let needs_docker_worker_update = waiting_docker_worker_update_needed(
+        &crate::database::read::Connection::Sqlite(&tx),
+        now,
+        (!worker_installation.is_empty()).then_some(worker_installation),
+    )?;
     let mut response = json!({
         "queues": queues, "workers": workers, "workerTransport": worker_transport,
+        "workerInstallation": worker_installation,
+        "installationRecentWorkers": installation_recent_workers,
+        "installationBacklog": installation_backlog,
+        "needsDockerWorkerUpdate": needs_docker_worker_update,
+        "assignedInstallations": assigned_installations,
         "workerPage": worker_page, "workerNext": worker_next, "workerRecentSeconds": RECENT_SECONDS,
         "canManageSettings": false, "nativeInventorySettings": admin_actor.is_some(), "csrf": null,
         "remediationJobs": remediation_jobs(&tx, query, now)?,
         "releaseTrackers": release_trackers(&tx, query, now)?,
-        "scanScheduler": scheduler(&tx, "scan_schedules", "scan-scheduler", now)?,
+        "scheduledMerges": crate::publication::scheduled::queue_list(
+            &crate::database::read::Connection::Sqlite(&tx),
+            choice(query, "merge_state", &["pending", "attention", "closed"]),
+            value(query, "merge_id"), page(query, "merge_page"),
+        )?,
+        "scanScheduler": crate::asset_schedules::scheduler_summary(&tx, now)?,
         "connectionScans": connection_scan_summary(&tx, now)?,
         "scanSchedules": scan_schedules(&tx, query, now, admin_actor.is_some())?,
     });
@@ -86,6 +160,11 @@ pub fn snapshot(
             vm_package_jobs(&tx, query, now)?,
         );
     }
+    response["workerPools"] = crate::worker_pools::queue_availability(
+        &crate::database::read::Connection::Sqlite(&tx),
+        now,
+        &response,
+    )?;
     tx.commit()?;
 
     let version = format!("{:x}", Sha256::digest(response.to_string().as_bytes()));
@@ -180,21 +259,40 @@ fn list(
     Ok((rows, next))
 }
 
+fn installation_filter(query: &Query) -> &str {
+    let id = value(query, "worker_installation");
+    if id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        id
+    } else {
+        ""
+    }
+}
+
 fn workers<'a>(
     db: &Connection,
     query: &'a Query,
     now: i64,
+    installation: &str,
 ) -> rusqlite::Result<(Vec<Value>, &'a str, i64, bool)> {
-    let transport = choice(query, "worker_transport", &["jobs", "kubernetes_checks"]);
+    let transport = choice(
+        query,
+        "worker_transport",
+        &["jobs", "kubernetes_checks", crate::release_poll::QUEUE],
+    );
     let page = page(query, "worker_page");
     let mut statement = db.prepare(
         "SELECT id, data FROM operator_settings
          WHERE id LIKE 'worker-presence:%' AND CAST(json_extract(data, '$.seen') AS INTEGER) >= ?1
            AND (?2 = '' OR EXISTS (SELECT 1 FROM json_each(data, '$.transports') WHERE value = ?2))
+           AND (?4 = '' OR json_extract(data, '$.installation_id') = ?4)
          ORDER BY CAST(json_extract(data, '$.seen') AS INTEGER) DESC, id LIMIT 51 OFFSET ?3",
     )?;
     let mut workers = statement
-        .query_map(params![now - 86400, transport, offset(page)], |row| {
+        .query_map(params![now - 86400, transport, offset(page), installation], |row| {
             let id: String = row.get(0)?;
             let raw: String = row.get(1)?;
             let worker: Value = serde_json::from_str(&raw).map_err(|error| {
@@ -206,8 +304,11 @@ fn workers<'a>(
                 _ => "Heartbeat overdue",
             };
             Ok(json!({
-                "id": id, "host": worker["host"], "seen": worker["seen"], "stopped": worker["stopped"],
+                "id": id, "host": worker["host"], "pid": worker["pid"].as_u64(), "seen": worker["seen"], "stopped": worker["stopped"],
                 "transports": worker["transports"].as_array().cloned().unwrap_or_default(),
+                "tools": worker["tools"].as_object(),
+                "version": worker["version"].as_str(), "revision": worker["revision"].as_str(),
+                "installation_id": worker["installation_id"].as_str(),
                 "state": state,
             }))
         })?
@@ -221,14 +322,17 @@ const REMEDIATION_JOBS: &str = "
     SELECT c.id, COALESCE(json_extract(c.data, '$.title'), json_extract(c.data, '$.finding.advisory'), substr(c.id, 1, 8)) AS title,
            c.strategy, 'prepare' AS work, c.status AS stage,
            CASE WHEN c.status IN ('queued', 'failed') THEN c.status ELSE 'running' END AS state,
-           coalesce((SELECT a.created_at FROM audit a WHERE a.change_id = c.id ORDER BY a.id DESC LIMIT 1), c.created_at) AS updated_at
+           coalesce((SELECT a.created_at FROM audit a WHERE a.change_id = c.id ORDER BY a.id DESC LIMIT 1), c.created_at) AS updated_at,
+           (SELECT json_extract(j.payload,'$.worker_installation') FROM rust_jobs j
+            WHERE j.kind IN ('prepare-dependency','prepare-docker-base','prepare-executable','prepare-iac-image') AND json_extract(j.payload,'$.id')=c.id
+              ORDER BY j.id DESC LIMIT 1) AS worker_installation
       FROM changes c WHERE c.status IN ('queued', 'patching', 'verifying', 'adapting', 'failed')
     UNION ALL
     SELECT c.id, coalesce(json_extract(c.data, '$.title'), json_extract(c.data, '$.finding.advisory'), substr(c.id, 1, 8)),
            c.strategy, 'independent', NULL,
            CASE WHEN json_extract(j.data, '$.state') = 'running' AND CAST(json_extract(j.data, '$.lease_until') AS INTEGER) <= ?1
                 THEN 'interrupted' ELSE json_extract(j.data, '$.state') END,
-           json_extract(j.data, '$.updated_at')
+           json_extract(j.data, '$.updated_at'), NULL
       FROM changes c JOIN operator_settings j ON j.id = 'independent-verification:' || c.id
      WHERE c.status = 'awaiting_approval'
        AND CAST(json_extract(j.data, '$.patch_sha256') AS TEXT) = CAST(json_extract(c.data, '$.patch_sha256') AS TEXT)
@@ -242,7 +346,7 @@ const REMEDIATION_JOBS: &str = "
            CASE WHEN n.failure IS NOT NULL AND n.finished_at IS NOT NULL THEN 'failed'
                 WHEN n.claimed_at IS NULL THEN 'queued'
                 WHEN n.lease_until<=?1 THEN 'interrupted' ELSE 'running' END,
-           strftime('%Y-%m-%dT%H:%M:%S+00:00',coalesce(n.finished_at,n.claimed_at,n.available_at),'unixepoch')
+           strftime('%Y-%m-%dT%H:%M:%S+00:00',coalesce(n.finished_at,n.claimed_at,n.available_at),'unixepoch'), json_extract(n.payload,'$.worker_installation')
       FROM changes c JOIN rust_jobs n ON n.id=(
         SELECT max(native.id) FROM rust_jobs native WHERE native.kind='verify-dependency'
           AND json_extract(native.payload,'$.id')=c.id
@@ -297,37 +401,8 @@ fn remediation_jobs(db: &Connection, query: &Query, now: i64) -> rusqlite::Resul
     )
 }
 
-fn scheduler(db: &Connection, table: &str, key: &str, now: i64) -> rusqlite::Result<Value> {
-    let sql = match table {
-        "scan_schedules" => {
-            "SELECT count(*), min(s.next_at) FROM scan_schedules s JOIN assets a ON a.id = s.id WHERE s.next_at <= ?1 AND s.lease_until <= ?1"
-        }
-        "release_tracking" => {
-            "SELECT count(*), min(next_at) FROM release_tracking WHERE next_at > 0 AND next_at <= ?1 AND lease_until <= ?1"
-        }
-        _ => unreachable!("scheduler table is chosen by the Queue dashboard"),
-    };
-    let (count, oldest) = db.query_row(sql, [now], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-    })?;
-    let latest = db
-        .query_row(
-            "SELECT data FROM operator_settings WHERE id = ?1",
-            [key],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .and_then(|raw| serde_json::from_str::<Map<String, Value>>(&raw).ok())
-        .map(|mut fields| {
-            fields.retain(|name, _| {
-                ["started_at", "finished_at", "status", "counts"].contains(&name.as_str())
-            });
-            fields
-        });
-    Ok(json!({"due_count": count, "oldest_due": oldest, "latest": latest}))
-}
-
 fn release_trackers(db: &Connection, query: &Query, now: i64) -> rusqlite::Result<Value> {
+    use crate::release_poll::{NATIVE, POLLABLE};
     let state = choice(query, "release_state", RELEASE_STATES);
     let search = value(query, "release_q").trim();
     let needle = search.to_ascii_lowercase();
@@ -348,12 +423,17 @@ fn release_trackers(db: &Connection, query: &Query, now: i64) -> rusqlite::Resul
                  json_extract(f.data, '$.advisory'), substr(c.id, 1, 8)) AS title,
                coalesce(json_extract(c.data, '$.finding.advisory'), json_extract(f.data, '$.advisory')) AS advisory,
                r.next_at, {status} AS last_status,
+               (SELECT json_extract(j.payload,'$.worker_installation') FROM rust_jobs j
+                WHERE j.kind='poll-release' AND j.finished_at IS NULL AND json_extract(j.payload,'$.id')=r.id
+                ORDER BY j.id DESC LIMIT 1) AS worker_installation,
                json_extract(r.data, '$.result.stage') AS stage, json_extract(r.data, '$.result.checked_at') AS checked_at,
                CASE WHEN json_extract(r.data,'$.result.status')='verified' AND {status}='blocked' THEN '{incomplete}'
                     WHEN {status} IN ('blocked','waiting','closed')
                     THEN json_extract(r.data, '$.result.note') END AS note,
-               CASE WHEN r.lease_until > ?1 THEN 'running' WHEN r.next_at > 0 AND r.next_at <= ?1 THEN 'due'
-                    WHEN r.next_at > 0 THEN 'scheduled' WHEN {status} IN ('verified', 'closed') THEN 'complete'
+               CASE WHEN {status} IN ('verified','closed') THEN 'complete'
+                    WHEN NOT ({POLLABLE} AND {NATIVE}) THEN 'paused'
+                    WHEN r.lease_until > ?1 THEN 'running' WHEN r.next_at > 0 AND r.next_at <= ?1 THEN 'due'
+                    WHEN r.next_at > 0 THEN 'scheduled'
                     ELSE 'paused' END AS poll_state
             FROM release_tracking r JOIN changes c ON c.id = r.id LEFT JOIN findings f ON f.id = c.finding_id
         ) SELECT * FROM evidence
@@ -369,7 +449,7 @@ fn release_trackers(db: &Connection, query: &Query, now: i64) -> rusqlite::Resul
         &[&now, &state, &search, &exact, &pattern(search), &prefix, &offset(page)], &[])?;
     Ok(
         json!({"rows": rows, "state": state, "states": RELEASE_STATES, "search": search, "page": page, "next": next,
-        "poller": scheduler(db, "release_tracking", "release-poller", now)?}),
+        "poller": crate::release_poll::scheduler_summary(db, now)?}),
     )
 }
 
@@ -400,6 +480,8 @@ fn inventory_jobs(
     let (rows, next) = list(db, "
         WITH details AS (
             SELECT id, name, kind, json_extract(data, '$.status') AS status,
+               json_extract(data, '$.token') AS token,
+               json_extract(data, '$.inventory_cancellation') AS cancellation,
                json_extract(data, '$.operation') AS action, CAST(json_extract(data, '$.queued_at') AS TEXT) AS queued,
                CAST(json_extract(data, '$.finished_at') AS TEXT) AS finished,
                CASE WHEN ?2 THEN CAST(json_extract(data, '$.result') AS TEXT) END AS result,
@@ -414,11 +496,42 @@ fn inventory_jobs(
         ), inventory_jobs AS (
             SELECT *, CASE WHEN status IN ('queued', 'running') AND coalesce(CAST(queued AS INTEGER), 0) <= ?1
                           THEN 'overdue' ELSE status END AS state
-            FROM details WHERE status IN ('queued', 'running', 'complete', 'failed')
+            FROM details WHERE status IN ('queued', 'running', 'complete', 'failed', 'canceled')
               AND (?3 = '' OR action = ?3) AND (?4 = '' OR id = ?4)
               AND (lower(name) LIKE lower(?5) ESCAPE '!' OR id LIKE lower(?5) ESCAPE '!')
         )
-        SELECT * FROM inventory_jobs WHERE (?6 = '' OR state = ?6)
+        SELECT id, name, kind, status, action, queued, finished, result, has_failed_images, expires_at, state,
+               CASE WHEN status = 'canceled' THEN json_extract(cancellation, '$.worker') ELSE (
+                   SELECT CASE WHEN j.queue_name LIKE 'worker-pool:%'
+                               THEN json_extract(j.payload, '$.worker_installation')
+                               ELSE substr(j.queue_name, length('worker-installation:') + 1) END
+                   FROM rust_jobs j WHERE
+                     (j.queue_name LIKE 'worker-pool:%' OR
+                       (j.finished_at IS NULL AND j.queue_name LIKE 'worker-installation:%'))
+                     AND json_extract(j.payload, '$.connection_id') = current_job.id
+                     AND json_extract(j.payload, '$.token') = current_job.token
+                   ORDER BY j.id DESC LIMIT 1
+               ) END AS worker_installation,
+               CASE WHEN status = 'canceled' THEN json_extract(cancellation, '$.worker_pool') ELSE (
+                   SELECT json_extract(j.payload, '$.worker_pool') FROM rust_jobs j
+                   WHERE j.queue_name LIKE 'worker-pool:%'
+                     AND json_extract(j.payload, '$.connection_id') = current_job.id
+                     AND json_extract(j.payload, '$.token') = current_job.token
+                   ORDER BY j.id DESC LIMIT 1
+               ) END AS worker_pool,
+               CASE WHEN ?2 AND status = 'canceled' THEN CAST(json_extract(cancellation, '$.job') AS TEXT)
+                    WHEN ?2 AND (action = 'scan' OR kind = 'cloud' AND action = 'delivery') AND token IS NOT NULL THEN (
+                   SELECT CAST(j.id AS TEXT)
+                   FROM operational_audit a JOIN rust_jobs j ON j.id = json_extract(a.data, '$.job')
+                   WHERE (current_job.action = 'scan' AND a.kind IN ('on_demand_asset_scan','scheduled_asset_scan')
+                          OR current_job.kind = 'cloud' AND current_job.action = 'delivery' AND a.kind = 'cloud_delivery_discovery')
+                     AND a.created_at = CAST(current_job.queued AS INTEGER)
+                     AND json_extract(a.data, '$.outcome') = 'queued'
+                     AND json_extract(j.payload, '$.connection_id') = current_job.id
+                     AND json_extract(j.payload, '$.token') = current_job.token
+                   ORDER BY j.id DESC LIMIT 1
+               ) END AS audit_job
+        FROM inventory_jobs current_job WHERE (?6 = '' OR state = ?6)
         ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'overdue' THEN 2 ELSE 3 END,
                  coalesce(CAST(queued AS INTEGER), 0) DESC, id LIMIT 51 OFFSET ?7",
         &[&cutoff, &admin, &operation, &connection, &pattern(search), &state, &offset(page)],
@@ -464,7 +577,20 @@ const CONNECTION_SCANS: &str = "
              CASE WHEN ?2 AND kind = 'cluster' AND json_extract(data, '$.last_scan.status') = 'failed'
                        AND coalesce(json_extract(data, '$.last_scan.failed_images'), '[]') != '[]' THEN 1 ELSE 0 END AS has_failed_images,
              CASE WHEN active THEN queued END AS queued_at,
-             CASE WHEN active THEN status WHEN next_at <= ?1 THEN 'due' ELSE 'scheduled' END AS state
+             CASE WHEN active THEN status WHEN next_at <= ?1 THEN 'due' ELSE 'scheduled' END AS state,
+             CASE WHEN (kind IN ('registry','cluster') OR (kind='repository' AND json_extract(data, '$.last_discovery.status')='complete'))
+                     AND json_extract(data, '$.last_scan.status')='failed'
+                     AND (json_extract(data, '$.native_scan_schedule')=1 OR json_extract(data, '$.scheduled_worker_pool') IS NOT NULL)
+                  THEN 1 ELSE 0 END AS native_retry,
+             json_extract(data, '$.scheduled_worker_pool') AS schedule_worker_pool,
+             json_extract(data, '$.last_scan.worker_pool') AS retry_worker_pool,
+             CASE WHEN active THEN (
+                 SELECT json_extract(job.payload, '$.worker_pool') FROM rust_jobs job
+                 WHERE job.finished_at IS NULL AND job.queue_name LIKE 'worker-pool:%'
+                   AND json_extract(job.payload, '$.connection_id')=jobs.id
+                   AND json_extract(job.payload, '$.token')=json_extract(jobs.data, '$.token')
+                 ORDER BY job.id DESC LIMIT 1
+             ) END AS worker_pool
       FROM jobs
 ";
 
@@ -495,7 +621,7 @@ fn scan_schedules(
     let state = choice(
         query,
         "scan_state",
-        &["due", "running", "queued", "scheduled"],
+        &["due", "running", "queued", "scheduled", "inactive"],
     );
     let target = choice(query, "scan_target", &["asset", "connection"]);
     let result = choice(
@@ -513,12 +639,21 @@ fn scan_schedules(
                 json_extract(s.data, '$.outcome') AS outcome,
                 CAST(json_extract(s.data, '$.attempted_at') AS TEXT) AS checked_at,
                 CASE WHEN ?2 THEN CAST(json_extract(s.data, '$.failure_reason') AS TEXT) END AS failure_reason,
-                0 AS has_failed_images, NULL AS queued_at,
-                CASE WHEN s.lease_until > ?1 THEN 'running' WHEN s.next_at <= ?1 THEN 'due' ELSE 'scheduled' END AS state,
-                'asset' AS target_type
+                0 AS has_failed_images, CAST(json_extract(j.payload, '$.queued_at') AS INTEGER) AS queued_at,
+                CASE WHEN j.lease_until > ?1 THEN 'running' WHEN j.id IS NOT NULL THEN 'queued'
+                     WHEN s.lease_until > ?1 THEN 'running'
+                     WHEN a.kind NOT IN ('image','repository') OR coalesce(json_extract(s.data, '$.native') = 1, 0) = 0 THEN 'inactive'
+                     WHEN s.next_at <= ?1 THEN 'due' ELSE 'scheduled' END AS state,
+                'asset' AS target_type, coalesce(json_extract(s.data, '$.native') = 1, 0) AS native_retry,
+                NULL AS schedule_worker_pool, NULL AS retry_worker_pool,
+                json_extract(j.payload, '$.worker_pool') AS worker_pool
             FROM scan_schedules s JOIN assets a ON a.id = s.id
+            LEFT JOIN rust_jobs j ON j.id = (SELECT id FROM rust_jobs WHERE kind='scan-asset' AND finished_at IS NULL
+                AND json_extract(payload,'$.id')=s.id ORDER BY id DESC LIMIT 1)
             UNION ALL
-            SELECT connection.*, 'connection' FROM ({CONNECTION_SCANS}) connection
+            SELECT id,name,kind,next_at,operation,outcome,checked_at,failure_reason,has_failed_images,queued_at,state,
+                   'connection',native_retry,schedule_worker_pool,retry_worker_pool,worker_pool
+            FROM ({CONNECTION_SCANS}) connection
         ) schedules WHERE (?3 = '' OR state = ?3) AND (?4 = '' OR target_type = ?4)
           AND (CASE ?5 WHEN 'failed' THEN outcome = 'failed' WHEN 'successful' THEN outcome IN ('complete', 'passed')
                          WHEN 'unrecorded' THEN outcome IS NULL ELSE 1 END)
@@ -526,10 +661,10 @@ fn scan_schedules(
         ORDER BY CASE state WHEN 'due' THEN 0 WHEN 'running' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
                  next_at IS NULL, next_at, id, target_type LIMIT 51 OFFSET ?8"),
         &[&now, &admin, &state, &target, &result, &search_id, &pattern(search), &offset(page)],
-        &["has_failed_images"])?;
+        &["has_failed_images", "native_retry"])?;
     Ok(
         json!({"rows": rows, "page": page, "next": next, "state": state, "target": target,
-        "result": result, "search": search, "searchId": search_id}),
+        "result": result, "search": search, "searchId": search_id, "nativeRetry":true}),
     )
 }
 
@@ -545,7 +680,9 @@ fn connection_checks(
         choice(
             query,
             "check_state",
-            &["queued", "running", "complete", "passed", "failed"],
+            &[
+                "queued", "running", "complete", "passed", "failed", "canceled",
+            ],
         )
     } else {
         ""
@@ -559,15 +696,21 @@ fn connection_checks(
         WITH checks AS (
             SELECT id, data, json_extract(data, '$.status') AS status,
                    CAST(json_extract(data, '$.expires') AS INTEGER) AS expires_at,
-                   CASE WHEN json_extract(data, '$.status') = 'complete' AND CAST(json_extract(data, '$.result.passed') AS TEXT) IN ('0', 'false') THEN 'failed'
+                   CASE WHEN json_extract(data, '$.status') = 'complete' AND CAST(json_extract(data, '$.result.canceled') AS TEXT) IN ('1', 'true') THEN 'canceled'
+                        WHEN json_extract(data, '$.status') = 'complete' AND CAST(json_extract(data, '$.result.passed') AS TEXT) IN ('0', 'false') THEN 'failed'
                         WHEN json_extract(data, '$.status') = 'complete' AND CAST(json_extract(data, '$.result.passed') AS TEXT) IN ('1', 'true') THEN 'passed'
                         ELSE json_extract(data, '$.status') END AS outcome
             FROM operator_settings WHERE id LIKE 'kube-check:%' AND CAST(json_extract(data, '$.expires') AS INTEGER) > ?1
         )
         SELECT id, json_extract(data, '$.input.target') AS target, json_extract(data, '$.action') AS action,
+               json_extract(data, '$.worker_installation') AS worker_installation,
+               json_extract(data, '$.worker_pool') AS worker_pool, json_extract(data, '$.worker_pool_name') AS worker_pool_name,
                status, outcome, CAST(json_extract(data, '$.queued_at') AS TEXT) AS queued_at,
                CAST(json_extract(data, '$.checked_at') AS TEXT) AS checked_at,
-               CASE WHEN json_extract(data, '$.actor') = ?2 AND outcome = 'failed'
+               CASE WHEN json_extract(data, '$.actor') = ?2 AND outcome = 'passed'
+                    AND json_extract(data, '$.action') = 'repository'
+                    THEN json_extract(data, '$.result.revision') END AS repository_revision,
+               CASE WHEN json_extract(data, '$.actor') = ?2 AND outcome IN ('failed','canceled')
                     THEN CAST(coalesce(json_extract(data, '$.result.error'), json_extract(data, '$.result.message')) AS TEXT) END AS diagnostic
         FROM checks WHERE (?3 = '' OR id = ('kube-check:' || ?3)) AND (?4 = '' OR outcome = ?4)
         ORDER BY CASE outcome WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, expires_at DESC, id
@@ -718,7 +861,7 @@ mod tests {
             r#"INSERT INTO assets (id, kind, name, observed_at, data)
                 VALUES ('asset', 'repository', 'Example', 'today', '{}');
              INSERT INTO scan_schedules (id, next_at, lease_until, interval_seconds, data)
-                VALUES ('asset', 1, 0, 60, '{"outcome":"failed","failure_reason":"operator evidence"}');
+                VALUES ('asset', 1, 0, 60, '{"native":true,"outcome":"failed","failure_reason":"operator evidence"}');
              INSERT INTO changes (id, asset_id, finding_id, status, created_at, strategy, data)
                 VALUES ('aaaaaaaaaaaaaaaaaaaaaaaa', 'asset', 'finding', 'queued', 'today', 'composer', '{"title":"Recorded change"}');
              INSERT INTO inventory_connections (id, kind, name, data)
@@ -739,6 +882,15 @@ mod tests {
         )
         .unwrap();
         enqueue(&db, "patches", "fixture", &Value::Null, 30).unwrap();
+        let placed_worker = "a".repeat(32);
+        enqueue(
+            &db,
+            &crate::queue::installation_queue(&placed_worker),
+            "prepare-dependency",
+            &json!({"id":"aaaaaaaaaaaaaaaaaaaaaaaa","worker_installation":placed_worker}),
+            30,
+        )
+        .unwrap();
         record_heartbeat(
             &db,
             "worker-presence:fixture",
@@ -754,9 +906,14 @@ mod tests {
         assert_eq!(viewer["queues"]["patches"]["ready"], 1);
         assert_eq!(viewer["queues"]["patches"]["recent_workers"], 1);
         assert_eq!(viewer["workers"][0]["state"], "Recently seen");
+        assert_eq!(viewer["workers"][0]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(
             viewer["remediationJobs"]["rows"][0]["title"],
             "Recorded change"
+        );
+        assert_eq!(
+            viewer["remediationJobs"]["rows"][0]["worker_installation"],
+            placed_worker
         );
         assert_eq!(viewer["scanScheduler"]["due_count"], 1);
         assert_eq!(viewer["connectionScans"]["due_count"], 1);
@@ -770,6 +927,18 @@ mod tests {
         assert!(viewer["checks"][0]["diagnostic"].is_null());
         let admin = snapshot(&db, &query, 32, Some("operator")).unwrap();
         assert_eq!(admin["connections"][0]["result"], "operator evidence");
+        let legacy_hosts =
+            crate::linux_hosts::settings(&crate::database::read::Connection::Sqlite(&db), None)
+                .unwrap();
+        assert_eq!(
+            legacy_hosts["rows"][0]["last_package_scan"]["status"],
+            "failed"
+        );
+        assert_eq!(
+            legacy_hosts["rows"][0]["last_package_scan"]["result"],
+            "operator evidence"
+        );
+        assert!(legacy_hosts["rows"][0]["last_package_scan"]["job_id"].is_null());
         assert_eq!(admin["checks"][0]["diagnostic"], "diagnostic");
         assert_eq!(admin["canManageSettings"], false);
         assert!(admin["vmPackageJobs"]["rows"].is_array());
@@ -782,5 +951,33 @@ mod tests {
         query.insert("inventory_q".into(), "%".to_owned());
         let filtered = snapshot(&db, &query, 33, None).unwrap();
         assert!(filtered["connections"].as_array().unwrap().is_empty());
+
+        db.execute("UPDATE scan_schedules SET data='{}' WHERE id='asset'", [])
+            .unwrap();
+        query.clear();
+        query.insert("scan_target".into(), "asset".into());
+        let legacy = snapshot(&db, &query, 33, None).unwrap();
+        assert_eq!(legacy["scanScheduler"]["due_count"], 0);
+        assert_eq!(legacy["scanSchedules"]["rows"][0]["state"], "inactive");
+
+        db.execute(
+            "UPDATE scan_schedules SET data=?1 WHERE id='asset'",
+            [json!({"native":true}).to_string()],
+        )
+        .unwrap();
+        enqueue(
+            &db,
+            "jobs",
+            "scan-asset",
+            &json!({"id":"asset","manual":{}}),
+            33,
+        )
+        .unwrap();
+        let queued = snapshot(&db, &query, 33, None).unwrap();
+        assert_eq!(queued["scanScheduler"]["due_count"], 0);
+        assert_eq!(queued["scanSchedules"]["rows"][0]["state"], "queued");
+        let settings = crate::asset_schedules::data(&db, "asset", 1).unwrap();
+        assert_eq!(settings["scheduler"]["due_count"], 0);
+        assert_eq!(settings["rows"][0]["active"], true);
     }
 }

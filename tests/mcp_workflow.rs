@@ -59,6 +59,43 @@ fn mcp(directory: &Path, write: bool, calls: &[(&str, Value)]) -> Vec<Value> {
 }
 
 #[test]
+fn registry_configuration_records_the_mcp_actor_without_the_reference() {
+    let scratch = tempfile::tempdir().unwrap();
+    let directory = scratch.path();
+    run_cli(directory, &["bootstrap", "inventory.db"], "");
+    let settings = json!({"host":"registry.example.invalid","credential":"fixture:registry-pull"});
+    let replies = mcp(
+        directory,
+        true,
+        &[
+            ("registry_configure", settings.clone()),
+            ("registry_configure", settings),
+        ],
+    );
+    for reply in &replies[2..] {
+        assert_eq!(
+            reply["result"]["structuredContent"]["status"], "saved",
+            "{reply}"
+        );
+    }
+    let db = rusqlite::Connection::open(directory.join("inventory.db")).unwrap();
+    let (count, actor, data): (i64, String, String) = db
+        .query_row(
+            "SELECT count(*), min(actor), min(data) FROM operational_audit
+         WHERE kind='registry_host_credential_changed'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(actor, "local-mcp-operator");
+    assert_eq!(
+        serde_json::from_str::<Value>(&data).unwrap(),
+        json!({"host":"registry.example.invalid","action":"saved"})
+    );
+}
+
+#[test]
 fn rust_stdio_shares_inventory_checks_and_remediation_with_the_worker() {
     let scratch = tempfile::tempdir().unwrap();
     let directory = scratch.path();

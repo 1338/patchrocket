@@ -3,6 +3,7 @@ pub mod approval;
 pub mod asset_schedules;
 mod assignment;
 pub mod auth;
+mod campaigns;
 mod cluster_scan;
 pub mod cluster_settings;
 pub mod codex_fixture;

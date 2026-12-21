@@ -70,19 +70,29 @@ pub(crate) fn enqueue_sqlite(
     actor: &str,
 ) -> Result<Result<i64, &'static str>, Error> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = rollback_sqlite(&tx, id, connection, actor)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn rollback_sqlite(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    connection: &str,
+    actor: &str,
+) -> Result<Result<i64, &'static str>, Error> {
     let Plan {
         transport,
         payload,
         existing,
-    } = match plan(&Read::Sqlite(&tx), id, connection, actor, false)? {
+    } = match plan(&Read::Sqlite(tx), id, connection, actor, false)? {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),
     };
     let job = match existing {
         Some(job) => job,
-        None => queue::enqueue(&tx, &transport, KIND, &payload, crate::worker::now())?,
+        None => queue::enqueue(tx, &transport, KIND, &payload, crate::worker::now())?,
     };
-    tx.commit()?;
     Ok(Ok(job))
 }
 
@@ -93,32 +103,36 @@ pub(crate) fn enqueue_postgres(
     actor: &str,
 ) -> Result<Result<i64, &'static str>, Error> {
     let mut tx = db.transaction()?;
+    let result = rollback_postgres(&mut tx, id, connection, actor)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn rollback_postgres(
+    tx: &mut ::postgres::Transaction<'_>,
+    id: &str,
+    connection: &str,
+    actor: &str,
+) -> Result<Result<i64, &'static str>, Error> {
     tx.query_opt("SELECT id FROM changes WHERE id=$1 FOR UPDATE", &[&id])?;
     let Plan {
         transport,
         payload,
         existing,
-    } = match plan(
-        &Read::borrowed_generic(&mut tx),
-        id,
-        connection,
-        actor,
-        true,
-    )? {
+    } = match plan(&Read::borrowed_generic(tx), id, connection, actor, true)? {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),
     };
     let job = match existing {
         Some(job) => job,
         None => queue::enqueue_postgres(
-            &mut tx,
+            tx,
             &transport,
             KIND,
             &payload.to_string(),
             crate::worker::now(),
         )?,
     };
-    tx.commit()?;
     Ok(Ok(job))
 }
 

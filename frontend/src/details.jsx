@@ -1346,7 +1346,7 @@ export function FindingDetail({ data, csrf, canManageSettings }) {
         <header class="page-head">
             <div><div class="kicker">{finding.source} · {finding.active ? 'Detected' : 'Absent from last recorded result'}</div>
                 <h1>{title}</h1><p>{details.title}</p></div>
-            {['composer', 'npm'].includes(preparation?.strategy) &&
+            {['composer', 'npm', 'gomod'].includes(preparation?.strategy) &&
                 <PreparationForm preparation={preparation} token={csrf.prepare} buttonLabel="Prepare patch"/>}
             {imagePreparation && <SectionAnchor class="button" href="#prepare-patch" focusAnchor={revisit}>Prepare patch</SectionAnchor>}
             {data.package_update_url && <a class="button" href={data.package_update_url}>Review package update</a>}
@@ -2755,7 +2755,7 @@ function RemediationPlan({ strategy, plan, evidence, actions }) {
             ['Target version', plan.fixed],
         ];
     }
-    const lockfile = strategy === 'composer' ? 'composer.lock' : strategy === 'npm' ? 'package-lock.json' : 'Lockfile';
+    const lockfile = strategy === 'composer' ? 'composer.lock' : strategy === 'npm' ? 'package-lock.json' : strategy === 'gomod' ? 'go.sum' : 'Lockfile';
     const facts = [
         ...details,
         [binary ? 'Installed source commit' : 'Source commit', evidence.revision, true],
@@ -3064,7 +3064,7 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
         'candidate-patch': Boolean(urls.patch),
         'pull-request': Boolean(data.pull_request),
         'release-tracking': Boolean(data.release),
-        'docker-deployment': Boolean(data.docker_deployment || data.docker_rollback || !data.rollout?.staged_authorized && ['composer', 'npm', 'docker-base'].includes(change.strategy)
+        'docker-deployment': Boolean(data.docker_deployment || data.docker_rollback || !data.rollout?.staged_authorized && ['composer', 'npm', 'gomod', 'docker-base'].includes(change.strategy)
             && ['monitoring', 'deployed'].includes(change.status) && evidence.candidate_image),
         'runtime-verification': Boolean(data.rollout),
         'binary-installation': Boolean(binary && (latestInstallation || installationNotices?.length || urls.binary_download

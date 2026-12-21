@@ -51,7 +51,7 @@ const SELECT:&str="SELECT c.id,coalesce(json_extract(c.data,'$.title'),json_extr
     json_extract(c.data,'$.source_url'),r.data,r.lease_until,r.next_at,
     (SELECT json_extract(a.data,'$.url') FROM audit a WHERE a.change_id=c.id AND a.kind='export' ORDER BY a.id DESC LIMIT 1)
     FROM changes c LEFT JOIN release_tracking r ON r.id=c.id
-    WHERE c.status='approved' AND c.strategy IN ('docker-base','composer','npm')
+    WHERE c.status='approved' AND c.strategy IN ('docker-base','composer','npm','gomod')
       AND json_type(c.data,'$.image_verification')='object'";
 
 pub fn data(db: &Connection, edit: Option<&str>) -> Result<Value, Error> {
@@ -343,7 +343,7 @@ const POSTGRES_SELECT:&str="SELECT c.id,coalesce(c.data::jsonb->>'title',c.data:
     c.data::jsonb->>'source_url',r.data,r.lease_until,r.next_at,
     (SELECT a.data::jsonb->>'url' FROM audit a WHERE a.change_id=c.id AND a.kind='export' ORDER BY a.id DESC LIMIT 1)
     FROM changes c LEFT JOIN release_tracking r ON r.id=c.id
-    WHERE c.status='approved' AND c.strategy IN ('docker-base','composer','npm')
+    WHERE c.status='approved' AND c.strategy IN ('docker-base','composer','npm','gomod')
       AND jsonb_typeof(c.data::jsonb->'image_verification')='object'";
 
 pub(crate) fn data_postgres(db: &mut postgres::Client, edit: Option<&str>) -> Result<Value, Error> {

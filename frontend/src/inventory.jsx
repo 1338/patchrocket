@@ -1,3 +1,4 @@
+import { Campaigns } from './campaigns.jsx';
 import { Component } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { assetScanStates, assetScheduleStates, humanize, remediationStatus, remediationStrategy, Severity, Status } from './evidence-labels.jsx';
@@ -666,6 +667,7 @@ export function Fleet() {
         <header class="page-head"><div>
             <h1>Fleet</h1><p>Prioritize advisories by severity and observed running exposure.</p>
         </div></header>
+        <Campaigns/>
         <Resource resource={resource}>{data => <FleetReport data={data}/>}</Resource>
     </>;
 }

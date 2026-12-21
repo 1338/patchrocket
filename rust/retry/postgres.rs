@@ -2,7 +2,7 @@ use super::*;
 use crate::preparation::postgres::event;
 use ::postgres::{Client, Transaction};
 
-const FAILED: &str = "status='failed' AND (strategy IN ('composer','npm') OR
+const FAILED: &str = "status='failed' AND (strategy IN ('composer','npm','gomod') OR
     (strategy='iac-image' AND data::jsonb->>'native_iac_preparation'='true') OR
     (strategy='docker-base' AND data::jsonb->>'native_docker_base'='true') OR
     (strategy='standalone-binary' AND data::jsonb->>'native_executable'='true'))";

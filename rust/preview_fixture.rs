@@ -243,6 +243,41 @@ fn populate(
         "docker-scan-handoff" => docker_handoff(&mut store)?,
         "registry-cleanup-history" => registry_cleanup(&mut store)?,
         "finding-runtime" => finding_runtime(&mut store)?,
+        "fleet-campaign" => {
+            let deployment = store.asset(
+                "repository",
+                "gitops",
+                "Test deployment",
+                json!({"role":"infrastructure","infra_context":"cluster"}),
+            )?;
+            for (index, namespace) in ["web-test", "api-test", "web-production"]
+                .iter()
+                .enumerate()
+            {
+                let name = namespace.split('-').next().unwrap();
+                let file = format!("apps/{namespace}.yaml");
+                let hash = format!("{index:064x}");
+                let change = format!("{index:024x}");
+                let finding = store.finding(
+                    &deployment,
+                    &format!("PP-IMAGE-{index}"),
+                    "fixture/image",
+                    "HIGH",
+                )?;
+                store.change(&change,&deployment,&finding,"approved","iac-image",json!({
+                    "native_iac_preparation":true,"revision":"a".repeat(40),
+                    "source_url":"https://github.com/test/deploy.git","base_branch":"main",
+                    "candidate_image":format!("registry.example.test/{name}@sha256:{hash}"),"patch_sha256":hash,
+                    "plan":{"context":"cluster","namespace":namespace,"deployment":name,"container":"service","file":file,"fixed":"replacement"}
+                }))?;
+            }
+            for name in ["Billing", "Shipping"] {
+                let repo=store.asset("repository",name,name,json!({"path":format!("/fixture/{name}"),"revision":"a".repeat(40),"scan_source":SOURCE,"scanned_at":TIME}))?;
+                for (advisory, fixed) in [("PP-GO-A", "1.2.1"), ("PP-GO-B", "1.3.0")] {
+                    store.observation(&repo,SOURCE,TIME,true,json!({"advisory":advisory,"package":"example.org/db","version":"v1.2.0","fixed":fixed,"target":"go.mod","type":"gomod","severity":"HIGH"}))?;
+                }
+            }
+        }
         "finding-targets" => finding_targets(&mut store)?,
         "finding-sources" => inventory::provenance(&mut store, inventory::Provenance::Sources)?,
         "argo-sync-history" => inventory::argo_sync_history(&mut store, &"a".repeat(40))?,

@@ -3,21 +3,10 @@ use ::postgres::{Client, GenericClient, Transaction};
 use super::*;
 
 pub(crate) fn plan(db: &mut impl GenericClient, finding: &str) -> Result<Option<Plan>, Failure> {
-    let row = db.query_opt(
-        "SELECT a.id,a.data,f.data,f.source FROM findings f JOIN assets a ON a.id=f.asset_id
-         WHERE f.id=$1 AND f.active=1 AND a.kind='repository'",
-        &[&finding],
-    )?;
-    row.map(|row| {
-        plan_from_records(
-            row.try_get(0)?,
-            row.try_get(1)?,
-            row.try_get(2)?,
-            row.try_get(3)?,
-        )
-    })
-    .transpose()
-    .map(Option::flatten)
+    read_plan(
+        &crate::database::read::Connection::borrowed_generic(db),
+        finding,
+    )
 }
 
 pub(crate) fn enqueue(
@@ -37,14 +26,15 @@ pub(crate) fn enqueue(
     let Some(plan) = plan(tx, finding)? else {
         return Ok(None);
     };
-    if let Some(row) = tx.query_opt(
-        "SELECT id FROM changes WHERE finding_id=$1 AND strategy=$2
-         AND status IN ('queued','patching','verifying','awaiting_approval','approved','monitoring','deployed')
-         AND data::jsonb->>'revision'=$3 AND data::jsonb#>>'{plan,fixed}'=$4
-         AND data::jsonb->>'native_preparation'='true' ORDER BY created_at DESC LIMIT 1",
-        &[&finding, &plan.strategy, &plan.revision, &plan.fixed],
+    tx.query_one(
+        "SELECT id FROM assets WHERE id=$1 FOR UPDATE",
+        &[&plan.asset],
+    )?;
+    if let Some(id) = existing(
+        &crate::database::read::Connection::borrowed_generic(tx),
+        &plan,
     )? {
-        return Ok(Some(row.try_get(0)?));
+        return Ok(Some(id));
     }
     let id = random::<12>()?;
     let data = preparation_data(&plan).to_string();
@@ -77,11 +67,7 @@ pub(crate) fn enqueue(
 }
 
 pub(crate) fn settings(db: &mut Client) -> Result<Value, Failure> {
-    let Some(row) = db.query_opt("SELECT data FROM operator_settings WHERE id='worker'", &[])?
-    else {
-        return Ok(json!({"image":"patchrocket-worker:local","network":"none"}));
-    };
-    Ok(serde_json::from_str(row.try_get(0)?)?)
+    read_settings(&crate::database::read::Connection::borrowed_postgres(db))
 }
 
 fn timeout(db: &mut Client) -> Result<Duration, Failure> {
@@ -217,6 +203,11 @@ pub(crate) fn process(
     }
     let status = match result {
         Ok((patch, lock_hash, rounds)) => {
+            trace_source(
+                &crate::database::read::Connection::borrowed_generic(&mut tx),
+                &asset,
+                &mut data,
+            )?;
             data["patch_sha256"] = json!(digest(patch.as_bytes()));
             data["patch"] = json!(patch);
             data["lock_sha256"] = json!(lock_hash);

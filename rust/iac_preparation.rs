@@ -14,7 +14,7 @@ use yaml_rust2::{
     parser::{Event, Parser},
 };
 
-use crate::{queue, worker::git_bytes};
+use crate::queue;
 
 pub(crate) mod postgres;
 
@@ -2067,16 +2067,7 @@ fn committed_branch(target: &Target, path: &Path) -> Option<String> {
     if target.source_url.is_empty() {
         return None;
     }
-    let branch =
-        String::from_utf8(git_bytes(path, &["symbolic-ref", "--quiet", "HEAD"], 256).ok()?).ok()?;
-    let branch = branch
-        .trim_end()
-        .strip_prefix("refs/heads/")
-        .filter(|branch| crate::remote_git::valid_base(branch))?;
-    let revision =
-        String::from_utf8(git_bytes(path, &["rev-parse", "--verify", "HEAD^{commit}"], 256).ok()?)
-            .ok()?;
-    (revision.trim_end() == target.revision).then(|| branch.to_owned())
+    crate::committed::branch_at(path, &target.revision)
 }
 
 const CHECKOUT_SETTINGS: &str = "The managed deployment repository needs one matching discovered connection. Review the repository scope in Settings.";

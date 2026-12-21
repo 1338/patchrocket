@@ -114,16 +114,24 @@ fn plan(
 
 pub(crate) fn enqueue_sqlite(db: &mut Connection, request: &Request) -> Result<Mutation, Error> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let stage = deployment::load_stage_at(&tx, &request.change_id, "monitoring")?;
-    let plan = match plan(&Read::Sqlite(&tx), request, stage, false)? {
+    let result = target_sqlite(&tx, request)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn target_sqlite(
+    tx: &rusqlite::Transaction<'_>,
+    request: &Request,
+) -> Result<Mutation, Error> {
+    let stage = deployment::load_stage_at(tx, &request.change_id, "monitoring")?;
+    let plan = match plan(&Read::Sqlite(tx), request, stage, false)? {
         Ok(plan) => plan,
         Err(reason) => return held(reason),
     };
     let job = match plan.existing {
         Some(job) => job,
-        None => queue::enqueue(&tx, &plan.transport, KIND, &plan.payload, worker::now())?,
+        None => queue::enqueue(tx, &plan.transport, KIND, &plan.payload, worker::now())?,
     };
-    tx.commit()?;
     Ok(Mutation::TargetCheckQueued { job })
 }
 
@@ -132,26 +140,34 @@ pub(crate) fn enqueue_postgres(
     request: &Request,
 ) -> Result<Mutation, Error> {
     let mut tx = db.transaction()?;
+    let result = target_postgres(&mut tx, request)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn target_postgres(
+    tx: &mut ::postgres::Transaction<'_>,
+    request: &Request,
+) -> Result<Mutation, Error> {
     tx.query_opt(
         "SELECT id FROM changes WHERE id=$1 FOR UPDATE",
         &[&request.change_id],
     )?;
-    let stage = deployment::postgres::load_stage_at(&mut tx, &request.change_id, "monitoring")?;
-    let plan = match plan(&Read::borrowed_generic(&mut tx), request, stage, true)? {
+    let stage = deployment::postgres::load_stage_at(tx, &request.change_id, "monitoring")?;
+    let plan = match plan(&Read::borrowed_generic(tx), request, stage, true)? {
         Ok(plan) => plan,
         Err(reason) => return held(reason),
     };
     let job = match plan.existing {
         Some(job) => job,
         None => queue::enqueue_postgres(
-            &mut tx,
+            tx,
             &plan.transport,
             KIND,
             &plan.payload.to_string(),
             worker::now(),
         )?,
     };
-    tx.commit()?;
     Ok(Mutation::TargetCheckQueued { job })
 }
 

@@ -65,6 +65,10 @@ export const fixtureScenarios = {
         description: 'An installed test executable with a fixing commit and approved build attempts.',
         startPath: '/binaries?q=fixture-runner#executable-results',
     },
+    'fleet-campaign': {
+        description: 'Two repositories with overlapping Go advisories.',
+        startPath: '/app/fleet#campaigns',
+    },
     'finding-targets': {
         description: 'The same advisory and package recorded from several lockfiles, including a past detection.',
         startPath: '/findings?advisory=PP-TARGET-FIXTURE&observation=all#vulnerability-results',

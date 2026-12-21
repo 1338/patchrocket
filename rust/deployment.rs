@@ -867,7 +867,12 @@ fn candidate_from_records(
     }
     let mut advisories = vec![advisory.to_owned()];
     let provenance = match strategy.as_str() {
-        "composer" | "npm" => {
+        "composer" | "npm" | "gomod" => {
+            if let Some(covered) = data["plan"]["advisories"].as_array() {
+                advisories.extend(covered.iter().filter_map(Value::as_str).map(str::to_owned));
+                advisories.sort();
+                advisories.dedup();
+            }
             let Some(lock) = data["lock_sha256"].as_str().filter(|hash| digest(hash)) else {
                 return Ok(Err(StageOutcome::Held {
                     reason: "The approved change has no verified dependency lockfile.",
@@ -971,7 +976,9 @@ impl ApprovedCandidate {
                         "The rebuilt image is missing the verified lockfile SHA-256 label.",
                     );
                 }
-                let filename = if ecosystem == "npm" {
+                let filename = if ecosystem == "gomod" {
+                    "go.sum"
+                } else if ecosystem == "npm" {
                     "package-lock.json"
                 } else {
                     "composer.lock"

@@ -904,6 +904,7 @@ pub(crate) fn claim_transports(
         crate::linux_hosts::KIND,
         crate::linux_hosts::SCAN,
         crate::publication::scheduled::KIND,
+        crate::publication::grouped::KIND,
         crate::publication::placed::KIND,
         crate::publication::placed::CHECK_KIND,
         crate::release_poll::KIND,
@@ -1622,6 +1623,7 @@ fn work(db: &mut Client, installation_id: &str) -> Result<Option<Outcome>, Error
         "prepare-dependency" => crate::preparation::postgres::process(db, &job)?,
         "verify-dependency" => crate::independent::postgres::process(db, &job)?,
         crate::publication::scheduled::KIND => crate::publication::scheduled::postgres(db, &job)?,
+        crate::publication::grouped::KIND => crate::publication::grouped::postgres(db, &job)?,
         crate::publication::placed::KIND => crate::publication::placed::postgres(db, &job)?,
         crate::publication::placed::CHECK_KIND => {
             crate::publication::placed::check_postgres(db, &job)?
@@ -1687,6 +1689,12 @@ pub(crate) fn scan_schedules(db: &mut Client, limit: Option<i64>) -> Result<Valu
 fn run_schedulers(db: &mut Client, installation: &str) -> Result<(), Error> {
     use crate::queue::scheduler;
     scan_schedules(db, None)?;
+    if let Some(req) =
+        crate::campaigns::due(&crate::database::read::Connection::borrowed_postgres(db))?
+        && let Err(error) = crate::campaigns::postgres(db, &req, "fleet-scheduler")
+    {
+        eprintln!("Fleet preparation was held: {error}");
+    }
     scheduler::run(db, "rollout-scheduler", |db| {
         crate::rollout_schedule::postgres::run_due_for(db, Some(installation))
     })?;

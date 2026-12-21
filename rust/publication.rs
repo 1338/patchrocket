@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{remote_git, secrets};
 
+pub(crate) mod grouped;
 pub(crate) mod placed;
 pub(crate) mod postgres;
 pub(crate) mod scheduled;
@@ -70,6 +71,7 @@ struct Candidate {
     base: String,
     strategy: String,
     image_evidence: bool,
+    dependency_evidence: bool,
 }
 
 #[derive(PartialEq)]
@@ -210,7 +212,9 @@ impl Destination {
     }
 
     fn traced(&self, candidate: &Candidate) -> bool {
-        self.provider == "bitbucket" || candidate.strategy == "iac-image"
+        self.provider == "bitbucket"
+            || candidate.strategy == "iac-image"
+            || (candidate.dependency_evidence && !candidate.source.is_empty())
     }
 
     fn allowed(&self, candidate: &Candidate) -> bool {
@@ -221,7 +225,7 @@ impl Destination {
                     .branch
                     .as_ref()
                     .is_none_or(|branch| branch == &candidate.base)
-                && candidate.image_evidence)
+                && (candidate.image_evidence || candidate.dependency_evidence))
     }
 
     fn endpoint(&self) -> String {
@@ -344,6 +348,12 @@ fn candidate_from_records(
         body,
         source: text("source_url").into(),
         base: text("base_branch").into(),
+        dependency_evidence: matches!(strategy.as_str(), "gomod" | "composer" | "npm")
+            && data["native_preparation"] == true
+            && checks.get("Dependency rescan") == Some(&true)
+            && data["lock_sha256"]
+                .as_str()
+                .is_some_and(crate::linux_hosts::archives::valid_digest),
         image_evidence: data["image_verification"]
             .as_object()
             .is_some_and(|v| !v.is_empty()),
@@ -2423,5 +2433,38 @@ mod tests {
             dest.pr_url(&row, "main", "patchrocket/example", &head)
                 .is_none()
         );
+    }
+}
+
+#[test]
+fn bitbucket_dependency_publication_is_bound_to_the_rescanned_source_branch() {
+    let source = "https://bitbucket.org/example/service.git";
+    let dest = Destination::from_connection(
+        &json!({"target":source,"credential":"fixture:repo","branch":"main"}).to_string(),
+    )
+    .unwrap();
+    let data = json!({"revision":"a".repeat(40),"source_url":source,"base_branch":"main",
+        "patch":"verified","patch_sha256":format!("{:x}",Sha256::digest("verified")),
+        "native_preparation":true,"lock_sha256":"a".repeat(64)});
+    let candidate = |snapshot: &Value, label: &str| {
+        candidate_from_records(
+            "change",
+            snapshot.to_string(),
+            "gomod".into(),
+            [Ok(json!({"label":label,"passed":true}).to_string())],
+        )
+        .unwrap()
+        .unwrap()
+    };
+    assert!(dest.allowed(&candidate(&data, "Dependency rescan")));
+    assert!(!dest.allowed(&candidate(&data, "Go tests")));
+    for (field, other) in [
+        ("base_branch", "production"),
+        ("source_url", "https://bitbucket.org/example/deploy.git"),
+        ("lock_sha256", ""),
+    ] {
+        let mut changed = data.clone();
+        changed[field] = json!(other);
+        assert!(!dest.allowed(&candidate(&changed, "Dependency rescan")));
     }
 }

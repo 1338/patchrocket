@@ -268,7 +268,7 @@ For a PostgreSQL backup, save the database dump and the installation's `var/app-
 
 ## Rust port
 
-The Rust server runs the Preact dashboard on SQLite or PostgreSQL. It supports local and external sign-in, managed secrets, inventory and finding views, Composer and npm remediation, static GitOps image-pin preparation, Queue reads, local and managed HTTPS Git discovery and scanning, scoped Kubernetes workload discovery, scheduled image scans and verification, remote registry scans, local Docker staging and rollout, and MCP with optional write access. The Rust worker processes the native queue.
+The Rust server runs the Preact dashboard on SQLite or PostgreSQL. It supports local and external sign-in, managed secrets, inventory and finding views, Composer, npm and Go module remediation, static GitOps image-pin preparation, Queue reads, local and managed HTTPS Git discovery and scanning, scoped Kubernetes workload discovery, scheduled image scans and verification, remote registry scans, local Docker staging and rollout, and MCP with optional write access. The Rust worker processes the native queue.
 
 To try the native dashboard with a fresh SQLite database:
 
@@ -1130,6 +1130,14 @@ For create, update, and replacement plans with published ports, the check compar
 
 When the reviewed plan specifies a Docker health probe command, PatchRocket checks that Docker is using that command and reports it healthy. An explicit `NONE` requires the probe to be disabled. Audit records the result without the probe command or its arguments.
 
+### Go module remediation
+
+Register a local application checkout with a committed root `go.mod` and `go.sum`. Select a direct dependency with a stable fix. Vendored sources, replacement directives and multi-module workspaces require a separate build process. Under **Settings → Policy and rollout**, allow **Go modules** in the repository policy and select a compatible Go worker image under **Fleet policy**. If the image field is empty, the normal worker image must contain Go. The selected image must be available locally on the worker. Use **Settings → Connections** to select the sandbox resolver network.
+
+Queue a finding from the dashboard or use `patchrocket change queue FINDING_ID --strategy=gomod`. PatchRocket resolves the selected version, tidies the module and checks the resulting files. It downloads dependencies with the resolver network, then verifies modules and runs `go test -mod=readonly -count=1 ./...` in a network-isolated sandbox with read-only project files. It rescans the candidate before requesting approval. Independent verification reconstructs the patch against the scanned commit and repeats the checks. Review all transitive dependency changes in the diff.
+
+For Docker staging, preserve the verified `go.sum` in the rebuilt image and supply the candidate, patch and lock path labels described below. Trivy must identify the affected module in a compiled Go binary.
+
 ### npm remediation
 
 Use a single-package Node.js project with `package-lock.json` v2/v3, a direct affected dependency, and a real `npm test` script. For a standalone package inside a larger local repository, set **Repository subdirectory** under **Settings → Connections** to the directory containing both package files. The worker tests only the committed subtree and records repository-relative paths in the patch. Projects that rely on a parent workspace lockfile need a separate workflow.
@@ -1161,7 +1169,7 @@ Search the execution timeline for check names, outcomes, or verification output 
 The **Remediation plan** shows the recorded version or source changes and any available artifact digests. Open **Original finding** to review the finding that started the attempt. **Back to plan** returns to the same link with the timeline filters and the attempt’s list context intact.
 
 ```sh
-target/release/patchrocket policy configure REPOSITORY_ID --allow=composer --allow=npm --allow=docker-base --independent
+target/release/patchrocket policy configure REPOSITORY_ID --allow=composer --allow=npm --allow=gomod --allow=docker-base --independent
 target/release/patchrocket policy verify CHANGE_ID
 target/release/patchrocket change approve CHANGE_ID
 ```
@@ -1216,6 +1224,35 @@ target/release/patchrocket release rollback CHANGE_ID
 Append `--connection DOCKER_HOST_ID` to `release deploy` or set `connection_id` on MCP `deployment_rollout` to queue a target check on the assigned worker. The swap becomes due as soon as the worker verifies the pair. For a maintenance window or canary dependency, use a rollout schedule. The rollout waits for the new container to become healthy before stopping the previous one. Rollback starts and checks the retained previous container before stopping the replacement. Add `--connection DOCKER_HOST_ID` to queue rollback on the worker for a saved host that matches the recorded daemon and context. The command returns `rollback_queued` and the queue job ID. Use the remediation timeline to see the observed outcome. Running a container and switching traffic are separate operations. If a load balancer routes requests, provision that behavior as part of the deployment.
 
 ## Fleet planning
+
+### Fleet campaigns
+
+Use **Fleet → Campaigns → New campaign** to review work before dispatch. Administrators can create and run campaigns. Accounts with unrestricted audit access can inspect the records. Each campaign retains its original scope, review decisions, attempts and individual outcomes. Open a member to review its patch and evidence. **Download audit record** includes the campaign history, checks, approvals, publication receipt and observed runtime evidence as JSON.
+
+**Dependency update** selects one package across up to 100 repositories. PatchRocket combines active, fixable advisories for the same source, ecosystem, project, installed version and package. It selects the highest of their minimum stable fixes. The worker must pass the project checks and clear every selected advisory on rescan. Existing matching changes are reused. Each distinct project revision retains its own review. A changed selection requires another preview. **Retry failed preparations** creates linked attempts only where the original evidence still matches.
+
+To run this preparation on a schedule, open **Settings → Policy and rollout → Fleet policy**. Choose a package, explicitly select repositories, choose an interval and enable recurring preparation. The worker checks active findings from the latest scans. Configure recurring scans separately under **Settings → Scanning**. Scheduled preparation starts disabled and never approves, publishes or deploys a change.
+
+**Grouped GitOps pull request** combines approved image pin changes to distinct files in one repository, branch, revision and cluster context. By default, each namespace is independent. In **Fleet policy**, an administrator can give a shared approval group a name, select its deployment repository and cluster context, then list the exact namespaces that can ship together. Keep environments with different rollout requirements in separate groups. A namespace may belong to one group per repository and context.
+
+Review the selected changes, create the campaign, choose the managed repository connection and select **Publish grouped pull request**. The assigned worker rechecks every patch digest, passing checks, approval, applicable mapping and policy. All changes must use the same worker route. PatchRocket applies the combined patch against the verified base and opens one GitHub or Bitbucket pull request. The branch and history identify the campaign. The worker records the provider-confirmed head for each member. Use the repository's merge process for this grouped pull request. No individual change can authorize a grouped merge. Observe each affected Kubernetes deployment through its remediation to record runtime verification.
+
+**Docker rollout** uses individually approved and staged images on discovered hosts with assigned workers. Select targets in order and supply each current and replacement container. Under **Fleet policy**, set the canary count, subsequent batch size and total number of allowed failures. A new campaign snapshots these limits. Dispatch the canaries, then start each successive batch after reviewing the preceding outcomes. Every canary must be healthy at the staged digest. An unfinished target or an exceeded failure limit holds further batches. Failed target checks can be retried. **Roll back deployed targets** queues rollback through the recorded host and retained container for verified deployments and stops further batches. Check the per-target history for rollback evidence.
+
+For automation, run `patchrocket fleet campaigns [PAGE]` for status and eligible inputs. The command `patchrocket fleet campaign REQUEST.json` accepts the same actions as the dashboard. For example, preview a dependency update with this request.
+
+```json
+{
+  "action": "preview",
+  "mode": "dependency",
+  "package": "example.org/db",
+  "repositories": ["REPOSITORY_ASSET_ID"]
+}
+```
+
+Check the proposed members and their revisions. To submit, set `action` to `create` and add the returned `review` value to the same request. Replaying a matching request returns the existing campaign. To retry failed preparations, send `{"action":"retry","id":"CAMPAIGN_ID"}`.
+
+### Advisory reports and plans
 
 Open **Fleet** or run `target/release/patchrocket fleet report`. The report groups advisories by ecosystem and package, counts running containers whose observed image matches a finding by inventory record or digest, shows associated repositories, and aggregates monthly remediation outcomes. Shared dependencies come from SBOM package identifiers. The priority order uses severity, observed running exposure, and whether a fix is available.
 

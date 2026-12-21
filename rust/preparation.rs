@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{compatibility, queue, scanner, worker::git_bytes};
 
+mod go;
 pub(crate) mod postgres;
 
 pub(crate) type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -33,6 +34,7 @@ pub struct Plan {
     asset: String,
     source: String,
     finding: Value,
+    advisories: Vec<String>,
     editable: Vec<String>,
     demo: bool,
 }
@@ -57,7 +59,9 @@ impl Plan {
     }
 
     fn files(&self) -> [&'static str; 2] {
-        if self.strategy == "npm" {
+        if self.strategy == "gomod" {
+            ["go.mod", "go.sum"]
+        } else if self.strategy == "npm" {
             ["package.json", "package-lock.json"]
         } else {
             ["composer.json", "composer.lock"]
@@ -79,12 +83,87 @@ pub(crate) fn dependency_scope<'a>(
 }
 
 pub fn plan(db: &Connection, finding: &str) -> Result<Option<Plan>, Failure> {
-    let Some((id, evidence, raw, source)) = db.query_row(
+    read_plan(&crate::database::read::Connection::Sqlite(db), finding)
+}
+
+pub(crate) fn read_plan(
+    db: &crate::database::read::Connection<'_>,
+    finding: &str,
+) -> Result<Option<Plan>, Failure> {
+    let Some((id, evidence, raw, source)) = db.one(
         "SELECT a.id, a.data, f.data, f.source FROM findings f JOIN assets a ON a.id = f.asset_id
-         WHERE f.id = ?1 AND f.active = 1 AND a.kind = 'repository'", [finding],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
-    ).optional()? else { return Ok(None); };
-    plan_from_records(id, &evidence, &raw, source)
+         WHERE f.id = ? AND f.active = 1 AND a.kind = 'repository'",
+        &[&finding],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?
+    else {
+        return Ok(None);
+    };
+    hydrate(db, plan_from_records(id, &evidence, &raw, source)?)
+}
+
+fn minimum_fix(raw: &str, installed: &Version) -> Option<(Version, String)> {
+    raw.split(',')
+        .map(str::trim)
+        .filter_map(|value| {
+            let parsed = version(value)?;
+            (&parsed > installed && parsed.pre.is_empty() && parsed.build.is_empty())
+                .then(|| (parsed, value.to_owned()))
+        })
+        .min()
+}
+
+fn hydrate(
+    db: &crate::database::read::Connection<'_>,
+    plan: Option<Plan>,
+) -> Result<Option<Plan>, Failure> {
+    let Some(mut plan) = plan else {
+        return Ok(None);
+    };
+    let installed = version(&plan.installed).ok_or("Invalid installed version.")?;
+    if !plan.demo {
+        let others = db.query(
+            "SELECT data FROM findings WHERE asset_id=? AND active=1 AND source=?
+             AND json_extract(data, '$.package')=? AND json_extract(data, '$.version')=?
+             AND json_extract(data, '$.type')=? ORDER BY id",
+            &[
+                &plan.asset,
+                &plan.source,
+                &plan.package,
+                &plan.installed,
+                &plan.strategy,
+            ],
+            |r| Ok(serde_json::from_str::<Value>(&r.get::<_, String>(0)?)?),
+        )?;
+        for other in others {
+            if other["target"] != plan.finding["target"] {
+                continue;
+            }
+            let Some(name) = other["advisory"].as_str().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let Some((v, fixed)) = other["fixed"]
+                .as_str()
+                .and_then(|raw| minimum_fix(raw, &installed))
+            else {
+                continue;
+            };
+            if Some(v) > version(&plan.fixed) {
+                plan.fixed = fixed;
+            }
+            plan.advisories.push(name.into());
+        }
+    }
+    plan.advisories.sort();
+    plan.advisories.dedup();
+    Ok(Some(plan))
 }
 
 fn plan_from_records(
@@ -106,6 +185,7 @@ fn plan_from_records(
     };
     let strategy = match data["type"].as_str() {
         Some("npm") => "npm",
+        Some("gomod") => "gomod",
         Some("composer") => "composer",
         _ => return Ok(None),
     };
@@ -116,6 +196,17 @@ fn plan_from_records(
     let Ok(subdirectory) = dependency_scope(strategy, &asset) else {
         return Ok(None);
     };
+    let expected = match strategy {
+        "gomod" => "go.mod",
+        "npm" => "package-lock.json",
+        _ => "composer.lock",
+    };
+    if data["target"].as_str().is_some_and(|target| {
+        target != expected
+            && subdirectory.is_none_or(|scope| target != format!("{scope}/{expected}"))
+    }) {
+        return Ok(None);
+    }
     if asset["role"] == "infrastructure"
         || !valid_package(strategy, package)
         || !Path::new(path).is_absolute()
@@ -127,16 +218,7 @@ fn plan_from_records(
     let Some(installed_version) = version(installed) else {
         return Ok(None);
     };
-    let Some((_, fixed)) = fixed
-        .split(',')
-        .map(str::trim)
-        .filter_map(|value| {
-            let parsed = version(value)?;
-            (parsed > installed_version && parsed.pre.is_empty() && parsed.build.is_empty())
-                .then_some((parsed, value.to_owned()))
-        })
-        .min()
-    else {
+    let Some((_, fixed)) = minimum_fix(fixed, &installed_version) else {
         return Ok(None);
     };
     Ok(Some(Plan {
@@ -149,6 +231,7 @@ fn plan_from_records(
         revision: revision.into(),
         asset: id,
         source,
+        advisories: vec![data["advisory"].as_str().unwrap_or_default().into()],
         finding: data,
         demo,
         editable: asset["editable"]
@@ -182,6 +265,7 @@ fn valid_package(strategy: &str, package: &str) -> bool {
             })
     }
     match (strategy, package.split_once('/')) {
+        ("gomod", _) => crate::committed::relative_path(package) && package.contains('/'),
         ("npm", None) => segment(package),
         ("npm", Some((scope, name))) => {
             scope.strip_prefix('@').is_some_and(segment) && segment(name)
@@ -202,7 +286,7 @@ pub(crate) fn preparation_data(plan: &Plan) -> Value {
     json!({
         "native_preparation":true,"subdirectory":plan.subdirectory,"editable":plan.editable,"demo":plan.demo,"repository":plan.path,"revision":plan.revision,
         "finding":plan.finding,"source":plan.source,"plan":{"package":plan.package,"installed":plan.installed,
-        "fixed":plan.fixed,"files":plan.repository_files()}
+        "fixed":plan.fixed,"files":plan.repository_files(),"advisories":plan.advisories}
     })
 }
 
@@ -234,10 +318,32 @@ fn retry_from_plan(plan: &Plan, asset: &str, strategy: &str, previous: &Value) -
         ]
         .iter()
         .all(|key| data[key] == previous[key])
+        && (previous["plan"]["advisories"].is_null() && plan.advisories.len() == 1
+            || data["plan"]["advisories"] == previous["plan"]["advisories"])
         && ["package", "installed", "fixed", "files"]
             .iter()
             .all(|key| data["plan"][key] == previous["plan"][key]))
     .then_some(data)
+}
+
+fn existing(
+    db: &crate::database::read::Connection<'_>,
+    plan: &Plan,
+) -> Result<Option<String>, Failure> {
+    let snapshot = preparation_data(plan);
+    let rows=db.query("SELECT id,data FROM changes WHERE asset_id=? AND strategy=? AND status IN
+    ('queued','patching','verifying','awaiting_approval','approved','monitoring','deployed') AND json_extract(data, '$.revision')=? AND json_extract(data, '$.plan.package')=? ORDER BY created_at DESC,id",
+    &[&plan.asset,&plan.strategy,&plan.revision,&plan.package],|row|Ok((row.get::<_,String>(0)?,serde_json::from_str::<Value>(&row.get::<_,String>(1)?)?)))?;
+    Ok(rows
+        .into_iter()
+        .find(|(_, d)| {
+            d["native_preparation"] == true
+                && d["finding"]["target"] == snapshot["finding"]["target"]
+                && d["source"] == snapshot["source"]
+                && d["subdirectory"] == snapshot["subdirectory"]
+                && d["plan"] == snapshot["plan"]
+        })
+        .map(|(id, _)| id))
 }
 
 pub fn enqueue(
@@ -248,17 +354,7 @@ pub fn enqueue(
     let Some(plan) = plan(tx, finding)? else {
         return Ok(None);
     };
-    let existing: Option<String> = tx
-        .query_row(
-            "SELECT id FROM changes WHERE finding_id = ?1 AND strategy = ?2 AND status IN
-           ('queued','patching','verifying','awaiting_approval','approved','monitoring','deployed')
-           AND json_extract(data, '$.revision') = ?3 AND json_extract(data, '$.plan.fixed') = ?4
-           AND json_extract(data, '$.native_preparation') = 1 ORDER BY created_at DESC LIMIT 1",
-            params![finding, plan.strategy, plan.revision, plan.fixed],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(id) = existing {
+    if let Some(id) = existing(&crate::database::read::Connection::Sqlite(tx), &plan)? {
         return Ok(Some(id));
     }
     let id = random::<12>()?;
@@ -283,6 +379,43 @@ pub fn enqueue(
         json!({"to":"queued","note":"Dependency patch queued.","actor":actor}),
     )?;
     Ok(Some(id))
+}
+
+// Trace local checkouts only when the worker can witness the branch at the
+// scanned commit. A canonical URL alone never establishes a publication base.
+fn trace_source(
+    db: &crate::database::read::Connection<'_>,
+    asset: &str,
+    data: &mut Value,
+) -> Result<(), Failure> {
+    let Some(raw) = db.one(
+        "SELECT data FROM assets WHERE id=? AND kind='repository'",
+        &[&asset],
+        |r| r.get::<_, String>(0),
+    )?
+    else {
+        return Ok(());
+    };
+    let repository: Value = serde_json::from_str(&raw)?;
+    let Some(origin) = repository["canonical_url"]
+        .as_str()
+        .and_then(crate::remote_git::origin)
+    else {
+        return Ok(());
+    };
+    if data["demo"] == true
+        || data["revision"] != repository["revision"]
+        || data["repository"] != repository["path"]
+    {
+        return Ok(());
+    }
+    if let (Some(path), Some(revision)) = (data["repository"].as_str(), data["revision"].as_str())
+        && let Some(base) = crate::committed::branch_at(Path::new(path), revision)
+    {
+        data["source_url"] = json!(origin);
+        data["base_branch"] = json!(base);
+    }
+    Ok(())
 }
 
 pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static str, Failure> {
@@ -376,6 +509,11 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
                 event(&tx, id, kind, evidence)?;
             }
             let mut data = data;
+            trace_source(
+                &crate::database::read::Connection::Sqlite(&tx),
+                &asset,
+                &mut data,
+            )?;
             data["patch_sha256"] = json!(digest(patch.as_bytes()));
             data["patch"] = json!(patch);
             data["lock_sha256"] = json!(lock_hash);
@@ -479,6 +617,28 @@ fn candidate(
     let [manifest, lock] = plan.files();
     let original_manifest = read_regular(&work.join(manifest))?;
     let original_lock = read_regular(&work.join(lock))?;
+    if plan.strategy == "gomod" {
+        go::prepare(config, &work, plan, evidence)?;
+        let mut checks = vec![];
+        let result = verify_checks(timeout, config, &work, plan, &mut checks);
+        evidence.extend(
+            checks
+                .into_iter()
+                .map(|(label, passed)| ("check", json!({"label":label,"passed":passed,"round":0}))),
+        );
+        result?;
+        let updated = read_regular(&work.join(manifest))?;
+        let sum = read_regular(&work.join(lock))?;
+        let old = BTreeMap::from([
+            (manifest.to_owned(), original_manifest),
+            (lock.to_owned(), original_lock),
+        ]);
+        let new = BTreeMap::from([
+            (manifest.to_owned(), updated),
+            (lock.to_owned(), sum.clone()),
+        ]);
+        return Ok((diff_files(&diff, old, new)?, digest(&sum), 0));
+    }
     let mut source: Value = serde_json::from_slice(&original_manifest)?;
     if locked_version(plan, &original_lock)?
         .as_deref()
@@ -637,22 +797,34 @@ fn candidate(
         );
         files.insert(name, revised.into_bytes());
     }
+    Ok((
+        diff_files(&diff, originals, files)?,
+        digest(&revised_lock),
+        round,
+    ))
+}
+
+fn diff_files(
+    diff: &Path,
+    originals: BTreeMap<String, Vec<u8>>,
+    files: BTreeMap<String, Vec<u8>>,
+) -> Result<String, Failure> {
     for (name, original) in &originals {
         let path = diff.join(name);
         fs::create_dir_all(path.parent().ok_or("Missing diff directory.")?)?;
         fs::write(path, original)?;
     }
-    git(&diff, &["init", "--quiet"])?;
+    git(diff, &["init", "--quiet"])?;
     let names = originals.keys().map(String::as_str).collect::<Vec<_>>();
     let mut add = vec!["add", "--"];
     add.extend(names.iter().copied());
-    git(&diff, &add)?;
+    git(diff, &add)?;
     for (name, revised) in files {
         fs::write(diff.join(name), revised)?;
     }
     let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--binary", "--"];
     args.extend(names);
-    let patch = git(&diff, &args)?;
+    let patch = git(diff, &args)?;
     let patch = String::from_utf8(patch)?;
     if patch.len() > 300_000 {
         return Err("The candidate patch exceeds the review size limit.".into());
@@ -660,7 +832,7 @@ fn candidate(
     if patch.is_empty() {
         return Err("The resolver produced no candidate patch.".into());
     }
-    Ok((patch, digest(&revised_lock), round))
+    Ok(patch)
 }
 
 pub(crate) fn checkout(
@@ -729,7 +901,9 @@ fn verify_checks(
     let [manifest, lock] = plan.files();
     let revised_manifest = read_regular(&work.join(manifest))?;
     let revised_lock = read_regular(&work.join(lock))?;
-    if plan.strategy == "npm" {
+    if plan.strategy == "gomod" {
+        go::verify(config, work, plan, checks)?;
+    } else if plan.strategy == "npm" {
         check(
             checks,
             "npm ci",
@@ -805,10 +979,10 @@ fn verify_checks(
             )
         })?
     };
-    let passed = !report.contains_advisory(
-        plan.finding["advisory"].as_str().unwrap_or_default(),
-        &plan.package,
-    );
+    let passed = plan
+        .advisories
+        .iter()
+        .all(|advisory| !report.contains_advisory(advisory, &plan.package));
     check(checks, "Dependency rescan", passed)?;
     if checks.iter().any(|(_, passed)| !passed) {
         return Err("Required repository verification checks failed.".into());
@@ -840,6 +1014,7 @@ fn verify_candidate_with(
     };
     let strategy = match strategy {
         "npm" => "npm",
+        "gomod" => "gomod",
         "composer" => "composer",
         _ => return Err("Unsupported independent verification strategy.".into()),
     };
@@ -880,6 +1055,15 @@ fn verify_candidate_with(
         asset: String::new(),
         source: String::new(),
         finding: json!({"advisory":advisory}),
+        advisories: {
+            let mut list = vec![advisory.to_owned()];
+            if !data["plan"]["advisories"].is_null() {
+                list.extend(serde_json::from_value::<Vec<String>>(
+                    data["plan"]["advisories"].clone(),
+                )?);
+            }
+            list
+        },
         demo,
         editable: Vec::new(),
     };
@@ -900,7 +1084,8 @@ fn verify_candidate_with(
     )?;
     let lock = read_regular(&work.join(plan.files()[1]))?;
     if data["lock_sha256"] != digest(&lock)
-        || locked_version(&plan, &lock)?.as_deref().and_then(version) != version(fixed)
+        || (strategy != "gomod"
+            && locked_version(&plan, &lock)?.as_deref().and_then(version) != version(fixed))
     {
         return Err("Patched lockfile does not match the recorded candidate.".into());
     }
@@ -975,18 +1160,19 @@ fn read_regular(path: &Path) -> Result<Vec<u8>, Failure> {
 }
 
 pub fn worker_settings(db: &Connection) -> Result<Value, Failure> {
-    let value: Option<String> = db
-        .query_row(
+    read_settings(&crate::database::read::Connection::Sqlite(db))
+}
+
+fn read_settings(db: &crate::database::read::Connection<'_>) -> Result<Value, Failure> {
+    let mut value = db
+        .one(
             "SELECT data FROM operator_settings WHERE id='worker'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(value
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_else(|| json!({"image":"patchrocket-worker:local","network":"none"})))
+            &[],
+            |row| Ok(serde_json::from_str::<Value>(&row.get::<_, String>(0)?)?),
+        )?
+        .unwrap_or_else(|| json!({"image":"patchrocket-worker:local","network":"none"}));
+    crate::campaigns::worker_image(db, &mut value)?;
+    Ok(value)
 }
 
 pub fn valid_worker(image: &str, network: &str) -> bool {
@@ -1037,7 +1223,12 @@ pub(crate) fn sandbox_with(
         }
         command
     };
-    let Some(image) = settings["image"].as_str() else {
+    let selected = if command.first() == Some(&"go") {
+        settings.get("go_image").unwrap_or(&settings["image"])
+    } else {
+        &settings["image"]
+    };
+    let Some(image) = selected.as_str() else {
         return false;
     };
     let Some(network) = settings["network"].as_str() else {
@@ -1094,16 +1285,36 @@ pub(crate) fn sandbox_with(
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
-        "--memory=512m",
-        "--memory-swap=512m",
-        "--cpus=1.5",
+        if command[0] == "go" {
+            "--memory=4g"
+        } else {
+            "--memory=512m"
+        },
+        if command[0] == "go" {
+            "--memory-swap=4g"
+        } else {
+            "--memory-swap=512m"
+        },
+        if command[0] == "go" {
+            "--cpus=4"
+        } else {
+            "--cpus=1.5"
+        },
         "--pids-limit=128",
         "--ulimit",
-        "fsize=134217728:134217728",
+        if command[0] == "go" {
+            "fsize=536870912:536870912"
+        } else {
+            "fsize=134217728:134217728"
+        },
         "--user",
         &identity,
         "--tmpfs",
-        "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
+        if command[0] == "go" {
+            "/tmp:rw,nosuid,nodev,size=2g,mode=1777"
+        } else {
+            "/tmp:rw,nosuid,nodev,size=256m,mode=1777"
+        },
         "--env",
         "HOME=/tmp",
         "--env",
@@ -1137,7 +1348,14 @@ pub(crate) fn sandbox_with(
         _ => {}
     }
     docker.args(&command[1..]);
-    let result = run(&mut docker, LIMIT);
+    let result = run(
+        &mut docker,
+        if command[0] == "go" {
+            Duration::from_secs(900)
+        } else {
+            LIMIT
+        },
+    );
     if result.is_err() {
         let _ = run(
             docker_command().args(["rm", "-f", "--", &name]),

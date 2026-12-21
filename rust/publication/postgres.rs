@@ -335,7 +335,7 @@ fn recheck_before_publish(
     Ok(())
 }
 
-fn recheck_argo_helm_postgres(
+pub(super) fn recheck_argo_helm_postgres(
     db: &mut Client,
     tag: &str,
     platform: &str,

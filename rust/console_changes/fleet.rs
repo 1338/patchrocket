@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-const USAGE: &str = "usage: patchrocket fleet [--postgres DSN_FILE | --sqlite DATABASE_PATH] report [--impact-page N] [--package-page N] [--month-page N] | plan ADVISORY --repository ID [--repository ID ...] [--current IMAGE --fixed IMAGE --base BRANCH [--context PATH]] [--enqueue]";
+const USAGE: &str = "usage: patchrocket fleet [--postgres DSN_FILE | --sqlite DATABASE_PATH] report [--impact-page N] [--package-page N] [--month-page N] | campaigns [PAGE] | campaign REQUEST.json | plan ADVISORY --repository ID [--repository ID ...] [--current IMAGE --fixed IMAGE --base BRANCH [--context PATH]] [--enqueue]";
 const UNSUPPORTED: &str = "Current source and finding evidence do not support this preparation.";
 
 pub(super) fn run(
@@ -14,6 +14,17 @@ pub(super) fn run(
     output: &mut impl Write,
 ) -> Result<(), Error> {
     let result = match (action, args) {
+        ("campaigns", []) => crate::campaigns::list(&store.read(), true, 1)?,
+        ("campaigns", [page]) => {
+            crate::campaigns::list(&store.read(), true, page.parse::<u32>()?.max(1))?
+        }
+        ("campaign", [file]) => {
+            let request: crate::campaigns::Request = serde_json::from_slice(&std::fs::read(file)?)?;
+            match store {
+                Store::Sqlite(db) => crate::campaigns::sqlite(db, &request, ACTOR)?,
+                Store::Postgres(db) => crate::campaigns::postgres(db, &request, ACTOR)?,
+            }
+        }
         ("report", flags) => {
             let pages = ["impact-page", "package-page", "month-page"];
             let values = named_options(
@@ -138,7 +149,7 @@ fn plan_batch(
             } else {
                 "SELECT f.id FROM findings f
                  WHERE f.active=1 AND json_extract(f.data, '$.advisory')=? AND f.asset_id=?
-                 AND json_extract(f.data, '$.type') IN ('composer','npm') ORDER BY f.id LIMIT 2"
+                 AND json_extract(f.data, '$.type') IN ('composer','npm','gomod') ORDER BY f.id LIMIT 2"
             };
             let findings: Vec<String> =
                 db.query(sql, &[&advisory, &repository], |row| row.get(0))?;

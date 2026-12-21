@@ -33,7 +33,7 @@ pub(super) fn review_query_with(display_status: &str) -> String {
         CASE WHEN c.status = 'failed' THEN 'execution-timeline'
             WHEN c.status = 'awaiting_approval' THEN 'approval'
             WHEN r.id IS NOT NULL THEN 'release-tracking'
-            WHEN c.status = 'monitoring' AND c.strategy IN ('composer', 'npm', 'docker-base') THEN 'docker-deployment'
+            WHEN c.status = 'monitoring' AND c.strategy IN ('composer', 'npm', 'gomod', 'docker-base') THEN 'docker-deployment'
             WHEN c.strategy = 'standalone-binary' AND c.status IN ('approved', 'deployed') THEN 'binary-installation'
             WHEN c.strategy = 'iac-image' AND c.status IN ('approved', 'deployed') THEN 'runtime-verification' END AS review_section,
         {display_status} AS display_status

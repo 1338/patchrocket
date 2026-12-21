@@ -524,6 +524,10 @@ fn local_router(state: LocalState) -> Router {
         .merge(oauth::link::routes())
         .route("/setup", get(setup_page).post(setup_submit))
         .route("/login", get(login_page).post(login_submit))
+        .route(
+            "/api/fleet/campaigns",
+            get(fleet_campaigns).post(save_fleet_campaign),
+        )
         .route("/metrics", get(scrape_metrics))
         .route(
             crate::monitoring::GRAFANA_PATH,
@@ -1453,7 +1457,7 @@ async fn postgres_dashboard(
                     crate::independent::postgres::decorate(db,id,&mut detail,&mut csrf,&headers).map_err(failed)?;
                 }
                 if matches!(principal.role.as_str(), "admin" | "operator")
-                    && matches!(detail["change"]["strategy"].as_str(),Some("npm"|"composer"|"docker-base"))
+                    && matches!(detail["change"]["strategy"].as_str(),Some("npm"|"composer"|"gomod"|"docker-base"))
                 {
                     let status=detail["change"]["status"].as_str().unwrap_or_default();
                     let rollback=if matches!(status,"deployed"|"rolling_back"|"rolled_back") {
@@ -3323,6 +3327,92 @@ async fn scrape_metrics(State(state): State<LocalState>, headers: HeaderMap) -> 
             }
         };
         Ok(response.unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response()))
+    })
+    .await
+}
+
+async fn fleet_campaigns(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    use crate::{campaigns, database::read::Connection as Read};
+    run_auth(headers, move |headers| {
+        let mut db = state.backend.open()?;
+        let Some(principal) = db.principal(&headers)? else {
+            return Ok(StatusCode::UNAUTHORIZED.into_response());
+        };
+        if !principal.can_read_audit() || principal.audit_repository_scope().is_some() {
+            return Ok(Json(json!({"restricted":true})).into_response());
+        }
+        let admin = principal.role == "admin";
+        let page = query
+            .get("page")
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let mut view = match &mut db {
+            LocalDatabase::Sqlite(db) => campaigns::list(&Read::Sqlite(db), admin, page),
+            LocalDatabase::Postgres(db) => {
+                campaigns::list(&Read::borrowed_postgres(db.as_mut()), admin, page)
+            }
+        }
+        .map_err(|e| AuthError(e.to_string()))?;
+        if admin {
+            view["token"] = json!(form_token(&headers, "fleet-campaign"));
+        }
+        Ok(Json(view).into_response())
+    })
+    .await
+}
+
+async fn save_fleet_campaign(
+    State(state): State<LocalState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::campaigns::Request>,
+) -> Response {
+    run_auth(headers, move |headers| {
+        let mut db = state.backend.open()?;
+        let Some(principal) = db.principal(&headers)? else {
+            return Ok(StatusCode::UNAUTHORIZED.into_response());
+        };
+        if principal.role != "admin" || !valid_form_token(&headers, "fleet-campaign", &req._token) {
+            return Ok(StatusCode::FORBIDDEN.into_response());
+        }
+        let result = match &mut db {
+            LocalDatabase::Sqlite(db) => crate::campaigns::sqlite(db, &req, &principal.actor()),
+            LocalDatabase::Postgres(db) => crate::campaigns::postgres(db, &req, &principal.actor()),
+        };
+        Ok(match result {
+            Ok(data) => Json(data).into_response(),
+            Err(error) => {
+                let message = error.to_string();
+                let reason = if [
+                    "Select ",
+                    "Choose ",
+                    "Group ",
+                    "The campaign ",
+                    "No failed ",
+                    "Waiting for ",
+                    "Check the package",
+                    "All batches ",
+                    "There are no ",
+                    "The selection ",
+                    "A selected ",
+                    "The group ",
+                    "Only ",
+                    "This repository ",
+                ]
+                .iter()
+                .any(|prefix| message.starts_with(prefix))
+                {
+                    &message
+                } else {
+                    "Campaign held. Check the selection, permissions and worker configuration."
+                };
+                (StatusCode::CONFLICT, Json(json!({"error":reason}))).into_response()
+            }
+        })
     })
     .await
 }

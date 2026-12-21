@@ -259,6 +259,11 @@ fn work_until_stopped(
 }
 
 fn poll_release(db: &mut Connection) -> WorkerResult<()> {
+    if let Some(req) = crate::campaigns::due(&crate::database::read::Connection::Sqlite(db))?
+        && let Err(error) = crate::campaigns::sqlite(db, &req, "fleet-scheduler")
+    {
+        eprintln!("Fleet preparation was held: {error}");
+    }
     queue::scheduler::run_sqlite(db, "release-poller", |db| {
         crate::release_poll::enqueue_due(db, now())
     })?;
@@ -386,6 +391,10 @@ fn process_one(
     }
     if job.kind == crate::publication::placed::CHECK_KIND {
         let status = crate::publication::placed::check_sqlite(db, &job)?;
+        return Ok(Some(Outcome { id: job.id, status }));
+    }
+    if job.kind == crate::publication::grouped::KIND {
+        let status = crate::publication::grouped::sqlite(db, &job)?;
         return Ok(Some(Outcome { id: job.id, status }));
     }
     if job.kind == crate::publication::placed::KIND {

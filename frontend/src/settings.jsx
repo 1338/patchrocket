@@ -1,3 +1,4 @@
+import { Campaigns } from './campaigns.jsx';
 import { MaintenanceWindow } from './maintenance-window.jsx';
 import { maintenanceSchedulesUrl } from './maintenance-schedules.jsx';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
@@ -362,6 +363,7 @@ const settingPanels = {
     ],
     policy: [
         ['approval-policies', 'Approval policies', 'manual approval independent verification rules'],
+        ['fleet-policy', 'Fleet policy', 'campaigns recurring preparation go worker image batch failure limit'],
         ['rollout-schedules', 'Docker rollout schedules', 'canary prerequisite deployment schedule not before'],
     ],
     access: [
@@ -1440,7 +1442,7 @@ export function UtcTime({ value }) {
 }
 
 const strategies = {
-    composer: 'Composer', npm: 'npm', 'docker-base': 'Docker base',
+    composer: 'Composer', npm: 'npm', gomod: 'Go modules', 'docker-base': 'Docker base',
     'iac-image': 'Infrastructure image', 'standalone-binary': 'Standalone executable',
 };
 const policiesUrl = '/settings/policy';
@@ -1449,7 +1451,7 @@ const policyEditorAnchor = '#' + approvalPolicyEditorSection;
 const policyResultPrefix = 'policy-result-';
 const rolloutsAnchor = '#rollout-schedules';
 const rolloutRowPrefix = 'rollout-schedule-';
-const policySettingsAnchors = [policiesAnchor, policyEditorAnchor, rolloutsAnchor];
+const policySettingsAnchors = [policiesAnchor, policyEditorAnchor, rolloutsAnchor, '#fleet-policy'];
 
 function ApprovalPolicies({ data, csrf, notices, focusAnchor, currentAnchor }) {
     const { policy_filters, policy_results, policy_return, policy_history = [], selected_repository: repository, rollout_change } = data;
@@ -1697,6 +1699,7 @@ function Policy({ data, csrf, notices }) {
     return <>
         <ApprovalPolicies data={data} csrf={csrf} notices={[policiesAnchor, policyEditorAnchor].includes(entryAnchor) ? notices : null}
             focusAnchor={focusAnchor} currentAnchor={currentAnchor}/>
+        <Campaigns settings/>
         {data.rollout_available !== false && <RolloutSchedules data={data} csrf={csrf} notices={entryAnchor === rolloutsAnchor ? notices : null}
             focusAnchor={focusAnchor} currentAnchor={currentAnchor}/>}
     </>;

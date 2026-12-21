@@ -10,7 +10,7 @@ use crate::{
 pub(crate) fn enqueue(tx: &mut Transaction<'_>, id: &str, actor: &str) -> Result<bool, Error> {
     let row = tx.query_opt(
         "SELECT data::jsonb->>'patch_sha256' FROM changes WHERE id=$1 AND status='awaiting_approval'
-         AND (strategy IN ('npm','composer') OR (strategy='docker-base' AND data::jsonb->>'native_docker_base'='true') OR (strategy='standalone-binary' AND data::jsonb->>'native_executable'='true') OR (strategy='iac-image' AND data::jsonb->>'native_iac_preparation'='true')) AND jsonb_typeof(data::jsonb->'patch')='string'
+         AND (strategy IN ('npm','composer','gomod') OR (strategy='docker-base' AND data::jsonb->>'native_docker_base'='true') OR (strategy='standalone-binary' AND data::jsonb->>'native_executable'='true') OR (strategy='iac-image' AND data::jsonb->>'native_iac_preparation'='true')) AND jsonb_typeof(data::jsonb->'patch')='string'
          AND jsonb_typeof(data::jsonb->'patch_sha256')='string' FOR UPDATE", &[&id],
     )?;
     let Some(row) = row else {
@@ -58,7 +58,7 @@ pub(crate) fn decorate(
     }
     let row = db.query_opt(
         "SELECT data::jsonb->>'patch_sha256' FROM changes WHERE id=$1 AND status='awaiting_approval'
-         AND (strategy IN ('npm','composer') OR (strategy='docker-base' AND data::jsonb->>'native_docker_base'='true') OR (strategy='standalone-binary' AND data::jsonb->>'native_executable'='true') OR (strategy='iac-image' AND data::jsonb->>'native_iac_preparation'='true')) AND jsonb_typeof(data::jsonb->'patch')='string'
+         AND (strategy IN ('npm','composer','gomod') OR (strategy='docker-base' AND data::jsonb->>'native_docker_base'='true') OR (strategy='standalone-binary' AND data::jsonb->>'native_executable'='true') OR (strategy='iac-image' AND data::jsonb->>'native_iac_preparation'='true')) AND jsonb_typeof(data::jsonb->'patch')='string'
          AND jsonb_typeof(data::jsonb->'patch_sha256')='string'", &[&id],
     )?;
     let Some(row) = row else {
@@ -111,7 +111,7 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
     let mut tx = db.transaction()?;
     let row = tx.query_opt(
         "SELECT strategy,data,finding_id,asset_id FROM changes WHERE id=$1 AND status='awaiting_approval'
-         AND (strategy IN ('npm','composer') OR (strategy='docker-base' AND data::jsonb->>'native_docker_base'='true') OR (strategy='standalone-binary' AND data::jsonb->>'native_executable'='true') OR (strategy='iac-image' AND data::jsonb->>'native_iac_preparation'='true')) AND data::jsonb->>'patch_sha256'=$2 FOR UPDATE",
+         AND (strategy IN ('npm','composer','gomod') OR (strategy='docker-base' AND data::jsonb->>'native_docker_base'='true') OR (strategy='standalone-binary' AND data::jsonb->>'native_executable'='true') OR (strategy='iac-image' AND data::jsonb->>'native_iac_preparation'='true')) AND data::jsonb->>'patch_sha256'=$2 FOR UPDATE",
         &[&id, &expected],
     )?;
     let Some(row) = row else {

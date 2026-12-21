@@ -2428,7 +2428,7 @@ async fn queue_verification(
         }
         let digest:Option<String>=tx.query_row("SELECT json_extract(data,'$.patch_sha256') FROM changes
            WHERE id=?1 AND status='awaiting_approval'
-             AND (strategy IN ('npm','composer') OR (strategy='iac-image' AND json_extract(data,'$.native_iac_preparation')=1)
+             AND (strategy IN ('npm','composer','gomod') OR (strategy='iac-image' AND json_extract(data,'$.native_iac_preparation')=1)
                   OR (strategy='standalone-binary' AND json_extract(data,'$.native_executable')=1)
                   OR (strategy='docker-base' AND json_extract(data,'$.native_docker_base')=1))
              AND json_type(data,'$.patch')='text' AND json_type(data,'$.patch_sha256')='text'",[&id],|row|row.get(0)).optional()?;
@@ -3530,7 +3530,7 @@ fn remediation(
     }
     if matches!(
         data["change"]["strategy"].as_str(),
-        Some("composer" | "npm" | "docker-base")
+        Some("composer" | "npm" | "gomod" | "docker-base")
     ) {
         let status = data["change"]["status"].as_str().unwrap_or_default();
         let rollback = match status {
@@ -3618,7 +3618,7 @@ fn remediation(
         }
         if matches!(
             data["change"]["strategy"].as_str(),
-            Some("composer" | "npm" | "iac-image" | "standalone-binary" | "docker-base")
+            Some("composer" | "npm" | "gomod" | "iac-image" | "standalone-binary" | "docker-base")
         ) && data["patch"].is_string()
         {
             use rusqlite::OptionalExtension;

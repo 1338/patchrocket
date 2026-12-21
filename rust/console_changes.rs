@@ -534,7 +534,7 @@ fn queue_options(arguments: &[String]) -> Result<QueueOptions, Error> {
     let docker = result.strategy == "docker-base";
     if !matches!(
         result.strategy.as_str(),
-        "" | "composer" | "npm" | "docker-base" | "iac-image"
+        "" | "composer" | "npm" | "gomod" | "docker-base" | "iac-image"
     ) || (!docker
         && (result.overlay
             || !result.current.is_empty()
@@ -814,7 +814,12 @@ impl QueueOptions {
 fn check_review(raw: &str, expected: Option<(&str, &serde_json::Value)>) -> Result<(), Error> {
     if let Some((advisory, plan)) = expected {
         let data: serde_json::Value = serde_json::from_str(raw)?;
-        if data["finding"]["advisory"] != advisory || data["plan"] != *plan {
+        if (data["finding"]["advisory"] != advisory
+            && !data["plan"]["advisories"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == advisory)))
+            || data["plan"] != *plan
+        {
             return Err("The finding or preparation plan changed. Review the batch again.".into());
         }
     }

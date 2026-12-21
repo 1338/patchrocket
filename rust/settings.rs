@@ -16,9 +16,10 @@ pub(crate) const POLICY_EDIT_CONFLICT: &str = "This policy changed after you ope
 pub(crate) const CURRENT_POLICY: &str =
     "SELECT p.data, (SELECT CASE WHEN h.data=p.data THEN h.revision END FROM approval_policy_history h
      WHERE h.repository_id=p.id ORDER BY h.revision DESC LIMIT 1) FROM approval_policies p WHERE p.id = ";
-pub(crate) const STRATEGIES: [&str; 5] = [
+pub(crate) const STRATEGIES: [&str; 6] = [
     "composer",
     "npm",
+    "gomod",
     "docker-base",
     "iac-image",
     "standalone-binary",

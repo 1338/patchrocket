@@ -10250,3 +10250,70 @@ test.describe('assigned immediate pull-request merge', () => {
         await expect(panel.getByText('Merge confirmed', { exact: true })).toHaveCount(0);
     });
 });
+
+test.describe('fleet campaigns', () => {
+    test.use({ fixtureScenario: 'fleet-campaign' });
+
+    test('reviews shared updates, tracks each change and persists fleet policy', async ({ native, page, request }) => {
+        const path = native.origin + '/api/fleet/campaigns';
+        expect((await request.get(path)).status()).toBe(401);
+        await page.goto(native.origin + '/app/fleet');
+        await page.getByLabel('Username').fill('fixture-admin');
+        await page.getByLabel('Password', { exact: true }).fill(native.password);
+        await page.getByRole('button', { name: 'Sign in' }).click();
+        const campaign = page.locator('#campaigns');
+        await campaign.getByText('New campaign', { exact: true }).click();
+        expect((await page.request.post(path, { data: { action: 'settings' } })).status()).toBe(403);
+        await campaign.getByRole('combobox', { name: 'Package', exact: true }).selectOption('example.org/db');
+        await campaign.getByRole('button', { name: 'Select up to 100' }).click();
+        await campaign.getByRole('button', { name: 'Review campaign' }).click();
+        await expect(campaign.locator('tbody tr')).toHaveCount(2);
+        await expect(campaign.getByText('PP-GO-A, PP-GO-B')).toHaveCount(2);
+        await campaign.getByRole('button', { name: 'Create campaign' }).click();
+        await campaign.getByText(/2 changes · 0 verified/).click();
+        await expect(campaign.locator('a[href^="/remediations/"]')).toHaveCount(2);
+        await expect(campaign.getByText('Unverified', { exact: true })).toHaveCount(2);
+        const auditUrl = await campaign.getByRole('link', { name: 'View operational audit' }).getAttribute('href');
+        const csv = await page.request.get(native.origin + auditUrl + '&format=csv');
+        expect(csv.ok()).toBe(true);
+        expect(await csv.text()).toContain('Campaign created');
+        await campaign.getByRole('link', { name: 'Fleet policy' }).click();
+        const settings = page.locator('#fleet-policy');
+        await settings.getByLabel('Go worker image').fill('golang:1.26');
+        await settings.getByLabel('Targets per batch').fill('7');
+        await settings.getByRole('button', { name: 'Add namespace group' }).click();
+        await settings.getByRole('textbox', { name: 'Name', exact: true }).fill('Acceptance');
+        await settings.getByRole('combobox', { name: 'Deployment repository' }).selectOption({ label: 'Test deployment' });
+        await settings.getByLabel('Cluster context').fill('cluster');
+        await settings.getByLabel('Namespaces, one per line').fill('web-test\napi-test');
+        await settings.getByRole('button', { name: 'Save fleet policy' }).click();
+        await expect(settings.getByRole('status')).toContainText('Fleet policy saved');
+        await reloadDashboard(page);
+        await expect(settings.getByLabel('Targets per batch')).toHaveValue('7');
+        await expect(settings.getByLabel('Go worker image')).toHaveValue('golang:1.26');
+        await expect(settings.getByLabel('Namespaces, one per line')).toHaveValue('api-test\nweb-test');
+        await page.goto(native.origin + '/app/fleet');
+        const planner = campaign.locator('form');
+        await campaign.getByText('New campaign', { exact: true }).click();
+        await planner.getByRole('combobox', { name: 'Workflow' }).selectOption('gitops');
+        const groups = planner.getByRole('combobox', { name: 'Approval group' });
+        await groups.selectOption({ label: 'Test deployment · cluster · Acceptance · main · aaaaaaaa' });
+        await planner.getByRole('button', { name: 'Select entire group' }).click();
+        await planner.getByRole('button', { name: 'Review campaign' }).click();
+        await expect(planner.locator('tbody tr')).toHaveCount(2);
+        await expect(planner.locator('table')).toContainText('apps/web-test.yaml');
+        await expect(planner.locator('table')).toContainText('apps/api-test.yaml');
+        await expect(planner.locator('table')).not.toContainText('production');
+    });
+
+    test('keeps campaign audit history out of unprivileged sessions', async ({ native, page }) => {
+        await page.goto(native.origin + '/app/fleet');
+        await page.getByLabel('Username').fill('fixture-viewer');
+        await page.getByLabel('Password', { exact: true }).fill(native.password);
+        await page.getByRole('button', { name: 'Sign in' }).click();
+        await expect(page.getByRole('heading', { name: 'Fleet', exact: true })).toBeVisible();
+        const response = await page.request.get(native.origin + '/api/fleet/campaigns');
+        expect(await response.json()).toEqual({ restricted: true });
+        await expect(page.locator('#campaigns')).toHaveCount(0);
+    });
+});

@@ -178,3 +178,16 @@ pub(crate) fn patch_after_deletions(
     }
     Ok(patch)
 }
+
+pub(crate) fn branch_at(path: &Path, expected: &str) -> Option<String> {
+    let branch =
+        String::from_utf8(git_bytes(path, &["symbolic-ref", "--quiet", "HEAD"], 256).ok()?).ok()?;
+    let branch = branch
+        .trim_end()
+        .strip_prefix("refs/heads/")
+        .filter(|branch| crate::remote_git::valid_base(branch))?;
+    let revision =
+        String::from_utf8(git_bytes(path, &["rev-parse", "--verify", "HEAD^{commit}"], 256).ok()?)
+            .ok()?;
+    (revision.trim_end() == expected).then(|| branch.to_owned())
+}

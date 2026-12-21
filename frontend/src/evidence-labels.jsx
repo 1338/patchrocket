@@ -20,6 +20,7 @@ const statuses = {
 const strategies = {
     composer: 'Composer upgrade',
     npm: 'npm upgrade',
+    gomod: 'Go module upgrade',
     'docker-base': 'Docker base update',
     'iac-image': 'Infrastructure image update',
     'standalone-binary': 'Standalone executable',

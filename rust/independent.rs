@@ -304,7 +304,7 @@ fn placed_repository_asset(
     id: &str,
 ) -> Result<Option<String>, Error> {
     db.one(
-        "SELECT asset_id FROM changes WHERE id=?1 AND (strategy IN ('composer','npm')
+        "SELECT asset_id FROM changes WHERE id=?1 AND (strategy IN ('composer','npm','gomod')
           OR (strategy='docker-base' AND CAST(json_extract(data, '$.native_docker_base') AS TEXT) IN ('1','true'))
           OR (strategy='standalone-binary' AND CAST(json_extract(data, '$.native_executable') AS TEXT) IN ('1','true')))",
         &[&id],
@@ -384,6 +384,7 @@ pub fn inspect(strategy: &str, data: &Value) -> Outcome {
     let lock = match strategy {
         "composer" => "composer.lock",
         "npm" => "package-lock.json",
+        "gomod" => "go.sum",
         _ => {
             return Outcome::Unavailable(
                 "Independent verification for this remediation strategy is unavailable in the Rust worker.",
@@ -428,6 +429,9 @@ pub fn inspect(strategy: &str, data: &Value) -> Outcome {
     let Some(files) = data["plan"]["files"].as_array() else {
         return Outcome::Rejected("The candidate has no recorded patch file scope.");
     };
+    if strategy == "gomod" && files != &[json!("go.mod"), json!("go.sum")] {
+        return Outcome::Rejected("Unexpected Go module patch scope.");
+    }
     let scoped_lock;
     let lock = match crate::preparation::dependency_scope(strategy, data) {
         Ok(Some(scope)) => {

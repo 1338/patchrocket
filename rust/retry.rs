@@ -16,7 +16,7 @@ struct Attempt {
 fn failed(db: &Connection, id: &str) -> Result<Option<Attempt>, Error> {
     let row = db.query_row(
         "SELECT asset_id,finding_id,strategy,data FROM changes WHERE id=?1 AND status='failed'
-         AND (strategy IN ('composer','npm') OR (strategy='iac-image' AND json_extract(data,'$.native_iac_preparation')=1)
+         AND (strategy IN ('composer','npm','gomod') OR (strategy='iac-image' AND json_extract(data,'$.native_iac_preparation')=1)
            OR (strategy='standalone-binary' AND json_extract(data,'$.native_executable')=1)
            OR (strategy='docker-base' AND json_extract(data,'$.native_docker_base')=1))",
         [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get::<_, String>(3)?)),

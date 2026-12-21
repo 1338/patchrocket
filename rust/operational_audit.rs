@@ -75,6 +75,7 @@ const KINDS: &[(&str, &str)] = &[
     (crate::assignment::KIND, "Remediation assignment"),
     ("approval_policy_saved", "Approval policy saved"),
     ("account_access", "Account access"),
+    ("fleet_campaign", "Fleet campaign"),
     ("runtime_setting_saved", "Scanner and worker settings"),
     ("monitoring_access_changed", "Monitoring access"),
     ("asset_scan_schedule_changed", "Asset scan schedules"),
@@ -506,7 +507,7 @@ fn report_with_scope(
                     NULL AS repository, CAST(NULL AS BIGINT) AS revision, NULL AS repository_name
              FROM operational_audit
              WHERE kind IN ('ansible_inventory_import', 'linux_offline_inventory_import', 'registry_host_credential_changed', 'jenkins_credential_changed', 'argo_sync_observed', 'helm_pin_mapping_changed', 'argo_kustomize_pin_mapping_changed', 'argo_helm_pin_mapping_changed', 'linux_group_inventory_refresh', 'linux_group_package_scan',
-                            'repository_link_created', 'repository_link_removed', 'repository_link_scope_changed', 'runtime_setting_saved', 'asset_scan_schedule_changed', 'linux_inventory_collection', 'cloud_delivery_discovery',
+                            'repository_link_created', 'repository_link_removed', 'repository_link_scope_changed', 'fleet_campaign', 'runtime_setting_saved', 'asset_scan_schedule_changed', 'linux_inventory_collection', 'cloud_delivery_discovery',
                             'repository_merge_window', 'repository_inventory_worker', 'repository_scan_pool_changed', 'cluster_inventory_worker', 'registry_inventory_worker', 'registry_pool_scan', 'kubernetes_pool_inventory', 'kubernetes_inventory_pool_changed', 'kubernetes_rollout_pool_changed', 'registry_scan_pool_changed', 'linux_inventory_worker', 'docker_inventory_worker', 'registry_cleanup_worker', 'repository_inventory_canceled', 'linux_group_assign_credential', 'linux_group_scan_schedule', 'linux_host_configuration', 'linux_scan_schedule_changed', 'linux_dnf_simulate', 'linux_dnf_approve', 'linux_dnf_revoke', 'linux_maintenance_schedule_save', 'linux_maintenance_schedule_archive', 'linux_dnf_batch', 'linux_dnf_batch_control', 'linux_dnf_batch_rollback', 'linux_dnf_batch_rollback_result', 'linux_dnf_apply', 'linux_dnf_worker_started', 'linux_dnf_apply_result', 'linux_dnf_verify', 'ssh_archive_stage', 'ssh_archive_authorize', 'ssh_archive_rollback_authorize', 'ssh_archive_revoke', 'ssh_archive_activate', 'ssh_archive_observe', 'scheduled_asset_scan', 'on_demand_asset_scan', 'linux_health_refresh', 'linux_package_batch_plan', 'linux_package_batch_control', 'monitoring_access_changed', 'worker_pool_changed', 'worker_pool_access_check', 'worker_pool_cluster_access_check', 'worker_pool_import_canceled', 'infrastructure_plan_review', 'infrastructure_plan_authorization', 'infrastructure_plan_revoked', 'infrastructure_plan_apply', 'infrastructure_plan_apply_started', 'infrastructure_docker_observation')
                AND (?1 = '' OR kind = ?1 OR (?1 = 'repository_links'
                     AND kind IN ('repository_link_created', 'repository_link_removed', 'repository_link_scope_changed'))
@@ -709,6 +710,7 @@ fn report_with_scope(
                 OR kind = 'public_origin.changed' AND (?7 = 'public_origin' OR json_extract(data, '$.origin') = ?7)
                 OR kind = 'linux_package_batch_control' AND json_extract(data, '$.batch') = ?7
                 OR kind = 'linux_package_batch_plan' AND (id = ?7 OR json_extract(data, '$.package') = ?7)
+                OR kind = 'fleet_campaign' AND json_extract(data, '$.campaign') = ?7
                 OR kind = 'runtime_setting_saved' AND json_extract(data, '$.setting') = ?7
                 OR kind IN ('export','publication_base_held') AND (json_extract(data, '$.repository') = ?7 OR json_extract(data, '$.base_revision') = ?7)
                 OR kind IN ('export','publication_base_held','merge') AND json_extract(data, '$.head') = ?7
@@ -865,6 +867,7 @@ fn report_with_scope(
                 _ if cleanup.is_some() => cleanup.unwrap_or_default().to_owned(),
                 "approval_policy_saved" => repository.clone().unwrap_or_default(),
                 "infrastructure_plan_review" | "infrastructure_plan_authorization" | "infrastructure_plan_revoked" | "infrastructure_plan_apply" | "infrastructure_plan_apply_started" | "infrastructure_docker_observation" => field("repository").to_owned(),
+                "fleet_campaign" => field("campaign").to_owned(),
                 "runtime_setting_saved" => field("setting").to_owned(),
                 "asset_scan_schedule_changed" | "scheduled_asset_scan" | "on_demand_asset_scan" | ARGO_SYNC | crate::linux_hosts::offline::AUDIT => field("asset").to_owned(),
                 crate::linux_hosts::INVENTORY_AUDIT | crate::delivery_discovery::cloud::AUDIT | crate::registry_settings::POOL_SCAN_AUDIT | crate::registry_settings::POOL_CHANGE_AUDIT | crate::cluster_settings::POOL_AUDIT | crate::cluster_settings::POOL_CHANGE_AUDIT | crate::cluster_settings::ROLLOUT_POOL_AUDIT => field("connection").to_owned(),
@@ -3058,6 +3061,43 @@ fn event_summary(kind: &str, data: &Value) -> (&'static str, String) {
                     |owner| format!("Assigned to {owner}"),
                 ),
             );
+        }
+        "fleet_campaign" => {
+            let count = data["changes"].as_array().map_or(0, Vec::len);
+            let label = match data["action"].as_str() {
+                Some("settings") => {
+                    let s = &data["after"];
+                    let enabled = if s["enabled"] == true {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    };
+                    return (
+                        "Fleet policy saved",
+                        format!(
+                            "Recurring preparation {enabled} · {} canaries · Batch size {} · Allowed failures {} · {} GitOps groups",
+                            s["canaries"],
+                            s["batch_size"],
+                            s["max_failures"],
+                            s["groups"].as_array().map_or(0, Vec::len)
+                        ),
+                    );
+                }
+                Some("scheduled") => "Scheduled preparation",
+                Some("created") => "Campaign created",
+                Some("published") => "Grouped pull request published",
+                Some("publication_queued") => "Grouped publication queued",
+                Some("advance") => "Rollout batch dispatched",
+                Some("retry") => "Preparation retried",
+                Some("retry_targets") => "Target checks retried",
+                Some("rollback") => "Rollback requested",
+                _ => "Fleet campaign",
+            };
+            let mut outcome = format!("{count} linked changes");
+            if let Some(head) = data["publication"]["head"].as_str() {
+                outcome.push_str(&format!(" · Head {head}"));
+            }
+            return (label, outcome);
         }
         "runtime_setting_saved" => {
             if let Some(timeout) = data["value"]["timeout"].as_u64() {

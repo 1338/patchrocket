@@ -623,6 +623,7 @@ fn require_image_analysis(
         results.iter().any(|target| {
             let ecosystem_matches = match ecosystem {
                 "composer" => target["Type"] == "composer" && scanned_file(target),
+                "gomod" => target["Class"] == "lang-pkgs" && target["Type"] == "gobinary",
                 "npm" => {
                     (target["Type"] == "npm" && scanned_file(target))
                         || (target["Class"] == "lang-pkgs" && target["Type"] == "node-pkg")

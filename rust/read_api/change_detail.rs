@@ -641,7 +641,7 @@ pub(super) fn read_data(
         let eligible = status == "approved"
             && matches!(
                 change["strategy"].as_str(),
-                Some("docker-base" | "composer" | "npm")
+                Some("docker-base" | "composer" | "npm" | "gomod")
             )
             && data["image_verification"].is_object();
         crate::release::guidance::decorate(db, id, &data, admin, eligible, &mut release)?;

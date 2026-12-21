@@ -445,6 +445,7 @@ const remediationReviewLabels = {
     'release-tracking': 'Open release tracking',
     'runtime-verification': 'Review runtime verification',
     'binary-installation': 'Review installation',
+    'binary-bundle': 'Review bundle',
 };
 
 function RemediationAttempt({ change, selected, findUrl, selectedPage }) {

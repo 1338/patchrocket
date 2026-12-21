@@ -198,6 +198,9 @@ pub(super) fn read_data(
     );
     if asset["kind"] == "binary" && is_scalar(&metadata["path"]) {
         facts["path"] = metadata["path"].clone();
+        if metadata["delivery"] == "bundle" {
+            facts["delivery"] = json!("bundle");
+        }
     }
     if matches!(asset["kind"].as_str(), Some("docker" | "container"))
         && metadata["daemon_id"].is_string()

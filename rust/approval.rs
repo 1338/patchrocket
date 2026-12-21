@@ -144,7 +144,7 @@ pub(crate) fn approve_reviewed(
         return Ok(Outcome::Held(reason));
     }
 
-    let (note, section) = approval_note(&strategy);
+    let (note, section) = approval_note(&strategy, &data);
     let audit_id = approval_event_id()?;
     let updated = tx.execute(
         "UPDATE changes SET status = 'approved' WHERE id = ?1 AND status = 'awaiting_approval'",
@@ -159,14 +159,7 @@ pub(crate) fn approve_reviewed(
         params![
             audit_id,
             id,
-            approval_record(
-                note,
-                actor,
-                policy.as_deref(),
-                revision,
-                data["patch_sha256"].as_str()
-            )?
-            .to_string()
+            approval_record(note, actor, policy.as_deref(), revision, &data)?.to_string()
         ],
     )?;
     tx.commit()?;
@@ -247,16 +240,9 @@ pub(crate) fn approve_postgres(
             return Ok(Outcome::Held(hold.reason));
         }
     }
-    let (note, section) = approval_note(&strategy);
+    let (note, section) = approval_note(&strategy, &data);
     let audit_id = approval_event_id()?;
-    let data = approval_record(
-        note,
-        actor,
-        policy.as_deref(),
-        revision,
-        data["patch_sha256"].as_str(),
-    )?
-    .to_string();
+    let data = approval_record(note, actor, policy.as_deref(), revision, &data)?.to_string();
     let updated = tx.execute(
         "UPDATE changes SET status='approved' WHERE id=$1 AND status='awaiting_approval'",
         &[&id],
@@ -313,13 +299,19 @@ fn approval_record(
     actor: &str,
     policy: Option<&str>,
     revision: Option<i64>,
-    patch_sha256: Option<&str>,
+    change: &Value,
 ) -> serde_json::Result<Value> {
     let mut record = json!({"to":"approved","note":note,"actor":actor});
-    if let Some(digest) =
-        patch_sha256.filter(|value| crate::linux_hosts::archives::valid_digest(value))
-    {
-        record["patch_sha256"] = json!(digest);
+    if change["plan"]["profile"]["delivery"] == "bundle" {
+        record["delivery"] = json!("bundle");
+    }
+    for key in ["patch_sha256", "binary_sha256"] {
+        if let Some(digest) = change[key]
+            .as_str()
+            .filter(|value| crate::linux_hosts::archives::valid_digest(value))
+        {
+            record[key] = json!(digest);
+        }
     }
     if let Some(policy) = policy {
         let snapshot: Value = serde_json::from_str(policy)?;
@@ -360,8 +352,12 @@ fn status_hold(status: &str) -> Option<&'static str> {
     None
 }
 
-fn approval_note(strategy: &str) -> (&'static str, &'static str) {
+fn approval_note(strategy: &str, data: &Value) -> (&'static str, &'static str) {
     match strategy {
+        "standalone-binary" if data["plan"]["profile"]["delivery"] == "bundle" => (
+            "Verified deployment bundle approved for distribution.",
+            "binary-bundle",
+        ),
         "standalone-binary" => (
             "Verified executable approved for rollout by the local operator.",
             "binary-installation",

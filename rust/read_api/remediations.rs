@@ -9,6 +9,7 @@ pub(super) const VERIFIED: &[&str] = &[
     "deployed",
     "release_verified",
     "binary_approved",
+    "bundle_approved",
     "binary_deployed",
 ];
 pub(super) const DEPLOYED: &[&str] = &["deployed", "release_verified", "binary_deployed"];
@@ -34,6 +35,7 @@ pub(super) fn review_query_with(display_status: &str) -> String {
             WHEN c.status = 'awaiting_approval' THEN 'approval'
             WHEN r.id IS NOT NULL THEN 'release-tracking'
             WHEN c.status = 'monitoring' AND c.strategy IN ('composer', 'npm', 'gomod', 'docker-base') THEN 'docker-deployment'
+            WHEN c.strategy='standalone-binary' AND c.status='approved' AND json_extract(c.data, '$.plan.profile.delivery')='bundle' THEN 'binary-bundle'
             WHEN c.strategy = 'standalone-binary' AND c.status IN ('approved', 'deployed') THEN 'binary-installation'
             WHEN c.strategy = 'iac-image' AND c.status IN ('approved', 'deployed') THEN 'runtime-verification' END AS review_section,
         {display_status} AS display_status

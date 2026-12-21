@@ -7,6 +7,7 @@ const statuses = {
     approved: 'Approved for build',
     release_verified: 'Release verified',
     binary_approved: 'Approved for installation',
+    bundle_approved: 'Bundle approved',
     binary_deployed: 'Installation verified',
     monitoring: 'Awaiting runtime evidence',
     runtime_pending: 'Delivery or runtime evidence pending',

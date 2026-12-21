@@ -650,6 +650,7 @@ async fn build_executable(
 
 async fn download_executable(
     State(workspace): State<Workspace>,
+    axum::extract::Query(download): axum::extract::Query<crate::executables::workflow::Download>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -664,7 +665,9 @@ async fn download_executable(
                 "Operator access required.",
             ));
         }
-        let Some((name, bytes)) = crate::executables::workflow::sqlite::download(&db, &id)? else {
+        let Some((name, bytes)) =
+            crate::executables::workflow::sqlite::download(&db, &id, download.file)?
+        else {
             return Ok(api_error(
                 StatusCode::NOT_FOUND,
                 "Approve a verified executable before downloading it.",
@@ -2671,7 +2674,8 @@ fn application_response(
             }
             if !change_id(id) || !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM changes WHERE id=?1 AND strategy='standalone-binary'
-                 AND status='approved' AND json_extract(data,'$.native_executable')=1)",
+                 AND status='approved' AND json_extract(data,'$.native_executable')=1
+                 AND COALESCE(json_extract(data,'$.plan.profile.delivery'),'')<>'bundle')",
                 [id], |row|row.get::<_,bool>(0),
             )? {
                 return Ok(api_error(StatusCode::NOT_FOUND,"Approved executable remediation not found."));
@@ -3490,7 +3494,7 @@ fn remediation(
         ) {
             data["urls"]["binary_download"] = json!(format!("/remediations/{id}/binary"));
         }
-        if data["change"]["status"] == "approved" {
+        if data["change"]["status"] == "approved" && data["plan"]["delivery"] != "bundle" {
             data["actions"]["binary_verify"] = json!(format!("/remediations/{id}/verify-binary"));
             data["urls"]["binary_verify_token"] =
                 json!(format!("/api/remediations/{id}/verify-binary-token"));

@@ -104,7 +104,8 @@ macro_rules! complete_evidence {
 
 /// SQLite projection for queries joining changes c and release_tracking r.
 pub const DISPLAY_STATUS: &str = concat!(
-    "CASE WHEN c.strategy = 'standalone-binary' AND c.status IN ('approved', 'deployed') THEN 'binary_' || c.status
+    "CASE WHEN c.strategy='standalone-binary' AND c.status='approved' AND json_extract(c.data, '$.plan.profile.delivery')='bundle' THEN 'bundle_approved'
+          WHEN c.strategy = 'standalone-binary' AND c.status IN ('approved', 'deployed') THEN 'binary_' || c.status
           WHEN c.status = 'approved' AND json_extract(r.data, '$.result.status') = 'verified' AND ",
     complete_evidence!(),
     " THEN 'release_verified' ELSE c.status END"

@@ -921,7 +921,7 @@ export function AssetDetail({ data, csrf, notices }) {
     const labels = {
         reference: 'Image reference', digest: binary ? 'Installed SHA-256' : 'Image digest', image: 'Observed image',
         declared_image: 'Declared image',
-        revision: binary ? 'Installed source commit' : 'Scanned commit', role: 'Repository role',
+        revision: facts.delivery === 'bundle' ? 'Baseline source commit' : binary ? 'Installed source commit' : 'Scanned commit', role: 'Repository role',
         infra_context: 'Matching Kubernetes context', hostname: 'Reported hostname', tools: 'Detected infrastructure tools',
         ssh_alias: 'SSH alias', ssh_port: 'SSH port', os: 'Operating system', kernel: 'Kernel', manager: 'Package manager',
         controller: 'Controller', platform: 'Platform', discovery_source: 'Discovery source', collected_at: 'Collected at',
@@ -978,7 +978,7 @@ export function AssetDetail({ data, csrf, notices }) {
         {data.scan_schedule && <AssetScanSchedule schedule={data.scan_schedule} manage={urls.manage_scan_schedule} queue={urls.scan_queue}
             reviewFailure={Boolean(scan?.schedule_state)}/>}
         <Panel id="asset-details" title="Asset details" aria-label="Asset details" tabIndex={-1}><dl class="facts">
-            {binary && <Fact label="Installed path" class="anywhere">{facts.path}</Fact>}
+            {binary && <Fact label={facts.delivery === 'bundle' ? 'Destination path' : 'Installed path'} class="anywhere">{facts.path}</Fact>}
             {Object.entries(labels).map(([field, label]) => facts[field] != null &&
                 <Fact key={field} label={label} class="anywhere">
                     {String(facts[field])}
@@ -2316,6 +2316,7 @@ function ReleaseTracking({ changeId, release, action, token, vaultDestinations, 
 }
 
 function transitionStatus(status, binary) {
+    if (binary === 'bundle' && status === 'approved') return 'bundle_approved';
     return binary && ['approved', 'deployed'].includes(status) ? 'binary_' + status : status;
 }
 
@@ -2557,6 +2558,7 @@ const remediationSections = {
     'docker-deployment': 'Docker deployment',
     'runtime-verification': 'Runtime verification',
     'binary-installation': 'Installation',
+    'binary-bundle': 'Deployment bundle',
     'execution-timeline': 'Execution timeline',
 };
 const timelinePageSize = 25;
@@ -2723,7 +2725,24 @@ function RemediationPlan({ strategy, plan, evidence, actions }) {
     const iac = strategy === 'iac-image';
     const current = plan.installed ?? plan.current;
     let details;
-    if (binary) {
+    if (binary && plan.delivery === 'bundle') {
+        const outputs = evidence.binary_files ?? [{ output: plan.output, path: plan.path },
+            ...(plan.additional || '').split(/\r?\n/).filter(line => line.trim()).map(line => {
+                const [output, path] = line.trim().split(/\s+/);
+                return { output, path };
+            })];
+        details = [
+            ['Fixing commit', plan.candidate, true],
+            ['Builder', plan.builder, true],
+            ['Build and test scripts', [plan.build, plan.test].join(' · '), true],
+            ['Base image', plan.base_image || 'Supplied by the image build', true],
+            ...outputs.flatMap(({ output, path, sha256 }, index) => [
+                ['Executable ' + (index + 1), output + ' → ' + path, true],
+                ['Executable ' + (index + 1) + ' SHA-256', sha256, true],
+            ]),
+            ['Bundle SHA-256', evidence.binary_sha256, true],
+        ];
+    } else if (binary) {
         details = [
             ['Installed path', plan.path, true],
             ['Fixing commit', plan.candidate, true],
@@ -2758,7 +2777,7 @@ function RemediationPlan({ strategy, plan, evidence, actions }) {
     const lockfile = strategy === 'composer' ? 'composer.lock' : strategy === 'npm' ? 'package-lock.json' : strategy === 'gomod' ? 'go.sum' : 'Lockfile';
     const facts = [
         ...details,
-        [binary ? 'Installed source commit' : 'Source commit', evidence.revision, true],
+        [plan.delivery === 'bundle' ? 'Baseline source commit' : binary ? 'Installed source commit' : 'Source commit', evidence.revision, true],
         ['Patch SHA-256', evidence.patch_sha256, true],
         [lockfile + ' SHA-256', evidence.lock_sha256, true],
         ['Rebuilt image', !binary && !iac ? evidence.candidate_image : null, true],
@@ -2773,7 +2792,7 @@ function RemediationPlan({ strategy, plan, evidence, actions }) {
     </Panel>;
 }
 
-function RemediationApproval({ changeId, binary, approval, actions, csrf, urls, hasEvents, notices, refreshPending, refreshManually }) {
+function RemediationApproval({ changeId, binary, bundle, approval, actions, csrf, urls, hasEvents, notices, refreshPending, refreshManually }) {
     const verification = approval?.verification;
     const policyVersion = approval?.policy_version;
     const [reviewedPolicy, setReviewedPolicy] = useState(policyVersion);
@@ -2782,8 +2801,8 @@ function RemediationApproval({ changeId, binary, approval, actions, csrf, urls, 
     const action = reviewPolicy ? null : actions.approve ?? actions.independent_verification;
     const token = approving ? csrf.approve : csrf.independent_verification;
     const purpose = approving ? 'approve' : 'independent-verification';
-    const destination = approving ? (binary ? 'binary-installation' : 'execution-timeline') : 'approval';
-    const buttonLabel = approving ? (binary ? 'Approve executable' : 'Approve verified patch')
+    const destination = approving ? (bundle ? 'binary-bundle' : binary ? 'binary-installation' : 'execution-timeline') : 'approval';
+    const buttonLabel = approving ? (bundle ? 'Approve bundle' : binary ? 'Approve executable' : 'Approve verified patch')
         : ['failed', 'interrupted'].includes(verification?.state) ? 'Retry independent verification' : 'Queue independent verification';
     const { submit, pending, problem, alert, errorId } = useRemediationAction(action, destination, {
         draftToken: purpose + '-' + changeId,
@@ -2971,6 +2990,8 @@ function AttemptSummary({ change, events, sections, actions, approval, dockerDep
     } else if (dockerDeployment) {
         const label = { stage: 'Stage the rebuilt image', observe: 'Check the running Docker container', rollback: change.status === 'rolling_back' ? 'Resume Docker rollback' : 'Review rollback' };
         next = <RemediationAnchor href="#docker-deployment">{label[dockerDeployment.operation] ?? 'Review Docker deployment'}</RemediationAnchor>;
+    } else if (sections['binary-bundle']) {
+        next = <RemediationAnchor href="#binary-bundle">Review the approved bundle</RemediationAnchor>;
     } else if (actions.binary_verify) {
         next = <RemediationAnchor href="#binary-installation">Verify the installed executable</RemediationAnchor>;
     } else if (actions.pull_request) {
@@ -3044,6 +3065,8 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
     const releaseList = urls.back_to_release_trackers ? urls.back : null;
     const rolloutScheduleReturn = urls.back_label === 'Docker rollout schedules';
     const binary = change.strategy === 'standalone-binary';
+    const bundle = binary && plan.delivery === 'bundle';
+    const binaryTimeline = bundle ? 'bundle' : binary;
     const executableReturn = binary && {
         'Standalone executables': 'Executables', 'Executable build attempts': 'Build attempts',
     }[urls.back_label];
@@ -3056,7 +3079,7 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
     const latestInstallation = binary ? data.events.findLast(event => event === installation
         || event.kind === 'binary_installation_unavailable') : null;
     const { failuresOnly, query, linkedEvent, unavailableEvent, filtersToRestore, restoreFilters, section, filterEvents, searchEvents, reviewFailures,
-        failureCount, matchCount, page, pageCount, offset, visibleEvents, movePage } = useRemediationTimeline(data.events, binary);
+        failureCount, matchCount, page, pageCount, offset, visibleEvents, movePage } = useRemediationTimeline(data.events, binaryTimeline);
     const sections = {
         'attempt-summary': true,
         approval: Boolean(approval || approvalNotices?.length > 0),
@@ -3067,7 +3090,8 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
         'docker-deployment': Boolean(data.docker_deployment || data.docker_rollback || !data.rollout?.staged_authorized && ['composer', 'npm', 'gomod', 'docker-base'].includes(change.strategy)
             && ['monitoring', 'deployed'].includes(change.status) && evidence.candidate_image),
         'runtime-verification': Boolean(data.rollout),
-        'binary-installation': Boolean(binary && (latestInstallation || installationNotices?.length || urls.binary_download
+        'binary-bundle': bundle && change.status === 'approved',
+        'binary-installation': Boolean(binary && !bundle && (latestInstallation || installationNotices?.length || urls.binary_download
             || ['binary_approved', 'binary_deployed'].includes(change.display_status))),
         'execution-timeline': true,
     };
@@ -3154,12 +3178,26 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
             {executableReturn && <a href={urls.back} aria-label={'← ' + urls.back_label}>← {executableReturn}</a>}
             {rolloutScheduleReturn && <a href={urls.back} aria-label="← Docker rollout schedules">← Schedules</a>}
         </SectionNavigation>
-        {sections.approval && <RemediationApproval changeId={change.id} binary={binary} approval={approval}
+        {sections.approval && <RemediationApproval changeId={change.id} binary={binary} bundle={bundle} approval={approval}
             actions={actions} csrf={csrf} urls={urls} hasEvents={data.events.length > 0} notices={approvalNotices}
             refreshPending={progress.pending} refreshManually={refreshManually}/>}
         <RemediationPlan strategy={change.strategy} plan={plan} evidence={evidence}
             actions={originalUrl && <a id={originalFindingReturn ? remediationOriginalFindingLink : undefined}
                 href={originalUrl}>{binary ? 'Executable asset' : 'Original finding'}</a>}/>
+        {sections['binary-bundle'] && <Panel id="binary-bundle" title="Deployment bundle" aria-label="Deployment bundle" tabIndex={-1}
+            actions={urls.binary_download && <a class="button" href={urls.binary_download}>Download approved bundle</a>}>
+            <div class="settings-content">
+                <p>Check the archive against the approved SHA-256, extract it into an empty directory and run <code>sha256sum -c SHA256SUMS</code>.</p>
+                <p>Use <code>rootfs/</code> as the file tree for compatible Linux hosts, or build the included Dockerfile
+                    {plan.base_image ? ' with the pinned base image.' : <> with <code>--build-arg BASE_IMAGE=repository@sha256:…</code>.</>}</p>
+                <p>Approval covers these files. Each host or image rollout needs its own runtime checks.</p>
+            </div>
+            {urls.binary_download && evidence.binary_files?.map((file, index) =>
+                <div class="asset-row" key={file.path}>
+                    <div class="anywhere"><code>{file.path}</code><small class="mono anywhere">{file.sha256}</small></div>
+                    <a class="button secondary" href={urls.binary_download + '?file=' + index}>Download {file.path.split('/').pop()}</a>
+                </div>)}
+        </Panel>}
         {sections['binary-installation'] && <VerifyExecutableInstallation changeId={change.id} action={actions.binary_verify}
             token={csrf.binary_verify} tokenRefreshUrl={urls.binary_verify_token} download={urls.binary_download}
             approvedDigest={evidence.binary_sha256} observation={installation} latest={latestInstallation} notices={installationNotices}/>}
@@ -3218,7 +3256,7 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
                     {visibleEvents.map(({ event, openOutput }) => {
                         const id = 'execution-event-' + event.id;
                         const created = date(event.created_at, { seconds: true });
-                        const title = timelineEventTitle(event, binary);
+                        const title = timelineEventTitle(event, binaryTimeline);
                         const linked = linkedEvent?.id === event.id;
                         const revealNotice = linked && filtersToRestore ? 'execution-event-filter-change' : undefined;
                         const evidenceReturn = event.details.connection_settings_url && [timelineReturn, urls.refresh, location.pathname]
@@ -3236,7 +3274,7 @@ export function RemediationDetail({ data: initialData, csrf: initialCsrf, notice
                                         focusTimelineResults();
                                     }}>Restore filters</button>
                                 </div>}
-                                <EventDetail event={event} title={title} binary={binary}
+                                <EventDetail event={event} title={title} binary={binaryTimeline}
                                     openOutput={outputPreferences.get(event.id) ?? (openOutput || linked)}
                                     returnPath={evidenceReturn}
                                     onOutputChange={open => changeOutputPreference(event.id, open)}/>
@@ -3258,6 +3296,8 @@ const executableResult = /^executable-result-([a-f0-9]{64})$/;
 
 function RegisterExecutable({ registration, from, token, notices }) {
     const { fields: edit } = registration;
+    const [delivery, setDelivery] = useState(edit.delivery || 'installed');
+    const bundle = delivery === 'bundle';
     const title = registration.edit ? 'Edit executable' : 'Register an executable';
     const { submit, pending, problem, alert, errorId } = useRemediationAction(registration.action, executableRegistration, {
         draftToken: 'binary-save',
@@ -3278,21 +3318,38 @@ function RegisterExecutable({ registration, from, token, notices }) {
             {problem && <p id={errorId} class="notice" ref={alert} tabIndex={-1} role="alert"><ConnectionEditorError error={problem}/></p>}
             {registration.edit && <input type="hidden" name="edit" value={registration.edit}/>}
             {from && <input type="hidden" name="from" value={from}/>}
-            <label>Linux host<select name="host">
+            {registration.edit ? <input type="hidden" name="delivery" value={delivery}/> :
+                <Select label="Delivery" name="delivery" value={delivery} onChange={event => setDelivery(event.currentTarget.value)}
+                    options={[{ id: 'installed', name: 'Installed executable' }, { id: 'bundle', name: 'Deployment bundle for hosts and base images' }]}/>}
+            {bundle ? <>
+                <small>Build once from source and download the approved archive for compatible hosts or image builds. No installed copy is required.</small>
+                <Field label="Bundle name" name="bundle_name" value={edit.bundle_name} placeholder="php-8.2-linux-amd64" maxLength={80}
+                    readOnly={Boolean(registration.edit)} required/>
+            </> : <label>Linux host<select name="host">
                 <option value="" selected={!edit.host}>PatchRocket host</option>
                 {registration.hosts.map(host => <option key={host.id} value={host.id} selected={edit.host === host.id} disabled={!host.managed}>
                     {host.name}{!host.managed && ' · Add managed SSH credential'}
                 </option>)}
-            </select></label>
-            <Field label="Installed executable path" name="path" value={edit.path} placeholder="/opt/myapp/bin/myapp" required/>
+            </select></label>}
+            <Field label={bundle ? 'Destination path' : 'Installed executable path'} name="path" value={edit.path}
+                placeholder={bundle ? '/usr/local/bin/php' : '/opt/myapp/bin/myapp'} required/>
             <Select label="Application repository" name="repository" value={edit.repository} options={registration.repositories}
                 placeholder="Choose a repository" required/>
-            <Field label="Installed source commit" name="revision" value={edit.revision} placeholder="Full Git commit SHA" required/>
+            <Field label={bundle ? 'Baseline source commit' : 'Installed source commit'} name="revision" value={edit.revision} placeholder="Full Git commit SHA" required/>
             <Field label="Local builder image ID or digest" name="builder" value={edit.builder} placeholder="sha256:…" required/>
-            <Field label="Output path" name="output" value={edit.output} placeholder="dist/myapp" required/>
+            <Field label="Output path" name="output" value={edit.output} placeholder={bundle ? 'dist/php' : 'dist/myapp'} required/>
+            {bundle && <>
+                <label>Additional executables
+                    <textarea name="additional" rows={3} defaultValue={edit.additional || ''} placeholder="dist/php-fpm /usr/local/sbin/php-fpm"/>
+                </label>
+                <small>Optional. Enter one output and one absolute destination per line, separated by a space. The archive can contain up to 32 executables and total 128 MiB.</small>
+                <Field label="Base image digest" name="base_image" value={edit.base_image} placeholder="registry.example.com/runtime@sha256:…"/>
+                <small>Optional. The Dockerfile uses this pinned image or accepts BASE_IMAGE when your pipeline builds it.</small>
+            </>}
             <Field label="Committed build script" name="build" value={edit.build} placeholder="tools/build.sh" required/>
             <Field label="Committed test script" name="test" value={edit.test} placeholder="tools/test.sh" required/>
-            <small>The worker passes the output path as the first argument to both scripts and runs them without network access.</small>
+            <small>{bundle ? 'Both scripts run offline and receive the primary output path followed by each additional output path in order.'
+                : 'The worker passes the output path as the first argument to both scripts and runs them without network access.'}</small>
             <div class="actions"><button class="button" aria-disabled={Boolean(pending)}>Save executable</button>
                 {registration.edit && <a href={registration.cancel_url}>Cancel edit</a>}
             </div>
@@ -3389,6 +3446,7 @@ export function Binaries({ data, csrf, notices }) {
             {binaries.map(binary => {
                 const id = 'executable-result-' + binary.id;
                 const current = binary.id === selected;
+                const bundle = binary.delivery === 'bundle';
                 return <Panel key={binary.id} aria-labelledby={id}
                     title={<a class="anywhere" id={id} href={binary.url} aria-current={current ? 'location' : undefined}>{binary.name}</a>}
                     actions={<div class="actions">
@@ -3398,11 +3456,12 @@ export function Binaries({ data, csrf, notices }) {
                     </div>}>
                     {!settings && current && notices?.length > 0 && <div class="settings-content">{notices}</div>}
                     <dl class="facts">
-                        <Fact label="Installed path" class="mono anywhere">{binary.path || '—'}</Fact>
+                        <Fact label={bundle ? 'Destination path' : 'Installed path'} class="mono anywhere">{binary.path || '—'}</Fact>
                         {binary.source && <Fact label="Source" class="anywhere"><a href={binary.source.url}>{binary.source.name}</a></Fact>}
-                        <Fact label="Installed source commit" class="mono anywhere">{binary.revision || '—'}</Fact>
-                        <Fact label="Installed SHA-256" class="mono anywhere">{binary.digest || '—'}</Fact>
-                        <Fact label="Last observed"><InventoryTime value={binary.observed_at}/></Fact>
+                        <Fact label={bundle ? 'Baseline source commit' : 'Installed source commit'} class="mono anywhere">{binary.revision || '—'}</Fact>
+                        {bundle ? <Fact label="Base image" class="mono anywhere">{binary.base_image || 'Supplied at build time'}</Fact>
+                            : <Fact label="Installed SHA-256" class="mono anywhere">{binary.digest || '—'}</Fact>}
+                        <Fact label={bundle ? 'Last saved' : 'Last observed'}><InventoryTime value={binary.observed_at}/></Fact>
                     </dl>
                     {data.build_action && <QueueExecutableBuild binary={binary} action={data.build_action} token={csrf.build}
                         tokenRefreshUrl={data.build_token_url} showNotice={current && notices?.length > 0}/>}

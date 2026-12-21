@@ -37,7 +37,24 @@ pub(super) fn read_data(
     let admin = role == "admin";
     let status = change["status"].as_str().unwrap_or_default();
     let mut plan = if binary {
-        let mut plan = fields(&plan_data["profile"], &["path", "digest"]);
+        let profile = &plan_data["profile"];
+        let mut plan = fields(profile, &["path", "digest", "delivery"]);
+        if profile["delivery"] == "bundle" {
+            plan = fields(
+                profile,
+                &[
+                    "delivery",
+                    "bundle_name",
+                    "base_image",
+                    "output",
+                    "path",
+                    "additional",
+                    "builder",
+                    "build",
+                    "test",
+                ],
+            );
+        }
         if is_scalar(&plan_data["candidate"]) {
             plan["candidate"] = plan_data["candidate"].clone();
         }
@@ -77,6 +94,17 @@ pub(super) fn read_data(
             "binary_sha256",
         ],
     );
+    if binary
+        && plan["delivery"] == "bundle"
+        && let Some(files) = data["binary_files"].as_array()
+    {
+        evidence["binary_files"] = json!(
+            files
+                .iter()
+                .map(|file| fields(file, &["output", "path", "sha256", "bytes"]))
+                .collect::<Vec<_>>()
+        );
+    }
     if iac && is_scalar(&data["image_verification"]["image"]) {
         evidence["upstream_image"] = data["image_verification"]["image"].clone();
     }

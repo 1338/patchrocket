@@ -1413,7 +1413,8 @@ async fn postgres_dashboard(
                         return Ok(api_error(StatusCode::FORBIDDEN,"Operator access required."));
                     }
                     if !change_id(id) || read.one("SELECT id FROM changes WHERE id=?1 AND strategy='standalone-binary'
-                        AND status='approved' AND json_extract(data, '$.native_executable')='true'",&[&id],|row|row.get::<_,String>(0))
+                        AND status='approved' AND json_extract(data, '$.native_executable')='true'
+                        AND COALESCE(json_extract(data, '$.plan.profile.delivery'),'')<>'bundle'",&[&id],|row|row.get::<_,String>(0))
                         .map_err(failed)?.is_none() {
                         return Ok(api_error(StatusCode::NOT_FOUND,"Executable verification unavailable."));
                     }
@@ -1429,7 +1430,7 @@ async fn postgres_dashboard(
                     if matches!(detail["change"]["status"].as_str(),Some("approved"|"deployed")) {
                         detail["urls"]["binary_download"] = json!(format!("/remediations/{id}/binary"));
                     }
-                    if detail["change"]["status"] == "approved" {
+                    if detail["change"]["status"] == "approved" && detail["plan"]["delivery"] != "bundle" {
                         detail["actions"]["binary_verify"] = json!(format!("/remediations/{id}/verify-binary"));
                         detail["urls"]["binary_verify_token"] = json!(format!("/api/remediations/{id}/verify-binary-token"));
                         csrf["binary_verify"] = json!(form_token(&headers,&format!("verify-binary-{id}")));
@@ -1725,6 +1726,7 @@ async fn postgres_build_executable(
 
 async fn postgres_download_executable(
     State(state): State<LocalState>,
+    Query(download): Query<crate::executables::workflow::Download>,
     RoutePath(id): RoutePath<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -1742,7 +1744,7 @@ async fn postgres_download_executable(
                 "Operator access required.",
             ));
         }
-        Ok(match workflow::download(&mut db, &id) {
+        Ok(match workflow::download(&mut db, &id, download.file) {
             Ok(Some((name, bytes))) => {
                 let disposition =
                     HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))

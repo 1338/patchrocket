@@ -280,6 +280,9 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
                 let mut proof = audit.annotate(json!({"passed":passed,"patch_sha256":expected}));
                 if binary {
                     proof["binary_sha256"] = data["binary_sha256"].clone();
+                    if data["plan"]["profile"]["delivery"] == "bundle" {
+                        proof["delivery"] = json!("bundle");
+                    }
                 }
                 event(&mut tx, id, "independent", proof)?;
             }

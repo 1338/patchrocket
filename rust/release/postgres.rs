@@ -68,7 +68,8 @@ macro_rules! complete_evidence {
 }
 
 pub(crate) const DISPLAY_STATUS:&str=concat!(
-    "CASE WHEN c.strategy='standalone-binary' AND c.status IN ('approved','deployed') THEN 'binary_' || c.status
+    "CASE WHEN c.strategy='standalone-binary' AND c.status='approved' AND c.data::jsonb#>>'{plan,profile,delivery}'='bundle' THEN 'bundle_approved'
+          WHEN c.strategy='standalone-binary' AND c.status IN ('approved','deployed') THEN 'binary_' || c.status
      WHEN c.status='approved' AND CAST(r.data AS jsonb)#>>'{result,status}'='verified' AND ",
     complete_evidence!(),
     " THEN 'release_verified' ELSE c.status END"

@@ -300,7 +300,7 @@ const descriptions = {
     'docker-hosts': 'Collect containers and image digests from Docker contexts.',
     'linux-hosts': 'Connect Linux hosts over SSH or import offline inventory snapshots.',
     'worker-pools': 'Group worker installations and review membership changes.',
-    executables: 'Register installed executables with their source commit and build settings.',
+    executables: 'Register installed executables or build deployment bundles for hosts and base images.',
     discovery: 'Find delivery services, hosts, and clusters and connect them to PatchRocket.',
     integrations: 'Configure Jenkins, Harbor, and Argo CD for release tracking and scans.',
     registry_cleanup: 'Configure registry credentials and review artifact cleanup requests.',
@@ -318,7 +318,7 @@ const descriptions = {
 const searchTerms = {
     connections: 'ssh ansible infrastructure',
     'linux-hosts': 'ssh ansible offline inventory host collector package',
-    executables: 'binary installed path build script test script sha256 linux host',
+    executables: 'binary binaries installed path build script test script sha256 linux host deployment bundle base image Dockerfile',
     secrets: 'vault secrets credentials tokens passwords credential storage',
     registry_cleanup: 'harbor oci deletion artifact digest retention registry',
     compatibility: 'ollama openai ai composer source repair',
@@ -1883,6 +1883,7 @@ function AuditHistory({ data, csrf }) {
                 <label>Repository asset ID<input name="repository_scope" maxLength={64} defaultValue={data.repository_scope}/></label>
                 <label>Target<input name="target" defaultValue={data.target_filter}
                     placeholder={data.review_only ? 'Exact ID, Git revision, or SHA-256 digest' : kind === 'rollout' ? 'Exact ID, Git revision, or image'
+                        : ['remediation_approved', 'independent_verification'].includes(kind) ? 'Attempt ID or artifact SHA-256'
                         : kind === 'kubernetes_rollout' ? 'Exact ID, Kubernetes UID, or image'
                         : kind === 'on_demand_asset_scan' ? 'Exact asset ID, job ID, or image' : 'Exact ID, account, or host'}/></label>
                 {kind === 'independent_verification' && <label>Patch SHA-256

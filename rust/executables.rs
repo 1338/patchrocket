@@ -21,6 +21,7 @@ use crate::{
     server::asset_id,
 };
 
+mod bundle;
 pub(crate) mod workflow;
 const POST: &str = "/binaries/save";
 const SETTINGS: &str = "/settings/executables";
@@ -40,6 +41,10 @@ pub(crate) struct Form {
     pub(crate) _token: String,
     edit: String,
     from: String,
+    delivery: String,
+    bundle_name: String,
+    additional: String,
+    base_image: String,
     host: String,
     path: String,
     repository: String,
@@ -60,6 +65,10 @@ impl Form {
                 Some("_token") => result._token = field.text().await?,
                 Some("edit") => result.edit = field.text().await?,
                 Some("from") => result.from = field.text().await?,
+                Some("delivery") => result.delivery = field.text().await?,
+                Some("bundle_name") => result.bundle_name = field.text().await?,
+                Some("additional") => result.additional = field.text().await?,
+                Some("base_image") => result.base_image = field.text().await?,
                 Some("host") => result.host = field.text().await?,
                 Some("path") => result.path = field.text().await?,
                 Some("repository") => result.repository = field.text().await?,
@@ -408,12 +417,16 @@ impl RegistrationDb<'_> {
     }
 }
 
+struct InstalledHost {
+    identity: String,
+    name: String,
+    data: Value,
+}
+
 struct PendingRegistration {
     id: String,
     display: String,
-    host_identity: String,
-    host_name: String,
-    host_data: Value,
+    installed: Option<InstalledHost>,
     record: Value,
     prior: Option<String>,
     repository: Source,
@@ -434,21 +447,23 @@ impl PendingRegistration {
             )
     }
 
-    fn links(&self) -> [(&str, &str, &str, &str); 2] {
-        [
-            (
-                &self.host_identity,
-                &self.id,
-                "HOSTS",
-                "Registered executable",
-            ),
-            (
-                &self.id,
+    fn links(&self) -> impl Iterator<Item = (&str, &str, &str, &str)> {
+        self.installed
+            .iter()
+            .map(|host| {
+                (
+                    host.identity.as_str(),
+                    self.id.as_str(),
+                    "HOSTS",
+                    "Registered executable",
+                )
+            })
+            .chain(std::iter::once((
+                self.id.as_str(),
                 text(&self.record, "repository"),
                 "BUILT_FROM",
                 "Operator source link",
-            ),
-        ]
+            )))
     }
 }
 
@@ -479,20 +494,22 @@ pub(crate) fn save(db: &mut Client, form: &Form) -> Result<String, Error> {
     if changed != 1 {
         return Err(invalid("path", CHANGED).into());
     }
-    tx.execute("INSERT INTO assets(id,kind,name,observed_at,data) VALUES ($1,'linux',$2,$3,$4) ON CONFLICT(id) DO NOTHING",
-        &[&pending.host_identity,&pending.host_name,&at,&pending.host_data.to_string()])?;
-    if !tx
-        .query_one(
-            "SELECT EXISTS(SELECT 1 FROM assets WHERE id=$1 AND kind='linux')",
-            &[&pending.host_identity],
-        )?
-        .try_get::<_, bool>(0)?
-    {
-        return Err(invalid(
-            "host",
-            "The executable host identity conflicts with existing inventory.",
-        )
-        .into());
+    if let Some(host) = &pending.installed {
+        tx.execute("INSERT INTO assets(id,kind,name,observed_at,data) VALUES ($1,'linux',$2,$3,$4) ON CONFLICT(id) DO NOTHING",
+        &[&host.identity,&host.name,&at,&host.data.to_string()])?;
+        if !tx
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM assets WHERE id=$1 AND kind='linux')",
+                &[&host.identity],
+            )?
+            .try_get::<_, bool>(0)?
+        {
+            return Err(invalid(
+                "host",
+                "The executable host identity conflicts with existing inventory.",
+            )
+            .into());
+        }
     }
     tx.execute("DELETE FROM asset_links WHERE (target_id=$1 AND kind='HOSTS' AND discovery='Registered executable')
         OR (source_id=$1 AND kind='BUILT_FROM' AND discovery='Operator source link')",&[&id])?;
@@ -536,18 +553,20 @@ pub(crate) fn save_sqlite(db: &mut rusqlite::Connection, form: &Form) -> Result<
     if changed != 1 {
         return Err(invalid("path", CHANGED).into());
     }
-    tx.execute("INSERT INTO assets(id,kind,name,observed_at,data) VALUES (?1,'linux',?2,?3,?4) ON CONFLICT(id) DO NOTHING",
-        params![pending.host_identity,pending.host_name,at,pending.host_data.to_string()])?;
-    if !tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1 AND kind='linux')",
-        [&pending.host_identity],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Err(invalid(
-            "host",
-            "The executable host identity conflicts with existing inventory.",
-        )
-        .into());
+    if let Some(host) = &pending.installed {
+        tx.execute("INSERT INTO assets(id,kind,name,observed_at,data) VALUES (?1,'linux',?2,?3,?4) ON CONFLICT(id) DO NOTHING",
+        params![host.identity,host.name,at,host.data.to_string()])?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1 AND kind='linux')",
+            [&host.identity],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(invalid(
+                "host",
+                "The executable host identity conflicts with existing inventory.",
+            )
+            .into());
+        }
     }
     tx.execute("DELETE FROM asset_links WHERE (target_id=?1 AND kind='HOSTS' AND discovery='Registered executable')
         OR (source_id=?1 AND kind='BUILT_FROM' AND discovery='Operator source link')",[id])?;
@@ -566,26 +585,35 @@ fn prepare_registration(
 ) -> Result<PendingRegistration, Error> {
     let path = form.path.trim();
     let host_id = form.host.trim();
-    let id = duplicate_location(host_id, path);
+    let repo_id = form.repository.trim();
+    let bundle_name = form.bundle_name.trim();
+    let bundle = match form.delivery.as_str() {
+        "" | "installed" => false,
+        "bundle" if host_id.is_empty() => true,
+        _ => {
+            return Err(invalid(
+                "delivery",
+                "Choose an installed executable or a host-independent bundle.",
+            )
+            .into());
+        }
+    };
+    let id = if bundle {
+        bundle::identity(repo_id, bundle_name)?
+    } else {
+        duplicate_location(host_id, path)
+    };
     if !installed_path(path) {
-        return Err(invalid(
-            "path",
-            "Enter an absolute path to the installed executable.",
-        )
-        .into());
+        return Err(invalid("path", "Enter an absolute executable destination path.").into());
     }
     if !form.edit.is_empty() && (!asset_id(&form.edit) || form.edit != id) {
-        return Err(invalid(
-            "path",
-            "Register a new executable to change the host or installed path.",
-        )
-        .into());
+        return Err(invalid("path", "Register a new executable to change its identity.").into());
     }
     let revision = form.revision.trim();
     if !committed::revision_id(revision) {
         return Err(invalid(
             "revision",
-            "Enter the full Git commit ID for the installed executable.",
+            "Enter the full Git commit ID for the source baseline.",
         )
         .into());
     }
@@ -609,10 +637,21 @@ fn prepare_registration(
         )
         .into());
     }
-    let repo_id = form.repository.trim();
+    let mut record = json!({"path":path,"repository":repo_id,"revision":revision,
+        "builder":builder_image,"build":recipe[0].1,"test":recipe[1].1,"output":recipe[2].1});
+    if bundle {
+        record["delivery"] = json!("bundle");
+        record["bundle_name"] = json!(bundle_name);
+        record["additional"] = json!(form.additional.trim());
+        record["base_image"] = json!(form.base_image.trim());
+        bundle::outputs(&record)?;
+    }
     let source = db.source(repo_id)?;
     let host = db.location_host(host_id)?;
     let prior = db.prior(&id)?;
+    if bundle && form.edit.is_empty() && prior.is_some() {
+        return Err(invalid("bundle_name", "This repository already has a bundle with that name. Edit its registration or choose another name.").into());
+    }
     if !form.edit.is_empty() && prior.is_none() {
         return Err(invalid("path", CHANGED).into());
     }
@@ -637,10 +676,21 @@ fn prepare_registration(
         if !committed::text(directory, revision, input).is_ok_and(|content| !content.is_empty()) {
             return Err(invalid(
                 field,
-                "Choose a regular committed script from the installed source commit.",
+                "Choose a regular committed script from the baseline source commit.",
             )
             .into());
         }
+    }
+    if bundle {
+        return Ok(PendingRegistration {
+            id,
+            display: format!("{bundle_name} · Deployment bundle"),
+            installed: None,
+            record,
+            prior,
+            repository: source,
+            host: None,
+        });
     }
     let (hash, binding, host_key, name, local, port, target) = if let Some(host) = &host {
         let target = text(&host.data, "target");
@@ -671,8 +721,10 @@ fn prepare_registration(
         path.rsplit('/').next().expect("validated installed path")
     );
     let host_identity = format!("{:x}", Sha256::digest(format!("linux/{host_key}")));
-    let mut record = json!({"host":host_id,"target":target,"port":port,"path":path,"repository":repo_id,"revision":revision,
-        "digest":hash,"builder":builder_image,"build":recipe[0].1,"test":recipe[1].1,"output":recipe[2].1});
+    record["host"] = json!(host_id);
+    record["target"] = json!(target);
+    record["port"] = port;
+    record["digest"] = json!(hash);
     if let Some(local) = local {
         record["local_host"] = json!(local);
     }
@@ -687,9 +739,11 @@ fn prepare_registration(
     Ok(PendingRegistration {
         id,
         display,
-        host_identity,
-        host_name,
-        host_data,
+        installed: Some(InstalledHost {
+            identity: host_identity,
+            name: host_name,
+            data: host_data,
+        }),
         record,
         prior,
         repository: source,
@@ -777,6 +831,10 @@ fn page_read(
     admin: bool,
 ) -> Result<Page, Error> {
     const FIELDS: &[&str] = &[
+        "delivery",
+        "bundle_name",
+        "additional",
+        "base_image",
         "host",
         "path",
         "repository",
@@ -886,7 +944,7 @@ fn page_read(
             json!({"name":name,"url":url(&format!("/assets/{id}"),&[("from",&origin)],"asset-title")})
         });
         assets.push(json!({"id":id,"name":name,"observed_at":observed,"url":asset_url,"origin":origin,"edit_url":edit_url,
-            "source":source,"path":data["path"],"revision":data["revision"],"digest":data["digest"]}));
+            "source":source,"delivery":data["delivery"],"base_image":data["base_image"],"path":data["path"],"revision":data["revision"],"digest":data["digest"]}));
     }
     let search_is_registration = if asset_id(search) {
         db.one(

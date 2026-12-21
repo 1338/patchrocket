@@ -419,6 +419,8 @@ Use **Cloud delivery discovery** on the same page to queue read-only discovery f
 
 To adopt a discovered VM, enter its SSH destination, optional port, and managed credential. To adopt a discovered cluster, enter a kubeconfig context, namespace, and optional managed kubeconfig credential. The native worker queues inventory collection for new connections. PatchRocket reuses a saved connection when its credentials and scope match.
 
+To build once for several Linux hosts or a shared base image, choose **Deployment bundle** under **Settings → Standalone executables**. The [bundle workflow](#deployment-bundles-for-hosts-and-base-images) supports multiple outputs without requiring an installed file.
+
 Register local or managed SSH executables under **Settings → Standalone executables** on SQLite or PostgreSQL. PatchRocket reads the installed file's SHA-256 and links the executable to its host and registered source repository. Enter the full installed commit, committed build and test paths, expected output path and immutable builder image. The **Standalone executables** workspace lists the observed digest and recorded source commit. Use **Queue verified build** to select a descendant fixing commit. The worker checks the installed digest, builds and tests the artifact with the pinned local Docker builder, and stores the result in the selected database. Local executable registrations require the worker to see the same host and installed path. Use a managed SSH host connection when the worker and dashboard run on different machines. After approval, download the verified binary and use **Verify installation** once your delivery workflow installs it. PatchRocket marks it deployed only after a fresh observation matches the approved digest.
 
 Run `bin/check rust` to check the native components.
@@ -999,6 +1001,32 @@ Open **Standalone executables** in the dashboard. Register the installed executa
 Select a locally available builder image by ID or digest. The builder needs a POSIX shell, the toolchain, and the build dependencies. Configure committed build and test scripts and a repository-relative output path. Both scripts receive the output path as their first argument. The build must create an executable at that path. The test runs with a read-only workspace and both steps run offline. The fixing commit can change application code or dependencies while the configured build and test scripts stay at their reviewed versions.
 
 Queue the fixing commit, then review the source diff and the build and test results in Remediations. Approve and download the executable for your normal deployment process. After installation, select **Verify installation** to compare the file at the registered host path with the approved SHA-256. PatchRocket records the installation evidence and advances the executable's linked source revision when the digest matches.
+
+### Deployment bundles for hosts and base images
+
+Use **Settings → Standalone executables → Delivery → Deployment bundle for hosts and base images**. Each profile belongs to one source repository and has a unique name within it. Create a profile for each compatible runtime, accounting for CPU architecture, libc, linked libraries, extensions and configuration. Registration only creates a source link. You can build before you have a host.
+
+1. Choose the repository root and baseline Git commit. Set the immutable builder image ID or repository digest available on its assigned worker. That worker needs Docker and a checkout path visible to the daemon.
+2. Enter the build and test script paths from the baseline commit. Both scripts receive the primary output path as `$1`, then additional outputs as `$2`, `$3` and so on. Each argument is relative to the checkout and starts with `./`. Both scripts run offline. The test receives a read-only workspace. The sandbox uses a fixed hostname and sets `SOURCE_DATE_EPOCH` to the fixing commit time.
+3. Map each output to its intended absolute destination. Every output must be a newly created, regular executable. A bundle supports up to 32 files and a total archive size of 128 MiB. The optional **Base image digest** pins the generated Dockerfile to a reference such as `registry.example.com/runtime@sha256:…`. Leave it blank for host delivery or to supply `BASE_IMAGE` at image build time.
+4. In **Standalone executables**, select **Queue verified build** and enter a descendant fixing commit. Review the patch, builder, destinations and checksums. The scripts must remain unchanged. An independent check rebuilds the entire archive and compares its digest and source patch. The repository approval policy applies.
+5. After approval, an operator can download individual executables or the complete tar archive. **Settings → Operational audit** accepts the archive SHA-256 in **Target** and includes it in the approval and independent verification evidence and CSV.
+
+Compare the archive SHA-256 with the approval before extracting it into an empty directory. From there run `sha256sum -c SHA256SUMS`. The archive contains only the mapped files under `rootfs/`, a Dockerfile, `manifest.json` and `SHA256SUMS`. The manifest identifies the source, builder and file digests. Executables in the archive have mode 0755. Set the executable bit when using an individual browser download.
+
+For host delivery, pass the staged `rootfs/` tree to your rollout process. For an image, use the directory as the build context. Run `docker build -t runtime:reviewed .` for a pinned base or pass `--build-arg BASE_IMAGE=repository@sha256:…` for a pipeline-supplied base. Test the final image and publish it through your usual approval path. Consumers can share the resulting image digest. The archive digest identifies the payload. Image digests and per-target runtime observations remain separate. Downloading a bundle leaves the remediation at **Bundle approved** and does not change host inventory or verify a rollout.
+
+#### PHP CLI and PHP-FPM example
+
+The example [build script](resources/executables/php/build.sh) and [smoke test](resources/executables/php/test.sh) compile a minimal CLI and FPM runtime from a release archive. Adapt the configure flags, extensions and regression tests to your application before registering the baseline. The example uses a POSIX shell, GNU build tools, tar with xz, patch, sha256sum and strip. It assumes the source archive and toolchain are available offline.
+
+Commit both scripts at the root of a recipe repository with `php.tar.xz`, its trusted hexadecimal digest in `php.sha256`, the expected PHP version in `expected-version` and an initially empty `fix.patch`. The fixing commit supplies a reviewed patch against the extracted source with `a/` and `b/` paths. Pin a builder matching the target platform. Use `dist/php` for **Output path**, `/usr/local/bin/php` for **Destination path** and the following line in **Additional executables**.
+
+```text
+dist/php-fpm /usr/local/sbin/php-fpm
+```
+
+The example checks the CLI and FPM version and executes a small CLI program. A backport can retain the original upstream version. Add a regression test that distinguishes the fixed behavior and exercise the real configuration in the destination image.
 
 ### Track a Bitbucket release
 

@@ -1273,6 +1273,7 @@ pub(crate) fn sandbox_with(
         if write { "" } else { ",readonly" }
     );
     let mut docker = docker_command();
+    let compiler = command[0] == "go" || settings["executable_bundle"] == true;
     docker.args([
         "run",
         "--rm",
@@ -1285,24 +1286,20 @@ pub(crate) fn sandbox_with(
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
-        if command[0] == "go" {
+        if compiler {
             "--memory=4g"
         } else {
             "--memory=512m"
         },
-        if command[0] == "go" {
+        if compiler {
             "--memory-swap=4g"
         } else {
             "--memory-swap=512m"
         },
-        if command[0] == "go" {
-            "--cpus=4"
-        } else {
-            "--cpus=1.5"
-        },
+        if compiler { "--cpus=4" } else { "--cpus=1.5" },
         "--pids-limit=128",
         "--ulimit",
-        if command[0] == "go" {
+        if compiler {
             "fsize=536870912:536870912"
         } else {
             "fsize=134217728:134217728"
@@ -1310,7 +1307,7 @@ pub(crate) fn sandbox_with(
         "--user",
         &identity,
         "--tmpfs",
-        if command[0] == "go" {
+        if compiler {
             "/tmp:rw,nosuid,nodev,size=2g,mode=1777"
         } else {
             "/tmp:rw,nosuid,nodev,size=256m,mode=1777"
@@ -1350,7 +1347,7 @@ pub(crate) fn sandbox_with(
     docker.args(&command[1..]);
     let result = run(
         &mut docker,
-        if command[0] == "go" {
+        if compiler {
             Duration::from_secs(900)
         } else {
             LIMIT

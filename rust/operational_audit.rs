@@ -645,6 +645,7 @@ fn report_with_scope(
                     ({review_image}) = 'sha256:' || ?16
                     OR substr(({review_image}), length(({review_image})) - 71) = '@sha256:' || ?16
                     OR (kind IN ('export','independent','transition') AND json_extract(data, '$.patch_sha256') = ?16)
+                    OR (kind IN ('independent','transition') AND json_extract(data, '$.binary_sha256') = ?16)
                     OR (substr(kind, 1, 12) = 'ssh_archive_' AND
                         ?16 IN (json_extract(data, '$.digest'), json_extract(data, '$.runtime_sha256')))
                 )))
@@ -658,6 +659,8 @@ fn report_with_scope(
                     ?7 IN (id, json_extract(data, '$.argo_render.chart_revision'), json_extract(data, '$.argo_render.values_revision'),
                         json_extract(data, '$.argo_render.candidate_values_revision'), json_extract(data, '$.argo_render.deployment_revision'))
                 OR repository = ?7 OR repository_name = ?7
+                OR kind IN ('independent','transition') AND (?7 = json_extract(data, '$.binary_sha256')
+                    OR ?7 = 'sha256:' || json_extract(data, '$.binary_sha256'))
                 OR kind = 'approval_policy_saved' AND id = ?7
                 OR kind = 'transition' AND json_extract(data, '$.to') = 'approved'
                    AND EXISTS (SELECT 1 FROM changes c WHERE c.id = audit.change_id
@@ -895,6 +898,7 @@ fn report_with_scope(
                 _ => change.clone().unwrap_or_default(),
             };
             let (event, mut outcome) = event_summary(&kind, &data);
+            add_executable_digest(&mut outcome, &kind, &data);
             if matches!(kind.as_str(), "scheduled_asset_scan" | "on_demand_asset_scan")
                 && let (Some(context), Some(daemon)) = (data["docker_target"]["context"].as_str(), data["docker_target"]["daemon"].as_str())
             {
@@ -1428,6 +1432,7 @@ fn review_entry(
     {
         outcome.push_str(&format!(" · Patch SHA-256 {digest}"));
     }
+    add_executable_digest(&mut outcome, kind, data);
     add_review_publication_evidence(&mut outcome, kind, data);
     add_review_package_evidence(&mut outcome, kind, data);
     add_host_worker_evidence(&mut outcome, kind, data);
@@ -1559,6 +1564,17 @@ fn add_review_infrastructure_evidence(evidence: &mut String, data: &Value) {
             .filter(|value| crate::linux_hosts::archives::valid_digest(value))
     {
         evidence.push_str(&format!(" · Observed image digest sha256:{digest}"));
+    }
+}
+
+fn add_executable_digest(outcome: &mut String, kind: &str, data: &Value) {
+    if data["delivery"] == "bundle"
+        && matches!(kind, "transition" | "independent")
+        && let Some(digest) = data["binary_sha256"]
+            .as_str()
+            .filter(|value| crate::linux_hosts::archives::valid_digest(value))
+    {
+        outcome.push_str(&format!(" · Bundle SHA-256 {digest}"));
     }
 }
 

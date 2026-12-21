@@ -2152,6 +2152,119 @@ test.describe('managed EKS credentials', () => {
     });
 });
 
+test('build a deployment bundle for hosts and base images without an installed copy', async ({ native, page }, testInfo) => {
+    test.setTimeout(90_000);
+    let builder;
+    try {
+        builder = execFileSync('docker', ['image', 'inspect', '--format', '{{.Id}}', 'postgres:16-alpine'], { encoding: 'utf8' }).trim();
+    } catch {
+        test.skip(true, 'Needs the offline builder image.');
+    }
+    await bootstrap(page, native);
+    const repository = await native.createRepository({
+        'build.sh': 'set -eu\ntest -n "$SOURCE_DATE_EPOCH"\ntest "$(uname -n)" = patchrocket-build\nmkdir dist\ncp cli.sh "$1"\ncp service.sh "$2"\nchmod 755 "$1" "$2"\n',
+        'test.sh': 'set -eu\ntest "$("$1")" = fixed\ntest "$("$2")" = service\n',
+        'cli.sh': '#!/bin/sh\necho old\n',
+        'service.sh': '#!/bin/sh\necho service\n',
+    });
+    const revision = () => execFileSync('git', ['-C', repository, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const baseline = revision();
+    await native.commitRepositoryFile(repository, 'cli.sh', '#!/bin/sh\necho fixed\n');
+    const fixing = revision();
+    native.startWorker();
+    await page.goto(native.origin + '/settings/connections');
+    await page.getByLabel('Name', { exact: true }).fill('Bundle source fixture');
+    await page.getByLabel('Absolute checkout path').fill(repository);
+    await page.getByRole('button', { name: 'Save and discover' }).click();
+    const source = page.locator('.asset-row').filter({ hasText: 'Bundle source fixture' });
+    await expect.poll(async () => {
+        await reloadDashboard(page);
+        return source.getByRole('link', { name: 'View asset' }).count();
+    }, { timeout: 15_000 }).toBe(1);
+
+    await page.goto(native.origin + '/settings/executables');
+    const form = page.getByRole('region', { name: 'Register an executable' });
+    await form.getByLabel('Delivery').selectOption('bundle');
+    await expect(form.locator('[name=host]')).toHaveCount(0);
+    await form.getByLabel('Bundle name').fill('runtime-linux');
+    await form.getByLabel('Destination path').fill('/usr/local/bin/cli');
+    await form.getByLabel('Application repository').selectOption({ label: 'source' });
+    await form.getByLabel('Baseline source commit').fill(baseline);
+    await form.getByLabel('Local builder image ID or digest').fill(builder);
+    await form.getByLabel('Output path').fill('dist/cli');
+    await form.getByLabel('Additional executables').fill('dist/service /usr/local/bin/cli');
+    await form.getByLabel('Committed build script').fill('build.sh');
+    await form.getByLabel('Committed test script').fill('test.sh');
+    await form.getByRole('button', { name: 'Save executable' }).click();
+    await expect(form.getByRole('alert')).toContainText('non-overlapping');
+    const extra = 'dist/service /usr/local/sbin/service';
+    await form.getByLabel('Additional executables').fill(extra);
+    await form.getByRole('button', { name: 'Save executable' }).click();
+    await expect(page.getByRole('region', { name: 'Edit executable' }).getByLabel('Additional executables')).toHaveValue(extra);
+    await page.goto(native.origin + '/binaries');
+    await page.getByRole('link', { name: 'runtime-linux · Deployment bundle', exact: true }).click();
+    await expect(page.getByText('Built from', { exact: true })).toBeVisible();
+    await expect(page.getByText('Hosted by', { exact: true })).toHaveCount(0);
+    await page.goto(native.origin + '/binaries');
+    await page.locator('summary').getByText('Queue verified build', { exact: true }).click();
+    await page.getByLabel('Fixing commit').fill(fixing);
+    await page.getByRole('button', { name: 'Queue verified build', exact: true }).click();
+    await page.waitForURL('**/remediations/**');
+    const remediation = new URL(page.url()).pathname;
+    const approve = page.getByRole('button', { name: 'Approve bundle' });
+    await expect.poll(async () => {
+        await reloadDashboard(page);
+        return approve.count();
+    }, { timeout: 25_000 }).toBe(1);
+    expect((await page.request.get(native.origin + remediation + '/binary')).status()).toBe(404);
+    expect((await page.request.get(native.origin + remediation + '/binary?file=0')).status()).toBe(404);
+    await expect(page.locator('#remediation-plan')).toContainText('dist/service → /usr/local/sbin/service');
+    const tokenScope = 'independent-verification-' + remediation.split('/').pop();
+    const tokens = await page.request.get(native.origin + '/api' + remediation + '/approval-tokens');
+    const verification = await page.request.post(native.origin + remediation + '/independent-verification', {
+        multipart: { _token: (await tokens.json())[tokenScope] },
+    });
+    expect(verification.status()).toBe(200);
+    await expect.poll(async () => {
+        await reloadDashboard(page);
+        return page.locator('#execution-timeline').textContent();
+    }, { timeout: 25_000 }).toContain('Independent · Executable rebuild and tests');
+    await expect(page.locator('#execution-timeline')).not.toContainText('Failed');
+    await approve.click();
+    const download = page.getByRole('link', { name: 'Download approved bundle' });
+    await expect(download).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Verify installation' })).toHaveCount(0);
+    const response = await page.request.get(native.origin + await download.getAttribute('href'));
+    expect(response.status()).toBe(200);
+    const archive = await response.body();
+    const hash = createHash('sha256').update(archive).digest('hex');
+    expect(response.headers()['content-disposition']).toContain('runtime-linux-' + hash.slice(0, 16) + '.tar');
+    await expect(page.locator('#remediation-plan')).toContainText(hash);
+    const cwd = testInfo.outputPath('bundle');
+    await mkdir(cwd);
+    execFileSync('tar', ['-xf', '-'], { cwd, input: archive });
+    execFileSync('sha256sum', ['-c', 'SHA256SUMS'], { cwd });
+    const manifest = JSON.parse(await readFile(join(cwd, 'manifest.json'), 'utf8'));
+    expect(manifest).toMatchObject({ baseline, commit: fixing, builder_id: builder });
+    expect(manifest.files.map(item => item.path)).toEqual(['/usr/local/bin/cli', '/usr/local/sbin/service']);
+    expect(execFileSync(join(cwd, 'rootfs/usr/local/bin/cli'), { encoding: 'utf8' }).trim()).toBe('fixed');
+    expect(execFileSync(join(cwd, 'rootfs/usr/local/sbin/service'), { encoding: 'utf8' }).trim()).toBe('service');
+    expect(await readFile(join(cwd, 'Dockerfile'), 'utf8')).toContain('COPY rootfs/ /');
+    expect((await page.request.get(native.origin + '/api' + remediation + '/verify-binary-token')).status()).toBe(404);
+    const single = page.getByRole('link', { name: 'Download service' });
+    const service = await page.request.get(native.origin + await single.getAttribute('href'));
+    expect(service.status()).toBe(200);
+    expect(createHash('sha256').update(await service.body()).digest('hex')).toBe(manifest.files[1].sha256);
+    expect((await page.request.get(native.origin + remediation + '/binary?file=2')).status()).toBe(404);
+    await page.goto(native.origin + '/settings/audit?kind=remediation_approved&target=' + hash);
+    await expect(page.getByRole('listitem').filter({ hasText: 'Remediation approved' })).toContainText(hash);
+    const auditCsv = await page.request.get(native.origin + await page.getByRole('link', { name: 'Download filtered CSV' }).getAttribute('href'));
+    expect(await auditCsv.text()).toContain(hash);
+    await page.goto(native.origin + '/remediations');
+    await expect(page.getByRole('link', { name: 'Review bundle' })).toHaveAttribute('href', /#binary-bundle$/);
+    await expect(page.getByRole('region', { name: 'Remediation results' }).getByText('Bundle approved', { exact: true })).toBeVisible();
+});
+
 test('register an installed executable and link its observed digest to its source', async ({ native, page }, testInfo) => {
     test.setTimeout(75_000);
     await bootstrap(page, native);

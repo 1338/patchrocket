@@ -114,7 +114,7 @@ pub(crate) fn enqueue(
     if registered.profile["revision"] == candidate {
         return Err(invalid(
             "candidate",
-            "The fixing commit must differ from the installed commit.",
+            "The fixing commit must differ from the source baseline.",
         )
         .into());
     }
@@ -229,6 +229,7 @@ pub(crate) fn process(db: &mut Connection, job: &ClaimedJob) -> Result<&'static 
             ))
         },
         |registered| {
+            if !registered.is_bundle() {
             let hash = registered
                 .observe_with(|reference| crate::secrets::bundle(db, reference))
                 .map_err(|error| (HOST_CHECK.into(), error.message))?;
@@ -237,6 +238,7 @@ pub(crate) fn process(db: &mut Connection, job: &ClaimedJob) -> Result<&'static 
                     HOST_CHECK.into(),
                     "The installed digest changed. Confirm its source revision before building.",
                 ));
+            }
             }
             build_with(
                 &mut RegistrationDb::Sqlite(db),
@@ -278,6 +280,9 @@ pub(crate) fn process(db: &mut Connection, job: &ClaimedJob) -> Result<&'static 
                 json!(format!("{:x}", Sha256::digest(candidate.patch.as_bytes())));
             data["patch"] = json!(candidate.patch);
             data["binary_sha256"] = json!(candidate.proof);
+            if candidate.files.is_array() {
+                data["binary_files"] = candidate.files;
+            }
             tx.execute(
                 "UPDATE changes SET data=?2 WHERE id=?1",
                 params![id, data.to_string()],
@@ -354,35 +359,33 @@ fn artifact(db: &Connection, id: &str, hash: &str) -> Result<Option<Vec<u8>>, Er
     Ok(content.filter(|file| format!("{:x}", Sha256::digest(file)) == hash))
 }
 
-pub(crate) fn download(db: &Connection, id: &str) -> Result<Option<(String, Vec<u8>)>, Error> {
+pub(crate) fn download(
+    db: &Connection,
+    id: &str,
+    index: Option<usize>,
+) -> Result<Option<(String, Vec<u8>)>, Error> {
     if !change_id(id) {
         return Ok(None);
     }
     let tx = db.unchecked_transaction()?;
     let raw: Option<String> = tx.query_row(
-        "SELECT data FROM changes WHERE id=?1 AND strategy='standalone-binary' AND status IN ('approved','deployed') AND json_extract(data,'$.native_executable')=1",
+        "SELECT data FROM changes WHERE id=?1 AND strategy='standalone-binary' AND status IN ('approved','deployed') AND json_extract(data,'$.native_executable')=1
+        AND (COALESCE(json_extract(data,'$.plan.profile.delivery'),'')<>'bundle'
+            OR EXISTS (SELECT 1 FROM audit a WHERE a.change_id=changes.id AND a.kind='transition'
+                AND json_extract(a.data,'$.to')='approved' AND json_extract(a.data,'$.binary_sha256')=json_extract(changes.data,'$.binary_sha256')))",
         [id], |row|row.get(0),
     ).optional()?;
     let Some(raw) = raw else {
         return Ok(None);
     };
     let data: Value = serde_json::from_str(&raw)?;
-    let path = text(&data["plan"]["profile"], "path");
     let expected = text(&data, "binary_sha256");
-    if !installed_path(path) || !digest(expected) {
+    if !digest(expected) {
         return Ok(None);
     }
     let file = artifact(&tx, id, expected)?;
     tx.commit()?;
-    Ok(file.map(|file| {
-        (
-            path.rsplit('/')
-                .next()
-                .expect("validated installed path")
-                .to_owned(),
-            file,
-        )
-    }))
+    Ok(file.and_then(|file| bundle::download(&data, file, index)))
 }
 
 pub(crate) fn verify_installation(
@@ -410,6 +413,11 @@ pub(crate) fn verify_installation(
     let Some(registered) = registration(db, &asset, &data)? else {
         return Ok(Installation::Held(CHANGED));
     };
+    if registered.is_bundle() {
+        return Ok(Installation::Held(
+            "A deployment bundle has no registered installation to verify.",
+        ));
+    }
     let actual = registered.observe_with(|reference| crate::secrets::bundle(db, reference));
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current: bool = tx.query_row(
@@ -487,7 +495,7 @@ pub(crate) fn verify_independent(
     let result = build_with(&mut RegistrationDb::Sqlite(db), &registered, text(&data["plan"], "candidate"))
         .map_err(|(_, reason)| reason)
         .and_then(|candidate| {
-            if data["binary_sha256"] == candidate.proof && data["patch"] == candidate.patch {
+            if data["binary_sha256"] == candidate.proof && data["patch"] == candidate.patch && data["binary_files"] == candidate.files {
                 Ok(())
             } else {
                 Err("The independent build did not reproduce both the executable digest and source patch.")
@@ -508,12 +516,11 @@ pub(crate) fn verify_independent(
         "check",
         json!({"label":"Independent · Executable rebuild and tests","passed":passed,"round":0,"log":result.err()}),
     )?;
-    event(
-        &tx,
-        id,
-        "independent",
-        audit.annotate(json!({"passed":passed,"patch_sha256":data["patch_sha256"],"binary_sha256":data["binary_sha256"]})),
-    )?;
+    let mut proof = audit.annotate(json!({"passed":passed,"patch_sha256":data["patch_sha256"],"binary_sha256":data["binary_sha256"]}));
+    if registered.is_bundle() {
+        proof["delivery"] = json!("bundle");
+    }
+    event(&tx, id, "independent", proof)?;
     tx.commit()?;
     Ok(if passed {
         Outcome::Passed

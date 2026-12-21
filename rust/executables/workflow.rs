@@ -91,7 +91,15 @@ impl Registration {
         let profile = serde_json::from_str(raw)?;
         if !committed::revision_id(text(&profile, "revision"))
             || !installed_path(text(&profile, "path"))
-            || !digest(text(&profile, "digest"))
+            || match text(&profile, "delivery") {
+                "" | "installed" => !digest(text(&profile, "digest")),
+                "bundle" => {
+                    !text(&profile, "host").is_empty()
+                        || profile.get("digest").is_some()
+                        || bundle::outputs(&profile).is_err()
+                }
+                _ => true,
+            }
             || !builder(text(&profile, "builder"))
             || ["build", "test", "output"].iter().any(|key| {
                 let value = text(&profile, key);
@@ -100,7 +108,7 @@ impl Registration {
         {
             return Err(invalid(
                 "binary",
-                "Confirm the installed source and build settings in the executable registration.",
+                "Confirm the source and build settings in the executable registration.",
             )
             .into());
         }
@@ -158,6 +166,10 @@ impl Registration {
             }
         }
         Ok(true)
+    }
+
+    fn is_bundle(&self) -> bool {
+        self.profile["delivery"] == "bundle"
     }
 
     fn observe(&self, db: &mut Client) -> Result<String, Invalid> {
@@ -237,7 +249,7 @@ pub(crate) fn enqueue(
     if registration.profile["revision"] == candidate {
         return Err(invalid(
             "candidate",
-            "The fixing commit must differ from the installed commit.",
+            "The fixing commit must differ from the source baseline.",
         )
         .into());
     }
@@ -302,7 +314,13 @@ pub(crate) fn retry_data(
     Ok(registration(tx, asset, data)?.map(|record| record.data(text(&data["plan"], "candidate"))))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct Download {
+    pub(crate) file: Option<usize>,
+}
+
 struct Candidate {
+    files: Value,
     patch: String,
     proof: String,
     file: Vec<u8>,
@@ -355,7 +373,7 @@ fn build_with(
         {
             return Err(failed(
                 SOURCE_CHECK,
-                "Both the installed revision and fixing revision must be full Git commit IDs.",
+                "Both the source baseline and fixing revision must be full Git commit IDs.",
             ));
         }
     }
@@ -375,7 +393,7 @@ fn build_with(
     {
         return Err(failed(
             SOURCE_CHECK,
-            "The fixing commit must descend from the installed source commit.",
+            "The fixing commit must descend from the baseline source commit.",
         ));
     }
     let diff = git_bytes(
@@ -470,18 +488,21 @@ fn build_with(
             ));
         }
     }
-    let output = text(profile, "output");
-    let path = work.join(output);
-    if fs::symlink_metadata(&path).is_ok() {
+    let outputs = bundle::outputs(profile).map_err(|why| failed(SOURCE_CHECK, why.message))?;
+    if outputs
+        .iter()
+        .any(|output| fs::symlink_metadata(work.join(output.source)).is_ok())
+    {
         return Err(failed(
             BUILD_CHECK,
-            "The build script must create a new executable at the configured output path.",
+            "The build script must create every executable at a new output path.",
         ));
     }
     let socket = deployment::docker_host().map_err(|why| failed(BUILD_CHECK, why))?;
     let builder =
         builder_id(&socket, text(profile, "builder")).map_err(|why| failed(BUILD_CHECK, why))?;
-    let settings = json!({"image":builder,"network":"none"});
+    let settings =
+        json!({"image":builder,"network":"none","executable_bundle":registered.is_bundle()});
     let mut checks = vec![SOURCE_CHECK.to_owned()];
     go_checks(
         db,
@@ -492,17 +513,50 @@ fn build_with(
         &builder,
         &mut checks,
     )?;
+    let mut sandbox_args = vec!["--entrypoint=/bin/sh"];
+    let epoch;
+    if registered.is_bundle() {
+        // Compilers can embed the build clock and the random container hostname.
+        let seconds = git_bytes(
+            repo,
+            &[
+                "--no-replace-objects",
+                "log",
+                "-1",
+                "--no-show-signature",
+                "--format=%ct",
+                candidate,
+            ],
+            32,
+        )
+        .ok()
+        .and_then(|bytes| std::str::from_utf8(&bytes).ok()?.trim().parse::<u64>().ok())
+        .ok_or_else(|| {
+            failed(
+                SOURCE_CHECK,
+                "The fixing commit needs a valid build timestamp.",
+            )
+        })?;
+        epoch = format!("--env=SOURCE_DATE_EPOCH={seconds}");
+        sandbox_args.extend(["--hostname=patchrocket-build", epoch.as_str()]);
+    }
     let run = |file: &str, write| {
         let file = format!("./{file}");
-        let output = format!("./{output}");
+        let args = outputs
+            .iter()
+            .map(|output| format!("./{}", output.source))
+            .collect::<Vec<_>>();
+        let command = std::iter::once(file.as_str())
+            .chain(args.iter().map(String::as_str))
+            .collect::<Vec<_>>();
         preparation::sandbox_with(
             &settings,
             &work,
-            &[&file, &output],
+            &command,
             write,
             false,
             Some(&socket),
-            &["--entrypoint=/bin/sh"],
+            &sandbox_args,
         )
     };
     if !run(recipe[0], true) {
@@ -511,14 +565,19 @@ fn build_with(
             "The sandboxed standalone executable build failed.",
         ));
     }
-    let path = regular(&work, output).ok_or_else(|| {
-        failed(
-            BUILD_CHECK,
-            "The build did not produce a regular executable at the configured path.",
-        )
-    })?;
-    let file = binary_bytes(&path).map_err(|why| failed(BUILD_CHECK, why))?;
-    let proof = format!("{:x}", Sha256::digest(&file));
+    let mut files = Vec::new();
+    let mut remaining = MAX_BINARY;
+    for &output in &outputs {
+        let path = regular(&work, output.source).ok_or_else(|| {
+            failed(
+                BUILD_CHECK,
+                "The build did not produce all configured executables as regular files.",
+            )
+        })?;
+        let file = binary_bytes(&path, remaining).map_err(|why| failed(BUILD_CHECK, why))?;
+        remaining -= file.len() as u64;
+        files.push((output, file));
+    }
     checks.push(BUILD_CHECK.into());
     if regular(&work, recipe[1])
         .and_then(|path| fs::read(path).ok())
@@ -531,24 +590,34 @@ fn build_with(
         ));
     }
     if !run(recipe[1], false)
-        || regular(&work, output)
-            .and_then(|path| local_digest(path.to_str()?).ok())
-            .as_deref()
-            != Some(&proof)
+        || files.iter().any(|(output, bytes)| {
+            regular(&work, output.source).and_then(|path| local_digest(path.to_str()?).ok())
+                != Some(format!("{:x}", Sha256::digest(bytes)))
+        })
     {
         return Err(failed(
             TEST_CHECK,
-            "The standalone executable did not pass its read-only test or its digest changed.",
+            "The read-only test failed or an executable digest changed.",
         ));
     }
+    checks.push(TEST_CHECK.into());
+    let (file, files) = if registered.is_bundle() {
+        let archive = bundle::pack(profile, candidate, &builder, &patch, &files)
+            .map_err(|why| failed("Package deployment bundle", why))?;
+        checks.push("Package deployment bundle".into());
+        archive
+    } else {
+        (files.pop().expect("single executable").1, Value::Null)
+    };
+    let proof = format!("{:x}", Sha256::digest(&file));
     if profile["digest"] == proof {
         return Err(failed(
             TEST_CHECK,
             "The built executable is identical to the already installed executable.",
         ));
     }
-    checks.push(TEST_CHECK.into());
     Ok(Candidate {
+        files,
         patch,
         proof,
         file,
@@ -598,8 +667,8 @@ fn regular(work: &Path, path: &str) -> Option<PathBuf> {
     Some(current)
 }
 
-fn binary_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
-    const BAD: &str = "The build must produce a regular executable up to 128 MB.";
+fn binary_bytes(path: &Path, remaining: u64) -> Result<Vec<u8>, &'static str> {
+    const BAD: &str = "The build must produce regular executable files totaling at most 128 MiB.";
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
@@ -608,12 +677,12 @@ fn binary_bytes(path: &Path) -> Result<Vec<u8>, &'static str> {
     let metadata = file.metadata().map_err(|_| BAD)?;
     if !metadata.is_file()
         || metadata.mode() & 0o111 == 0
-        || !(1..=MAX_BINARY).contains(&metadata.len())
+        || !(1..=remaining).contains(&metadata.len())
     {
         return Err(BAD);
     }
     let mut output = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_BINARY + 1)
+    file.take(remaining + 1)
         .read_to_end(&mut output)
         .map_err(|_| BAD)?;
     if output.len() as u64 != metadata.len() {
@@ -834,6 +903,7 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
             ))
         },
         |registered| {
+            if !registered.is_bundle() {
             let hash = registered
                 .observe(db)
                 .map_err(|error| (HOST_CHECK.into(), error.message))?;
@@ -842,6 +912,7 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
                     HOST_CHECK.into(),
                     "The installed digest changed. Confirm its source revision before building.",
                 ));
+            }
             }
             build(db, registered, candidate)
         },
@@ -882,6 +953,9 @@ pub(crate) fn process(db: &mut Client, job: &Job) -> Result<&'static str, Error>
                 json!(format!("{:x}", Sha256::digest(candidate.patch.as_bytes())));
             data["patch"] = json!(candidate.patch);
             data["binary_sha256"] = json!(candidate.proof);
+            if candidate.files.is_array() {
+                data["binary_files"] = candidate.files;
+            }
             tx.execute(
                 "UPDATE changes SET data=$2 WHERE id=$1",
                 &[&id, &data.to_string()],
@@ -952,7 +1026,10 @@ pub(crate) fn verify_independent(
         .ok_or(CHANGED)?;
     let candidate =
         build(db, &registered, text(&data["plan"], "candidate")).map_err(|(_, reason)| reason)?;
-    if data["binary_sha256"] != candidate.proof || data["patch"] != candidate.patch {
+    if data["binary_sha256"] != candidate.proof
+        || data["patch"] != candidate.patch
+        || data["binary_files"] != candidate.files
+    {
         return Err(
             "The independent build did not reproduce both the executable digest and source patch.",
         );
@@ -984,21 +1061,27 @@ pub(crate) fn approval_ready(
     )?.is_some())
 }
 
-pub(crate) fn download(db: &mut Client, id: &str) -> Result<Option<(String, Vec<u8>)>, Error> {
+pub(crate) fn download(
+    db: &mut Client,
+    id: &str,
+    index: Option<usize>,
+) -> Result<Option<(String, Vec<u8>)>, Error> {
     if !change_id(id) {
         return Ok(None);
     }
     let row = db.query_opt(
         "SELECT c.data FROM changes c WHERE c.id=$1 AND c.strategy='standalone-binary'
-        AND c.status IN ('approved','deployed') AND c.data::jsonb->>'native_executable'='true'",
+        AND c.status IN ('approved','deployed') AND c.data::jsonb->>'native_executable'='true'
+        AND (c.data::jsonb#>>'{plan,profile,delivery}' IS DISTINCT FROM 'bundle'
+            OR EXISTS (SELECT 1 FROM audit a WHERE a.change_id=c.id AND a.kind='transition'
+                AND a.data::jsonb->>'to'='approved' AND a.data::jsonb->>'binary_sha256'=c.data::jsonb->>'binary_sha256'))",
         &[&id],
     )?;
     let Some(row) = row else { return Ok(None) };
     let raw: String = row.try_get(0)?;
     let data: Value = serde_json::from_str(&raw)?;
-    let path = text(&data["plan"]["profile"], "path");
     let expected = text(&data, "binary_sha256");
-    if !installed_path(path) || !digest(expected) {
+    if !digest(expected) {
         return Ok(None);
     }
     let artifact = db.query_opt(
@@ -1008,15 +1091,7 @@ pub(crate) fn download(db: &mut Client, id: &str) -> Result<Option<(String, Vec<
     )?.map(|row|row.try_get::<_,Vec<u8>>(0)).transpose()?;
     Ok(artifact
         .filter(|file| format!("{:x}", Sha256::digest(file)) == expected)
-        .map(|file| {
-            (
-                path.rsplit('/')
-                    .next()
-                    .expect("validated installed path")
-                    .to_owned(),
-                file,
-            )
-        }))
+        .and_then(|file| bundle::download(&data, file, index)))
 }
 
 pub(crate) enum Installation {
@@ -1049,6 +1124,11 @@ pub(crate) fn verify_installation(
     let Some(registered) = registration(db, asset, &data)? else {
         return Ok(Installation::Held(CHANGED));
     };
+    if registered.is_bundle() {
+        return Ok(Installation::Held(
+            "A deployment bundle has no registered installation to verify.",
+        ));
+    }
     let actual = registered.observe(db);
     let mut tx = db
         .build_transaction()

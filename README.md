@@ -295,7 +295,7 @@ Open `http://127.0.0.1:8080`, enter the one-time setup code, and create an admin
 
 Use **Settings → Connections → Test repository access** to check a local checkout or HTTPS repository and its committed subdirectory before saving. The check runs on the Rust worker and appears under **Queue → Connection checks**.
 
-For dependency remediation, configure the local worker image and resolver network under **Settings → Connections**. Open a finding from a scanned repository root and select **Prepare patch**. The worker resolves the update in Docker, runs repository tests without network access, and rescans the candidate. When a policy requires independent verification, queue it from the remediation page. The worker reconstructs the exact recorded patch in a fresh checkout before running a separate set of checks.
+For dependency remediation, configure the local worker image and resolver network under **Settings → Connections**. Open a finding from a scanned repository root or a standalone npm project in a configured subdirectory and select **Prepare patch**. The worker resolves the update in Docker, runs repository tests without network access, and rescans the candidate. When a policy requires independent verification, queue it from the remediation page. The worker reconstructs the exact recorded patch in a fresh checkout before running a separate set of checks.
 
 For Composer compatibility repair, choose Ollama or OpenAI under **Settings → Compatibility repair** and select the editable PHP files below `src/` in the local repository connection. Saving the connection queues rediscovery. Use **Discover models** to list models and **Check reasoning options** to inspect the selected model. OpenAI requires permission to send selected files and either a managed OpenAI credential or a saved API key for repair. After a successful dependency rescan, a failing PHPUnit or PHPStan check can trigger a proposal. The worker applies accepted replacements inside the isolated checkout and repeats verification before the patch enters approval.
 
@@ -1132,7 +1132,11 @@ When the reviewed plan specifies a Docker health probe command, PatchRocket chec
 
 ### npm remediation
 
-For a single-package Node.js project with `package-lock.json` v2/v3, a direct affected dependency, and a real `npm test` script:
+Use a single-package Node.js project with `package-lock.json` v2/v3, a direct affected dependency, and a real `npm test` script. For a standalone package inside a larger local repository, set **Repository subdirectory** under **Settings → Connections** to the directory containing both package files. The worker tests only the committed subtree and records repository-relative paths in the patch. Projects that rely on a parent workspace lockfile need a separate workflow.
+
+Configure the Node worker image and resolver network under **Settings → Connections**. For initial setup or automation, the equivalent CLI operation is `patchrocket inventory worker-settings patchrocket-node-worker:local patchrocket-resolver` with an existing Docker bridge named `patchrocket-resolver`. When the worker runs inside Compose and uses the host Docker socket, bind a private writable scratch directory at the same absolute path on both sides and set the worker’s `TMPDIR` to that path so Docker can mount the candidate.
+
+Build the Node worker image after building `patchrocket-worker:local`. Scan the repository and queue the finding.
 
 ```sh
 docker build -f tools/node-worker.Dockerfile -t patchrocket-node-worker:local .
@@ -1140,9 +1144,9 @@ target/release/patchrocket change queue FINDING_ID --strategy=npm
 target/release/patchrocket worker
 ```
 
-Scan the repository and configure the Node worker image and resolver network under **Settings → Connections** before submitting the CLI commands. Use `--postgres DSN_FILE` before the action to target PostgreSQL.
+Use `--postgres DSN_FILE` before the action to target PostgreSQL. Review the diff for companion packages released in step with the affected dependency. PatchRocket can update direct adapters in the matching npm scope when their locked versions and peer requirements track the affected version.
 
-The worker resolves the lockfile and installs dependencies with lifecycle scripts disabled. The explicit test script runs with a read-only candidate and no network. The dependency rescan must observe the fixed version with the target advisory absent. npm changes use the same image labels as Composer changes, with the hash and absolute path of `package-lock.json`.
+The worker resolves the lockfile and installs dependencies with lifecycle scripts disabled. The explicit test script runs with a read-only candidate and no network. For Vite, the test container mounts temporary caches at `node_modules/.vite` and `node_modules/.vite-temp`. The dependency rescan must observe the fixed version with the target advisory absent. npm changes use the same image labels as Composer changes, with the hash and absolute path of `package-lock.json`.
 
 ## Approval, release, and rollback
 

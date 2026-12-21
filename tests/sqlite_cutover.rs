@@ -245,3 +245,29 @@ fn cutover_does_not_create_a_database_or_initialize_an_administrator() {
         0
     );
 }
+
+#[test]
+fn cli_worker_settings_validate_and_audit_the_dashboard_setting() {
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path();
+    run(dir, &["bootstrap"]);
+    let args = ["inventory", "worker-settings", "node:24", "resolver"];
+    run(dir, &args);
+    run(dir, &args);
+    assert!(
+        !cli(
+            dir,
+            &["inventory", "worker-settings", "node:24", "--invalid"]
+        )
+        .status
+        .success()
+    );
+    let db = Connection::open(dir.join("var/patchrocket.db")).unwrap();
+    let saved = patchrocket::preparation::worker_settings(&db).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({"image":"node:24","network":"resolver"})
+    );
+    let count: i64 = db.query_row("SELECT count(*) FROM operational_audit WHERE kind='runtime_setting_saved' AND actor='Local CLI'",[],|row|row.get(0)).unwrap();
+    assert_eq!(count, 1);
+}

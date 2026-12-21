@@ -428,6 +428,20 @@ pub fn inspect(strategy: &str, data: &Value) -> Outcome {
     let Some(files) = data["plan"]["files"].as_array() else {
         return Outcome::Rejected("The candidate has no recorded patch file scope.");
     };
+    let scoped_lock;
+    let lock = match crate::preparation::dependency_scope(strategy, data) {
+        Ok(Some(scope)) => {
+            scoped_lock = format!("{scope}/{lock}");
+            if files != &[json!(format!("{scope}/package.json")), json!(scoped_lock)] {
+                return Outcome::Rejected(
+                    "The dependency files do not match the recorded project scope.",
+                );
+            }
+            scoped_lock.as_str()
+        }
+        Ok(None) => lock,
+        Err(reason) => return Outcome::Rejected(reason),
+    };
     let allowed: HashSet<_> = files
         .iter()
         .chain(
@@ -691,6 +705,10 @@ mod tests {
     use crate::policy::{ApprovalPolicy, IndependentProof};
 
     fn fixture() -> (tempfile::TempDir, Value) {
+        fixture_at("package-lock.json")
+    }
+
+    fn fixture_at(lock: &str) -> (tempfile::TempDir, Value) {
         let scratch = tempfile::Builder::new()
             .prefix("patchrocket-independent-")
             .tempdir()
@@ -701,9 +719,9 @@ mod tests {
         git.run(&["init", "--template="], 1024, None).unwrap();
         let baseline = b"{\"lockfileVersion\":3,\"version\":\"1.0.0\"}\n";
         let candidate = b"{\"lockfileVersion\":3,\"version\":\"1.0.1\"}\n";
-        fs::write(scratch.path().join("package-lock.json"), baseline).unwrap();
-        git.run(&["add", "--", "package-lock.json"], 1024, None)
-            .unwrap();
+        fs::create_dir_all(scratch.path().join(lock).parent().unwrap()).unwrap();
+        fs::write(scratch.path().join(lock), baseline).unwrap();
+        git.run(&["add", "--", lock], 1024, None).unwrap();
         git.run(
             &[
                 "-c",
@@ -720,16 +738,13 @@ mod tests {
         .unwrap();
         let revision =
             String::from_utf8(git.run(&["rev-parse", "HEAD"], 128, None).unwrap()).unwrap();
-        fs::write(scratch.path().join("package-lock.json"), candidate).unwrap();
-        let patch = String::from_utf8(
-            git.run(&["diff", "--", "package-lock.json"], MAX_PATCH, None)
-                .unwrap(),
-        )
-        .unwrap();
+        fs::write(scratch.path().join(lock), candidate).unwrap();
+        let patch =
+            String::from_utf8(git.run(&["diff", "--", lock], MAX_PATCH, None).unwrap()).unwrap();
         let data = json!({
             "repository": scratch.path(), "revision":revision.trim(), "patch":patch,
             "patch_sha256":digest(patch.as_bytes()), "lock_sha256":digest(candidate),
-            "plan":{"files":["package-lock.json"]}
+            "plan":{"files":[lock]}
         });
         (scratch, data)
     }
@@ -785,6 +800,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(proof_count, 0);
+    }
+
+    #[test]
+    fn reconstructs_only_the_scoped_lockfile() {
+        let (_scratch, mut data) = fixture_at("apps/web/package-lock.json");
+        data["subdirectory"] = json!("apps/web");
+        data["plan"]["files"] = json!(["apps/web/package.json", "apps/web/package-lock.json"]);
+        assert_eq!(inspect("npm", &data), Outcome::StructuralPassed);
+        data["plan"]["files"][0] = json!("package.json");
+        assert!(matches!(inspect("npm", &data), Outcome::Rejected(_)));
     }
 
     #[test]

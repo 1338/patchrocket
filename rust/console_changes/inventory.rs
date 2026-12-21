@@ -16,7 +16,7 @@ use crate::{
     repository_links,
 };
 
-const USAGE: &str = "usage: patchrocket inventory [--postgres DSN_FILE | --sqlite DATABASE_PATH] list [ASSET_ID] | connections | repository PATH [OPTIONS] | discover CONNECTION_ID | scan-connection CONNECTION_ID | scan ASSET_ID | scan-image REFERENCE [--context NAME] | scan-registry PIN [--platform PLATFORM] [--repository ID] | scan-observed IMAGE_ID [--platform PLATFORM] | scan-running --registry HOST [--registry HOST ...] [--scope SCOPE] [--platform PLATFORM] [--refresh] | link-repository ASSET_ID --repository ID [--relationship built-from|source|deployment|provisioning] | check-plan-review REPOSITORY_ID GIT_COMMIT PLAN_JSON | check-plan-authorization REPOSITORY_ID GIT_COMMIT PLAN_JSON SAVED_PLAN TARGET | record-plan-apply REVIEW_AUDIT_ID PLAN_JSON RUN_ID succeeded|failed | run-plan-apply REPOSITORY_ID WORKDIR SAVED_PLAN TARGET RUN_ID [--engine tofu|terraform] [--rollback-of APPLY_AUDIT_ID] | observe-plan-docker APPLY_AUDIT_ID PLAN_JSON RESOURCE_ADDRESS CONTAINER_ASSET_ID | kubernetes CONTEXT [--namespace NAMESPACE] [--credential REF] [--repository ID] | kubernetes-all CONTEXT [--credential REF] | kubernetes-refresh | docker [--context NAME] [--label FILTER] [--repository ID] | linux-ssh TARGET [--credential REF] [--port PORT] | stage-ssh-archive CONNECTION_ID ZIP_FILE SHA256 | stage-ftps-archive CONNECTION_ID ZIP_FILE SHA256 | activate-ssh-archive CONNECTION_ID AUTHORIZATION_ID | rollback-ssh-archive CONNECTION_ID AUTHORIZATION_ID | observe-ssh-archive CONNECTION_ID ACTIVATION_AUDIT_ID | scan-linux-ssh TARGET [--credential REF] [--port PORT] | docker-ssh TARGET [--credential REF] [--port PORT] | linux | linux-import HOST --snapshot FILE";
+const USAGE: &str = "usage: patchrocket inventory [--postgres DSN_FILE | --sqlite DATABASE_PATH] list [ASSET_ID] | connections | worker-settings IMAGE NETWORK | repository PATH [OPTIONS] | discover CONNECTION_ID | scan-connection CONNECTION_ID | scan ASSET_ID | scan-image REFERENCE [--context NAME] | scan-registry PIN [--platform PLATFORM] [--repository ID] | scan-observed IMAGE_ID [--platform PLATFORM] | scan-running --registry HOST [--registry HOST ...] [--scope SCOPE] [--platform PLATFORM] [--refresh] | link-repository ASSET_ID --repository ID [--relationship built-from|source|deployment|provisioning] | check-plan-review REPOSITORY_ID GIT_COMMIT PLAN_JSON | check-plan-authorization REPOSITORY_ID GIT_COMMIT PLAN_JSON SAVED_PLAN TARGET | record-plan-apply REVIEW_AUDIT_ID PLAN_JSON RUN_ID succeeded|failed | run-plan-apply REPOSITORY_ID WORKDIR SAVED_PLAN TARGET RUN_ID [--engine tofu|terraform] [--rollback-of APPLY_AUDIT_ID] | observe-plan-docker APPLY_AUDIT_ID PLAN_JSON RESOURCE_ADDRESS CONTAINER_ASSET_ID | kubernetes CONTEXT [--namespace NAMESPACE] [--credential REF] [--repository ID] | kubernetes-all CONTEXT [--credential REF] | kubernetes-refresh | docker [--context NAME] [--label FILTER] [--repository ID] | linux-ssh TARGET [--credential REF] [--port PORT] | stage-ssh-archive CONNECTION_ID ZIP_FILE SHA256 | stage-ftps-archive CONNECTION_ID ZIP_FILE SHA256 | activate-ssh-archive CONNECTION_ID AUTHORIZATION_ID | rollback-ssh-archive CONNECTION_ID AUTHORIZATION_ID | observe-ssh-archive CONNECTION_ID ACTIVATION_AUDIT_ID | scan-linux-ssh TARGET [--credential REF] [--port PORT] | docker-ssh TARGET [--credential REF] [--port PORT] | linux | linux-import HOST --snapshot FILE";
 
 pub(super) fn run(
     store: &mut Store,
@@ -32,6 +32,35 @@ pub(super) fn run(
             &[],
             |row| row.object(),
         )?),
+        ("worker-settings", [image, network]) => {
+            if !preparation::valid_worker(image, network) {
+                return Err("Enter a local worker image and Docker network name or none.".into());
+            }
+            let value = json!({"image":image,"network":network});
+            match store {
+                Store::Sqlite(db) => {
+                    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    crate::operational_audit::save_runtime_sqlite(
+                        &tx,
+                        "worker",
+                        &value,
+                        "Local CLI",
+                    )?;
+                    tx.commit()?;
+                }
+                Store::Postgres(db) => {
+                    let mut tx = db.transaction()?;
+                    crate::operational_audit::save_runtime_postgres(
+                        &mut tx,
+                        "worker",
+                        &value,
+                        "Local CLI",
+                    )?;
+                    tx.commit()?;
+                }
+            }
+            value
+        }
         ("repository", [target, flags @ ..]) => repository::register(store, target, flags)?,
         ("discover" | "scan-connection", [id]) if valid_connection(id) => {
             let action = if action == "discover" {

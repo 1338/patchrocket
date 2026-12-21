@@ -28,6 +28,7 @@ pub struct Plan {
     installed: String,
     fixed: String,
     path: String,
+    subdirectory: Option<String>,
     revision: String,
     asset: String,
     source: String,
@@ -41,12 +42,39 @@ impl Plan {
         self.strategy
     }
 
+    fn tree(&self) -> String {
+        match &self.subdirectory {
+            Some(scope) => format!("{}:{scope}", self.revision),
+            None => self.revision.clone(),
+        }
+    }
+
+    fn repository_files(&self) -> [String; 2] {
+        self.files().map(|name| match &self.subdirectory {
+            Some(scope) => format!("{scope}/{name}"),
+            None => name.to_owned(),
+        })
+    }
+
     fn files(&self) -> [&'static str; 2] {
         if self.strategy == "npm" {
             ["package.json", "package-lock.json"]
         } else {
             ["composer.json", "composer.lock"]
         }
+    }
+}
+
+pub(crate) fn dependency_scope<'a>(
+    strategy: &str,
+    data: &'a Value,
+) -> Result<Option<&'a str>, &'static str> {
+    match &data["subdirectory"] {
+        Value::Null => Ok(None),
+        Value::String(scope) if strategy == "npm" && crate::committed::relative_path(scope) => {
+            Ok(Some(scope))
+        }
+        _ => Err("Invalid dependency project directory."),
     }
 }
 
@@ -85,8 +113,10 @@ fn plan_from_records(
     if demo && !crate::demo::finding(&source, &data) {
         return Ok(None);
     }
+    let Ok(subdirectory) = dependency_scope(strategy, &asset) else {
+        return Ok(None);
+    };
     if asset["role"] == "infrastructure"
-        || !asset["subdirectory"].is_null()
         || !valid_package(strategy, package)
         || !Path::new(path).is_absolute()
         || !git_oid(revision)
@@ -115,6 +145,7 @@ fn plan_from_records(
         installed: installed.into(),
         fixed,
         path: path.into(),
+        subdirectory: subdirectory.map(str::to_owned),
         revision: revision.into(),
         asset: id,
         source,
@@ -169,9 +200,9 @@ fn git_oid(value: &str) -> bool {
 
 pub(crate) fn preparation_data(plan: &Plan) -> Value {
     json!({
-        "native_preparation":true,"editable":plan.editable,"demo":plan.demo,"repository":plan.path,"revision":plan.revision,
+        "native_preparation":true,"subdirectory":plan.subdirectory,"editable":plan.editable,"demo":plan.demo,"repository":plan.path,"revision":plan.revision,
         "finding":plan.finding,"source":plan.source,"plan":{"package":plan.package,"installed":plan.installed,
-        "fixed":plan.fixed,"files":plan.files()}
+        "fixed":plan.fixed,"files":plan.repository_files()}
     })
 }
 
@@ -193,9 +224,16 @@ fn retry_from_plan(plan: &Plan, asset: &str, strategy: &str, previous: &Value) -
     (plan.asset == asset
         && plan.strategy == strategy
         && previous["demo"].as_bool().unwrap_or(false) == plan.demo
-        && ["repository", "revision", "finding", "source", "editable"]
-            .iter()
-            .all(|key| data[key] == previous[key])
+        && [
+            "repository",
+            "revision",
+            "finding",
+            "source",
+            "editable",
+            "subdirectory",
+        ]
+        .iter()
+        .all(|key| data[key] == previous[key])
         && ["package", "installed", "fixed", "files"]
             .iter()
             .all(|key| data["plan"][key] == previous["plan"][key]))
@@ -256,11 +294,15 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
         return Ok("failed");
     };
     let start = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, String, String, String)> = start.query_row(
-        "SELECT finding_id,status,data,asset_id FROM changes WHERE id=?1 AND json_extract(data,'$.native_preparation') = 1",
-        [id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    let row = start.query_row(
+        "SELECT finding_id,status,data,asset_id,strategy FROM changes WHERE id=?1 AND json_extract(data,'$.native_preparation') = 1",
+        [id],
+        |row| {
+            let text = |index: usize| row.get::<_, String>(index);
+            Ok((text(0)?, text(1)?, text(2)?, text(3)?, text(4)?))
+        },
     ).optional()?;
-    let Some((finding, status, stored, asset)) = row else {
+    let Some((finding, status, stored, asset, strategy)) = row else {
         job.complete(&start, now()?)?;
         start.commit()?;
         return Ok("superseded");
@@ -271,6 +313,7 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
         return Ok("superseded");
     }
     let data: Value = serde_json::from_str(&stored)?;
+    let matches = |plan: &Plan| retry_from_plan(plan, &asset, &strategy, &data).is_some();
     let current = plan(&start, &finding)?;
     let placed = crate::asset_schedules::repository_job_matches(
         &crate::database::read::Connection::Sqlite(&start),
@@ -289,14 +332,7 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
     let mut checks = Vec::new();
     let result = if !placed {
         Err("The repository connection or inventory worker changed after preparation was queued. Retry from the current settings.".into())
-    } else if let Some(plan) = current.filter(|plan| {
-        data["revision"] == plan.revision
-            && data["plan"]["fixed"] == plan.fixed
-            && data["finding"] == plan.finding
-            && data["repository"] == plan.path
-            && data["editable"] == json!(plan.editable)
-            && data["demo"].as_bool().unwrap_or(false) == plan.demo
-    }) {
+    } else if let Some(plan) = current.filter(matches) {
         (|| {
             candidate(
                 &worker_settings(db)?,
@@ -320,15 +356,7 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let timestamp = now()?;
-    let result = if result.is_ok()
-        && !plan(&tx, &finding)?.is_some_and(|plan| {
-            data["revision"] == plan.revision
-                && data["plan"]["fixed"] == plan.fixed
-                && data["finding"] == plan.finding
-                && data["repository"] == plan.path
-                && data["editable"] == json!(plan.editable)
-                && data["demo"].as_bool().unwrap_or(false) == plan.demo
-        }) {
+    let result = if result.is_ok() && !plan(&tx, &finding)?.is_some_and(|plan| matches(&plan)) {
         Err("The repository scan changed while preparing the patch. Refresh and retry.".into())
     } else {
         result
@@ -380,6 +408,50 @@ pub fn process(db: &mut Connection, job: &queue::ClaimedJob) -> Result<&'static 
     }
 }
 
+// Some packages ship a synchronized set of adapters under @<package>/.
+// Keep direct adapters that peer on the affected package on the same release.
+// Never rewrite aliases, Git dependencies, or independently versioned adapters.
+fn align_npm_adapters(source: &mut Value, lock: &mut Value, plan: &Plan) -> bool {
+    let mut aligned = std::collections::BTreeSet::new();
+    let namespace = format!("@{}/", plan.package);
+    for section in ["dependencies", "devDependencies"] {
+        let Some(dependencies) = source.get_mut(section).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (name, spec) in dependencies {
+            if !name.starts_with(&namespace) || !valid_package("npm", name) {
+                continue;
+            }
+            let entry = &lock["packages"][format!("node_modules/{name}")];
+            let tracks_installed = |value: &Value| {
+                value.as_str().is_some_and(|s| {
+                    s.strip_prefix('^')
+                        .or_else(|| s.strip_prefix('~'))
+                        .unwrap_or(s)
+                        == plan.installed
+                })
+            };
+            if entry["version"] == plan.installed
+                && tracks_installed(spec)
+                && tracks_installed(&entry["peerDependencies"][&plan.package])
+            {
+                *spec = json!(plan.fixed);
+                aligned.insert(format!("node_modules/{name}"));
+            }
+        }
+    }
+    if !aligned.is_empty() {
+        // npm may otherwise keep the old exact peers while replacing the root.
+        if let Some(packages) = lock["packages"].as_object_mut() {
+            packages.remove(&format!("node_modules/{}", plan.package));
+            for name in &aligned {
+                packages.remove(name);
+            }
+        }
+    }
+    !aligned.is_empty()
+}
+
 fn candidate(
     config: &Value,
     timeout: Duration,
@@ -396,7 +468,7 @@ fn candidate(
         );
     }
     let scratch = tempfile::tempdir()?;
-    let work = checkout(scratch.path(), repo, &plan.revision)?;
+    let work = checkout(scratch.path(), repo, &plan.tree())?;
     let baseline = if plan.strategy == "composer" && !plan.editable.is_empty() {
         Some(compatibility::sources(&work, &plan.editable))
     } else {
@@ -427,6 +499,12 @@ fn candidate(
         .ok_or("This native preparation strategy requires a direct dependency.")?;
     if npm && (source.get("workspaces").is_some() || !source["scripts"]["test"].is_string()) {
         return Err("npm preparation requires a single package with a test script.".into());
+    }
+    if npm {
+        let mut locked = serde_json::from_slice(&original_lock)?;
+        if align_npm_adapters(&mut source, &mut locked, plan) {
+            fs::write(work.join(lock), serde_json::to_vec_pretty(&locked)?)?;
+        }
     }
     source[section][&plan.package] = json!(plan.fixed);
     fs::write(
@@ -543,14 +621,12 @@ fn candidate(
         }
     }
 
+    let [manifest, lock] = plan.repository_files();
     let mut originals = BTreeMap::from([
         (manifest.to_owned(), original_manifest),
         (lock.to_owned(), original_lock),
     ]);
-    let mut files = BTreeMap::from([
-        (manifest.to_owned(), revised_manifest),
-        (lock.to_owned(), revised_lock.clone()),
-    ]);
+    let mut files = BTreeMap::from([(manifest, revised_manifest), (lock, revised_lock.clone())]);
     for (name, revised) in replacements {
         originals.insert(
             name.clone(),
@@ -613,6 +689,36 @@ pub(crate) fn checkout(
     Ok(work)
 }
 
+// Vite bundles its test configuration beside the installed dependencies.
+// Keep the checkout read-only and discard both caches with the test container.
+fn npm_test_caches(work: &Path) -> Result<&'static [&'static str], Failure> {
+    let modules = work.join("node_modules");
+    if !modules.try_exists()? {
+        return Ok(&[]);
+    }
+    if !modules.symlink_metadata()?.is_dir() {
+        return Err("Expected a regular npm modules directory.".into());
+    }
+    if !modules.join("vite").try_exists()? {
+        return Ok(&[]);
+    }
+    for name in [".vite-temp", ".vite"] {
+        let path = modules.join(name);
+        if !path.try_exists()? {
+            fs::create_dir(&path)?;
+        }
+        if !path.symlink_metadata()?.is_dir() {
+            return Err("Expected a regular npm cache directory.".into());
+        }
+    }
+    Ok(&[
+        "--tmpfs",
+        "/app/node_modules/.vite-temp:rw,nosuid,nodev,size=16m,mode=1777",
+        "--tmpfs",
+        "/app/node_modules/.vite:rw,nosuid,nodev,size=32m,mode=1777",
+    ])
+}
+
 fn verify_checks(
     timeout: Duration,
     config: &Value,
@@ -629,10 +735,11 @@ fn verify_checks(
             "npm ci",
             sandbox(config, work, &["npm", "ci"], true, true),
         )?;
+        let caches = npm_test_caches(work)?;
         check(
             checks,
             "npm test",
-            sandbox(config, work, &["npm", "test"], false, false),
+            sandbox_with(config, work, &["npm", "test"], false, false, None, caches),
         )?;
     } else {
         check(
@@ -761,7 +868,9 @@ fn verify_candidate_with(
     if data["patch_sha256"] != digest(patch.as_bytes()) {
         return Err("Candidate digest changed.".into());
     }
+    let subdirectory = dependency_scope(strategy, data)?;
     let plan = Plan {
+        subdirectory: subdirectory.map(str::to_owned),
         strategy,
         package: package.into(),
         installed: String::new(),
@@ -775,12 +884,19 @@ fn verify_candidate_with(
         editable: Vec::new(),
     };
     let scratch = tempfile::tempdir()?;
-    let work = checkout(scratch.path(), Path::new(path), revision)?;
+    let work = checkout(scratch.path(), Path::new(path), &plan.tree())?;
     let input = scratch.path().join("candidate.patch");
     fs::write(&input, patch)?;
+    // The verified diff is repository-relative, but the sandbox contains only this project.
+    let strip = 1 + subdirectory.map_or(0, |scope| scope.split('/').count());
     git(
         &work,
-        &["apply", "--", input.to_str().ok_or("Invalid patch path.")?],
+        &[
+            "apply",
+            &format!("-p{strip}"),
+            "--",
+            input.to_str().ok_or("Invalid patch path.")?,
+        ],
     )?;
     let lock = read_regular(&work.join(plan.files()[1]))?;
     if data["lock_sha256"] != digest(&lock)
@@ -1125,6 +1241,66 @@ fn digest(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vite_caches_are_only_mounted_in_regular_dependency_directories() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work = scratch.path();
+        assert!(npm_test_caches(work).unwrap().is_empty());
+        fs::create_dir_all(work.join("node_modules/vite")).unwrap();
+        let caches = npm_test_caches(work).unwrap();
+        assert_eq!(caches.iter().filter(|arg| **arg == "--tmpfs").count(), 2);
+        let path = work.join("node_modules/.vite");
+        fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(work, &path).unwrap();
+        assert!(npm_test_caches(work).is_err());
+    }
+
+    #[test]
+    fn scoped_npm_plan_binds_retry_and_lockstep_adapters_to_the_scanned_project() {
+        let asset = json!({"path":"/repo","revision":"a".repeat(40),"subdirectory":"apps/web"});
+        let finding = json!({"type":"npm","package":"router","advisory":"test","version":"2.0.0","fixed":"2.1.0"});
+        let plan = plan_from_records(
+            "a".into(),
+            &asset.to_string(),
+            &finding.to_string(),
+            "Trivy".into(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan.tree(), format!("{}:apps/web", "a".repeat(40)));
+        let mut data = preparation_data(&plan);
+        assert_eq!(
+            data["plan"]["files"],
+            json!(["apps/web/package.json", "apps/web/package-lock.json"])
+        );
+        assert!(retry_from_plan(&plan, "a", "npm", &data).is_some());
+        data["subdirectory"] = json!("apps/other");
+        assert!(retry_from_plan(&plan, "a", "npm", &data).is_none());
+        for scope in ["", "../web", "/root", "apps/.git", "apps//web"] {
+            assert!(dependency_scope("npm", &json!({"subdirectory":scope})).is_err());
+        }
+        assert!(dependency_scope("composer", &asset).is_err());
+
+        let mut source = json!({"dependencies":{"@router/node":"^2.0.0","@router/extra":"1.0.0","@other/node":"2.0.0"},
+            "devDependencies":{"@router/dev":"~2.0.0","@router/alias":"npm:other@2.0.0"}});
+        let peer = json!({"version":"2.0.0","peerDependencies":{"router":"2.0.0"}});
+        let mut lock = json!({"packages":{"node_modules/router":{"version":"2.0.0"},
+            "node_modules/@router/node":peer,"node_modules/@router/dev":peer,"node_modules/@other/node":peer,
+            "node_modules/@router/alias":peer,"node_modules/@router/extra":{"version":"1.0.0"}}});
+        assert!(align_npm_adapters(&mut source, &mut lock, &plan));
+        assert_eq!(source["dependencies"]["@router/node"], "2.1.0");
+        assert_eq!(source["devDependencies"]["@router/dev"], "2.1.0");
+        assert_eq!(source["dependencies"]["@router/extra"], "1.0.0");
+        assert_eq!(source["dependencies"]["@other/node"], "2.0.0");
+        assert_eq!(
+            source["devDependencies"]["@router/alias"],
+            "npm:other@2.0.0"
+        );
+        assert!(lock["packages"]["node_modules/@router/node"].is_null());
+        assert_eq!(lock["packages"]["node_modules/@other/node"], peer);
+        assert_eq!(lock["packages"]["node_modules/@router/alias"], peer);
+    }
 
     #[test]
     fn enqueues_only_a_supported_current_candidate_and_reuses_active_job() {
